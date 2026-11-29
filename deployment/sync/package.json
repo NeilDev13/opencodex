@@ -1,0 +1,8 @@
+{
+  "name": "opencodex-deployment-sync",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "toml-eslint-parser": "1.0.3"
+  }
+}
