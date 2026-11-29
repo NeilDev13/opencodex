@@ -91,6 +91,8 @@ providers with Codex, Claude Code, Claude Desktop, Grok Build and the tools list
 
 ## Quick start
 
+For this checkout's Docker Desktop stack, see the [Windows setup and config sync guide](deployment/compose/README.md).
+
 ### Personal install (CLI)
 
 ```bash

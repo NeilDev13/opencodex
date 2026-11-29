@@ -1,0 +1,115 @@
+name: opencodex-desktop
+
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+x-restricted: &restricted
+  init: true
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  logging: *logging
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+
+services:
+  hub:
+    image: opencodex-desktop-app:local
+    command: ["sh", "-ec", "bun docker/ensure-token.ts && exec bun run src/cli/index.ts start --port 10100"]
+    depends_on:
+      codex-install:
+        condition: service_completed_successfully
+    environment:
+      PATH: /opt/shared-codex/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+      CODEX_CLI_PATH: /opt/shared-codex/bin/codex
+      OCX_DISABLE_CHILD_CACHE_FILL: "1"
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+    volumes:
+      - type: volume
+        source: codex-bin
+        target: /opt/shared-codex
+        read_only: true
+        volume:
+          nocopy: true
+    tmpfs:
+      - /home/bun/.codex/tmp:size=64m,mode=0700,uid=1000,gid=1000
+      - /home/bun/.codex/log:size=32m,mode=0700,uid=1000,gid=1000
+    logging: *logging
+
+  codex-install:
+    <<: *restricted
+    image: opencodex-desktop-codex:local
+    build: ./deployment/images/codex
+    command: [publish]
+    network_mode: none
+    environment:
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+    volumes:
+      - codex-bin:/opt/shared-codex
+
+  codex:
+    <<: *restricted
+    profiles: [tools]
+    image: opencodex-desktop-codex:local
+    pull_policy: never
+    network_mode: service:hub
+    depends_on:
+      hub:
+        condition: service_healthy
+    environment:
+      OCX_API_TOKEN_FILE: /run/opencodex-token
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+    volumes:
+      - codex-bin:/opt/shared-codex:ro
+      - codex-state:/home/bun/.codex
+      - type: volume
+        source: ocx-state
+        target: /run/opencodex-token
+        read_only: true
+        volume:
+          subpath: service-api-token
+          nocopy: true
+    tmpfs:
+      - /tmp:size=64m,mode=1777
+      - /home/bun/.codex/tmp:size=64m,mode=0700,uid=1000,gid=1000
+      - /home/bun/.codex/log:size=32m,mode=0700,uid=1000,gid=1000
+
+  sync:
+    <<: *restricted
+    profiles: [tools]
+    build: ./deployment/sync
+    network_mode: none
+    user: "1000:1000"
+    environment:
+      OPENCODEX_PORT: "${OPENCODEX_PORT:-10100}"
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+    volumes:
+      - codex-state:/stack:ro
+      - type: bind
+        source: "${HOST_CODEX_HOME:-${CODEX_HOME:-${USERPROFILE:-${HOME}}/.codex}}"
+        target: /host
+        bind:
+          create_host_path: false
+
+  sync-claude:
+    <<: *restricted
+    profiles: [tools]
+    build: ./deployment/sync
+    network_mode: none
+    user: "1000:1000"
+    environment:
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+    volumes:
+      - type: volume
+        source: ocx-state
+        target: /run/opencodex-token
+        read_only: true
+        volume:
+          subpath: service-api-token
+          nocopy: true
+
+volumes:
+  codex-bin:
