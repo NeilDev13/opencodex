@@ -192,14 +192,15 @@ async function mockManagementApi(req: Request): Promise<Response> {
     }
   }
 
-  if (req.method === "PUT" && url.pathname === "/api/codex-auth/auto-switch") {
-    if (autoSwitchUpdateFailure) {
-      return json({ error: autoSwitchUpdateFailure.error }, autoSwitchUpdateFailure.status);
+  if (url.pathname === "/api/pool/settings") {
+    if (req.method === "GET" && activeReadFailure) return json({ error: activeReadFailure.error }, activeReadFailure.status);
+    if (req.method === "PUT") {
+      if (autoSwitchUpdateFailure) return json({ error: autoSwitchUpdateFailure.error }, autoSwitchUpdateFailure.status);
+      autoSwitchThreshold = (body as { autoSwitchThreshold: number }).autoSwitchThreshold;
     }
-    autoSwitchThreshold = (body as { threshold: number }).threshold;
-    return json({ ok: true });
+    return json({ provider: "openai", kind: "codex", supported: ["autoSwitchThreshold"], enabled: null, enabledEffective: true,
+      strategy: "quota", stickyLimit: 1, autoSwitchThreshold, quotaWindow: null, maxConcurrentPerAccount: null, routes: null });
   }
-
   if (req.method === "GET" && url.pathname === "/api/oauth/providers") {
     return json({ providers: ["anthropic", "kiro", "xai"] });
   }
@@ -336,8 +337,6 @@ async function mockManagementApi(req: Request): Promise<Response> {
   }
 
   if (req.method === "POST" && url.pathname === "/api/codex-auth/login") {
-    // A device login answers with the verification page plus the short code,
-    // exactly as the Codex-auth route does once #3366 stops dropping it.
     if ((body as { device?: boolean } | undefined)?.device === true) {
       return json({
         url: "https://auth.openai.com/codex/device",
@@ -363,10 +362,6 @@ async function mockManagementApi(req: Request): Promise<Response> {
 
   if (req.method === "GET" && url.pathname === "/api/oauth/status") {
     return json(oauthLoginStatus);
-  }
-
-  if (req.method === "POST" && url.pathname === "/api/codex-auth/reset-credits/consume") {
-    return json({ code: "reset", remaining: 1 });
   }
 
   if (req.method === "GET" && url.pathname === "/api/codex-auth/reset-credits") {
@@ -408,7 +403,6 @@ test("the login URL reaches piped stdout before the polling window (#1007)", asy
     }
     expect(received).toContain("https://auth.example/authorize?flow=pipe-test");
     expect(received).toContain("Flow: flow-pipe");
-    // The child is STILL authenticating (the whole point of the flush).
     expect(child.exitCode).toBeNull();
     void deadline;
   } finally {
@@ -426,11 +420,6 @@ async function run(args: string[], deps: AccountDeps = defaultDeps()): Promise<C
   return { code, stdout, stderr, output: [stdout, stderr].filter(Boolean).join("\n") };
 }
 
-/**
- * `--device` is the headless login path (#3366): the operator reads a short
- * code here and enters it on another machine, so the code and the verification
- * URL both have to reach stdout.
- */
 describe("account login --device", () => {
   test("prints the verification URL and device code to a piped stdout while polling", async () => {
     // The block is written to fd 1 directly (#1007), so it needs a real pipe.
@@ -455,9 +444,7 @@ describe("account login --device", () => {
       expect(received).toContain("https://auth.openai.com/codex/device");
       expect(received).toContain("Device code: ABCD-EFGH");
       expect(received).toContain("Flow: flow-device");
-      // The flag reached the server, not just the terminal.
       expect(received).toContain("device-requested");
-      // Still polling: a device login must not give up while the user is away.
       expect(child.exitCode).toBeNull();
     } finally {
       child.kill();
@@ -514,7 +501,6 @@ describe("account login --device", () => {
     // settlement margin for the token exchange after the final poll, so 450
     // (exactly 900s) is a regression, not a pass.
     expect(Number(budget?.[1]) * 2).toBeGreaterThanOrEqual(960);
-    // The browser path is unchanged.
     expect(budget?.[2]).toBe("150");
   });
 });
@@ -632,7 +618,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       ] }],
     })) as typeof fetch });
     expect(result.code).toBe(0);
-    expect(result.stdout).toContain("2027-01-15T08:00:00.000Z\twham\taccount/weekly\t20%\tunknown");
+    expect(result.stdout).toContain("2027-01-15T08:00:00.000Z\twham\taccount/weekly\t80%\tunknown");
   });
 
   test("history reads one cached endpoint and rejects invalid arguments before I/O", async () => {
@@ -646,7 +632,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(result.code).toBe(0);
     expect(JSON.parse(result.stdout).observations).toEqual([]);
     for (const args of [["anthropic", "pool-a"], ["openai", "__main__"], ["openai", "pool-a", "--limit", "201"], ["openai", "pool-a", "--unknown"]]) {
-      expect((await run(["history", ...args], deps)).code).toBe(1);
+      expect((await run(["history", ...args], deps)).code).toBe(2);
     }
     expect(calls).toBe(1);
   });
@@ -810,10 +796,10 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(put?.body).toEqual({ accountId: "__main__" });
   });
 
-  test("8: an unknown provider exits one and stderr names candidates", async () => {
+  test("8: an unknown provider exits two and stderr names candidates", async () => {
     const result = await run(["use", "nosuch", "x"]);
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain('unknown provider "nosuch"');
     expect(result.stderr).toContain("Known candidates:");
     expect(result.stderr).toContain("openai");
@@ -823,10 +809,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
   test("9: an OAuth API 404 exits four and surfaces the server error", async () => {
     const result = await run(["use", "anthropic", "nope"]);
 
-    // 4 (not 1) since #2698 aligned the account client with the exit-code vocabulary
-    // runtime-api.ts already used: 2 usage, 4 not-found, 5 conflict, 1 otherwise. Before
-    // that, every account failure exited 1, so a script could not tell a missing account
-    // from a concurrent mutation or a dead proxy. Scripts testing `!== 0` are unaffected.
     expect(result.code).toBe(4);
     expect(result.stderr).toContain("anthropic account nope was not found");
   });
@@ -860,9 +842,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
   });
 
   test("12: list kiro does not claim a single login slot", async () => {
-    // Kiro pools multiple accounts since d82b3049d (quota-aware ranking + 429 rotation), so
-    // the old replacement-style note contradicted the runtime. Asserting its ABSENCE is what
-    // keeps the CLI and the docs from drifting apart again.
     const result = await run(["list", "kiro"]);
 
     expect(result.code).toBe(0);
@@ -874,10 +853,10 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const bare = await run([]);
     const missingId = await run(["use", "anthropic"]);
 
-    expect(bare.code).toBe(1);
+    expect(bare.code).toBe(2);
     expect(bare.stderr).toContain("Usage:");
     expect(bare.stderr).toContain("ocx account list");
-    expect(missingId.code).toBe(1);
+    expect(missingId.code).toBe(2);
     expect(missingId.stderr).toContain("Usage:");
     expect(missingId.stderr).toContain("ocx account use");
   });
@@ -889,7 +868,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(fanOut.code).toBe(0);
     expect(fanOut.output).not.toContain("ollama");
     expect(fanOut.output).not.toContain("forward-custom");
-    expect(explicit.code).toBe(1);
+    expect(explicit.code).toBe(2);
     expect(explicit.stderr).toContain("has no credentials");
   });
 
@@ -933,11 +912,10 @@ describe("ocx account CLI (issue #180 matrix)", () => {
   test("17: local providers reject credential listing even when config contains an API key", async () => {
     const result = await run(["list", "ollama"]);
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("has no credentials");
   });
 
-  // --- Regression guards restored from the first suite (Aquinas A-gate finding 1) ---
 
   test("WP2 regression: list marks a needsReauth codex account in the STATUS column", async () => {
     const result = await run(["list", "openai"]);
@@ -951,12 +929,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const result = await run(["use", "openai", "main"]);
 
     expect(result.code).toBe(0);
-    // A manual switch clears thread affinity outright (resetCodexRoutingForManualSelection
-    // calls clearThreadAccountMap as its first statement), so running threads do NOT keep
-    // their account -- they rebind on their next request, and the route reports
-    // appliesImmediately: true. Only requests already in flight keep what they captured.
-    // Do not reword back toward "new sessions" or "running threads keep their account":
-    // this test previously asserted that clause, which is what kept it alive.
     expect(result.stderr).toContain("Takes effect immediately");
     expect(result.stderr).toContain("in-flight requests keep the account they captured");
     expect(result.stderr).not.toContain("running threads keep their current account");
@@ -993,8 +965,8 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(requests.some(request =>
       request.path === "/api/codex-auth/accounts/refresh" && request.method === "POST"
     )).toBe(true);
-    expect(human.stdout).toContain("weekly 42%");
-    expect(human.stdout).toContain("monthly 17%");
+    expect(human.stdout).toContain("weekly 58% left");
+    expect(human.stdout).toContain("monthly 83% left");
     expect(human.stdout).toContain("resets 2027-");
     expect(human.stdout).toContain("chatgpt_1 j***@example.com pro quota: unknown needs-reauth");
     expect(parsed.accounts.find(row => row.id === "__main__")?.quota).toEqual({
@@ -1013,7 +985,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const keyPoolJson = await run(["refresh", "openrouter", "--json"]);
 
     expect(oauth.code).toBe(0);
-    expect(oauth.stdout).toContain("5h 31%");
+    expect(oauth.stdout).toContain("5h 69% left");
     expect(oauth.stdout).toContain("resets 2027-");
     expect(JSON.parse(oauthJson.stdout)).toEqual({
       provider: "anthropic",
@@ -1064,7 +1036,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const human = await run(["refresh", "meta-muse"]);
 
     expect(human.code).toBe(0);
-    expect(human.stdout).toContain("5h 21%");
+    expect(human.stdout).toContain("5h 79% left");
     expect(human.stdout).not.toContain("nothing to refresh");
   });
 
@@ -1073,15 +1045,15 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const off = await run(["auto-switch", "openai", "off"]);
     const threshold = await run(["auto-switch", "openai", "threshold", "55"]);
     const status = await run(["auto-switch", "openai", "status", "--json"]);
-    const puts = requests.filter(request => request.path === "/api/codex-auth/auto-switch");
+    const puts = requests.filter(request => request.path === "/api/pool/settings" && request.method === "PUT");
 
     expect(on.code).toBe(0);
     expect(off.code).toBe(0);
     expect(threshold.code).toBe(0);
     expect(puts.map(request => request.body)).toEqual([
-      { threshold: 80 },
-      { threshold: 0 },
-      { threshold: 55 },
+      { provider: "openai", autoSwitchThreshold: 80 },
+      { provider: "openai", autoSwitchThreshold: 0 },
+      { provider: "openai", autoSwitchThreshold: 55 },
     ]);
     expect(JSON.parse(status.stdout)).toEqual({
       provider: "openai",
@@ -1097,15 +1069,13 @@ describe("ocx account CLI (issue #180 matrix)", () => {
 
     expect(missingAnthropicAccount.code).toBe(2);
     expect(missingAnthropicAccount.stderr).toContain("--account <id>");
-    expect(invalidThreshold.code).toBe(1);
+    expect(invalidThreshold.code).toBe(2);
     expect(invalidThreshold.stderr).toContain("integer 0-100");
-    expect(missingProvider.code).toBe(1);
+    expect(missingProvider.code).toBe(2);
     expect(missingProvider.stderr).toContain("Usage:");
   });
 
   test("22: remove without --yes prints the re-run hint and sends no request", async () => {
-    // Recording fetchImpl proves no HTTP call is even attempted — the --yes
-    // guard fires at arg-parse time, before resolveBaseUrl (Carver C-gate).
     const calls: string[] = [];
     const recordingFetch = (async (input: unknown) => {
       calls.push(String(input));
@@ -1116,7 +1086,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       { ...defaultDeps(), fetchImpl: recordingFetch },
     );
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("ocx account remove openai chatgpt_1 --yes");
     expect(calls).toHaveLength(0);
   });
@@ -1124,7 +1094,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
   test("23: remove pre-check rejects an unknown id without DELETE", async () => {
     const result = await run(["remove", "openai", "nope", "--yes"]);
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(4);
     expect(result.stderr).toContain('"nope" was not found');
     expect(requests.some(request => request.method === "DELETE")).toBe(false);
   });
@@ -1180,7 +1150,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
   test("27: removing the main Codex login is refused without DELETE", async () => {
     const result = await run(["remove", "openai", "main", "--yes"]);
 
-    expect(result.code).toBe(1);
+    expect(result.code).toBe(2);
     expect(result.stderr).toContain("main Codex App login cannot be removed");
     expect(requests).toHaveLength(0);
   });
@@ -1208,10 +1178,10 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       { ...defaultDeps(), stdinImpl: stdinFrom("  \n") },
     );
 
-    expect(ttyResult.code).toBe(1);
+    expect(ttyResult.code).toBe(2);
     expect(ttyResult.stderr).toContain("<<< \"$MY_KEY\"");
     expect(ttyResult.stderr).not.toContain("echo <key>");
-    expect(emptyResult.code).toBe(1);
+    expect(emptyResult.code).toBe(2);
     expect(emptyResult.stderr).toContain("input was empty");
     expect(requests.some(request => request.method === "POST")).toBe(false);
   });
@@ -1252,7 +1222,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       { ...defaultDeps(), stdinImpl: silent, stdinTimeoutMs: 5 },
     );
 
-    expect(timedOut.code).toBe(1);
+    expect(timedOut.code).toBe(2);
     expect(timedOut.stderr).toContain("timed out waiting for API key");
     expect(silent.listenerCount("data")).toBe(0);
     expect(silent.listenerCount("end")).toBe(0);
@@ -1274,9 +1244,9 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     expect(refresh.code).toBe(1);
     expect(refresh.stderr).toContain("quota refresh failed");
     expect(status.code).toBe(1);
-    expect(status.stderr).toContain("status read failed");
+    expect(status.stderr).toContain("management request failed");
     expect(update.code).toBe(1);
-    expect(update.stderr).toContain("threshold rejected");
+    expect(update.stderr).toContain("management request failed");
   });
 
   test("33: add-key redacts label containment and help lists the full family", async () => {
@@ -1317,7 +1287,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
 
     expect(human.stdout).toContain("[redacted]");
     expect(machine.stdout).toContain("[redacted]");
-    // Raw key must not appear in any form — literal or JSON-escaped (Carver Medium).
     expect(human.output).not.toContain(key);
     expect(machine.output).not.toContain(key);
     expect(machine.output).not.toContain('sk-\\"x\\\\test');
@@ -1357,9 +1326,9 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       request.method === "POST" && request.path === "/api/providers/keys"
     );
 
-    expect(anthropic.code).toBe(1);
+    expect(anthropic.code).toBe(2);
     expect(anthropic.stderr).toContain("add-key only applies to API-key providers");
-    expect(openai.code).toBe(1);
+    expect(openai.code).toBe(2);
     expect(openai.stderr).toContain("add-key only applies to API-key providers");
     expect(posts).toHaveLength(0);
   });
@@ -1532,13 +1501,12 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       expect(priorityRequests()).toEqual([]);
     });
 
-    test("reading an unknown id exits one and names the account", async () => {
+    test("reading an unknown id exits four and names the account", async () => {
       const result = await run(["priority", "openai", "nope"]);
 
-      expect(result.code).toBe(1);
+      expect(result.code).toBe(4);
       expect(result.stdout).toBe("");
-      expect(result.stderr).toContain("no openai account nope");
-      expect(result.stderr).toContain("Usage:");
+      expect(result.stderr).toBe("Error: no openai account nope");
     });
 
     // The inherited names guard the preset lookup: `word in PRIORITY_PRESETS` would
@@ -1555,7 +1523,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
           }) as typeof fetch,
         });
 
-        expect(result.code).toBe(1);
+        expect(result.code).toBe(2);
         expect(recording).toEqual([]);
       },
     );
@@ -1563,17 +1531,17 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     test("a trailing extra argument falls through to usage", async () => {
       const result = await run(["priority", "openai", "chatgpt_1", "first", "extra"]);
 
-      expect(result.code).toBe(1);
+      expect(result.code).toBe(2);
       expect(result.stderr).toContain("Usage:");
       expect(result.stderr).toContain("ocx account priority");
       expect(priorityRequests()).toEqual([]);
     });
 
     test("non-Codex providers are rejected", async () => {
-      const result = await run(["priority", "anthropic", "acct_1", "first"]);
+      const result = await run(["priority", "kiro", "kiro_1", "first"]);
 
-      expect(result.code).toBe(1);
-      expect(result.stderr).toContain("only applies to the openai Codex account pool");
+      expect(result.code).toBe(2);
+      expect(result.stderr).toContain("only applies to the openai Codex and Anthropic OAuth account pools");
     });
 
     // Both paths reach the proxy through different helpers — the read through
@@ -1595,8 +1563,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       const result = await run(["priority", "openai", "chatgpt_1", "later", "--json"]);
 
       expect(result.code).toBe(0);
-      // Both advisory lines, asserted exactly: the pin release is a side effect of a command
-      // that reads as purely declarative, so it has to stay stated rather than drift out.
       expect(result.stderr).toBe([
         "Takes effect from the next unbound request; running threads keep their current account until drained.",
         'Also releases any manual "use this account now" pin, on any account.',
@@ -1652,10 +1618,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("--code=<value> is accepted and warned about, because rejecting it prints the value", async () => {
-      // `takeOption` only understands `--code value`, so `--code=value` used to
-      // fall through to rejectArgs, which reported the whole argument —
-      // writing the authorization code to stderr. Refusing the syntax leaked
-      // more than accepting it.
       const result = await run(["code", "anthropic", `--code=${SECRET}`, "--json"]);
 
       expect(result.code).toBe(0);
@@ -1671,8 +1633,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       // rejectArgs, which reports what it was given.
       const mistyped = await run(["cancel", "anthropic", `--code=${SECRET}`]);
 
-      // CliUsageError is exit 2 in this CLI; the point of the case is the body
-      // of the message, not the code.
       expect(mistyped.code).toBe(2);
       expect(mistyped.stderr).toContain("--code=<redacted>");
       expect(mistyped.output).not.toContain("SUPERSECRET123");
@@ -1685,9 +1645,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("--flow is parsed as a flag, not swallowed as the code", async () => {
-      // The positional used to be taken before the flags, so
-      // `code openai --flow f1` read `--flow` as the credential and then
-      // rejected `f1` as unexpected.
       const result = await run(
         ["code", "openai", "--flow", "flow-123", "--json"],
         { ...defaultDeps(), stdinImpl: stdinFrom(`${SECRET}\n`) },
@@ -1730,9 +1687,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("a space-separated --code is redacted too, not just the equals form", async () => {
-      // The equals form is one token; the space form is two, and reporting the
-      // leftovers verbatim printed the second one. Mistyping the option on a
-      // command that does not parse it is the reachable path.
       const cancel = await run(["cancel", "anthropic", "--code", SECRET]);
 
       expect(cancel.code).toBe(2);
@@ -1766,9 +1720,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       expect(withJson.code).toBe(0);
       expect(() => JSON.parse(withJson.stdout)).not.toThrow();
 
-      // A stray token after the inline option is still seen. Here it is read
-      // as the positional code, which collides with --code and is refused; the
-      // point is that it is not silently swallowed.
       const withGarbage = await run(["code", "anthropic", `--code=${SECRET}`, "nonsense"]);
       expect(withGarbage.code).toBe(2);
       expect(withGarbage.stderr).toContain("not both");
@@ -1788,9 +1739,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("only the first line of a pipe is the credential", async () => {
-      // Resolving the whole buffer would fold a trailing line into the value,
-      // so a pasted block with a stray newline would POST something the user
-      // never typed.
       const result = await run(
         ["code", "anthropic", "--json"],
         { ...defaultDeps(), stdinImpl: stdinFrom(`${SECRET}\ntrailing junk\n`) },
@@ -1809,10 +1757,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("a flag-shaped code after --code is still hidden", async () => {
-      // Redaction used to stop at the first `--`, reading the next token as a
-      // flag rather than a value. The shell hands over whatever was typed, so
-      // a credential that happens to start with `--`, or one placed after the
-      // end-of-options separator, went straight into the usage error.
       const dashed = await run(["cancel", "anthropic", "--code", "--SUPERSECRET123"]);
       expect(dashed.code).toBe(2);
       expect(dashed.output).not.toContain("SUPERSECRET123");
@@ -1825,9 +1769,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("a second positional is hidden, while a mistyped flag is still named", async () => {
-      // An unquoted redirect URL splits on spaces, so the tail of the code
-      // arrives as extra positionals. Reporting them verbatim is the same leak
-      // by another route.
       const split = await run(["code", "anthropic", "first", "SUPERSECRET123"]);
       expect(split.code).toBe(2);
       expect(split.output).not.toContain("SUPERSECRET123");
@@ -1876,9 +1817,6 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     });
 
     test("a bare carriage return ends the line too", async () => {
-      // The read stops at either line character. Narrowing it to \n alone
-      // would fold a CR-terminated paste and everything after it into the
-      // value, and the request would carry something the user never typed.
       const cr = new PassThrough() as AccountStdin;
       cr.isTTY = false;
       const pending = run(["code", "anthropic", "--json"], { ...defaultDeps(), stdinImpl: cr });
@@ -1942,14 +1880,14 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const inline = await run([
       "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", document,
     ]);
-    expect(inline.code).toBe(1);
+    expect(inline.code).toBe(2);
     expect(requests).toHaveLength(beforeInline);
     expect(inline.output).not.toContain(canary);
 
     const unsupported = await run([
       "import", "openai", "--format", "cockpit-tools", "--file", "/definitely/not/read.json",
     ]);
-    expect(unsupported.code).toBe(1);
+    expect(unsupported.code).toBe(2);
     expect(unsupported.stderr).toContain("unsupported_provider");
     expect(unsupported.stderr).not.toContain("source_read_failed");
 
@@ -1994,7 +1932,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const oversized = await run([
       "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin",
     ], { ...defaultDeps(), stdinImpl: stdinFrom("x".repeat(ACCOUNT_IMPORT_MAX_BYTES + 1)) });
-    expect(oversized.code).toBe(1);
+    expect(oversized.code).toBe(2);
     expect(oversized.stderr).toContain("invalid_document");
     expect(requests).toHaveLength(beforeOversized);
   });
@@ -2016,7 +1954,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const extra = await run([
       "import", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin", "google-antigravity", canary,
     ], { ...defaultDeps(), stdinImpl: stdinFrom(document) });
-    expect(extra.code).toBe(1);
+    expect(extra.code).toBe(2);
     expect(requests).toHaveLength(beforeExtra);
     expect(extra.output).not.toContain(canary);
   });
@@ -2047,7 +1985,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     for (const fixture of sourceCases) {
       const before = requests.length;
       const result = await run(fixture.args, fixture.deps ?? defaultDeps());
-      expect(result.code).toBe(1);
+      expect(result.code).toBe(2);
       expect(requests).toHaveLength(before);
       if (fixture.expected) expect(result.stderr).toContain(fixture.expected);
       expect(result.output).not.toContain(canary);
@@ -2059,7 +1997,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     const timedOut = await run([
       "import", "google-antigravity", "--accept-antigravity-risk", "--format", "cockpit-tools", "--stdin",
     ], { ...defaultDeps(), stdinImpl: silent, stdinTimeoutMs: 5 });
-    expect(timedOut.code).toBe(1);
+    expect(timedOut.code).toBe(2);
     expect(timedOut.stderr).toContain("stdin_timeout");
     expect(requests).toHaveLength(beforeSilent);
     expect(silent.listenerCount("data")).toBe(0);
@@ -2255,37 +2193,17 @@ describe("ocx account CLI (issue #180 matrix)", () => {
     }
   });
 
-  /**
-   * #3375 axis D. A reset credit is an irreversible spend, so a retried consume
-   * has to carry the same caller-owned identity rather than a fresh random one.
-   * This is the only place the CLI surface itself is observable: `requests`
-   * records the body the command actually sent.
-   */
   describe("account reset-credits --operation-id", () => {
     const OP_ID = "11111111-1111-4111-8111-111111111111";
 
-    function consumeRequests(): RecordedRequest[] {
-      return requests.filter(entry => entry.path === "/api/codex-auth/reset-credits/consume");
-    }
-
-    test("R7-a: the id reaches the consume body verbatim", async () => {
-      const result = await run(["reset-credits", "main", "--consume", "--yes", "--operation-id", OP_ID]);
-
-      expect(result.code).toBe(0);
-      const sent = consumeRequests();
-      expect(sent).toHaveLength(1);
-      expect(sent[0]!.body).toEqual({ accountId: "__main__", operationId: OP_ID });
-    });
-
-    test("R7-b: omitting the flag omits the key, not sends undefined", async () => {
-      const result = await run(["reset-credits", "main", "--consume", "--yes"]);
-
-      expect(result.code).toBe(0);
-      const sent = consumeRequests();
-      expect(sent).toHaveLength(1);
-      // Absent key, not `operationId: undefined`: the server distinguishes a
-      // caller who wants idempotency from one who did not ask for it.
-      expect(Object.prototype.hasOwnProperty.call(sent[0]!.body as object, "operationId")).toBe(false);
+    test("reset credit spending is refused with or without a retry identity", async () => {
+      for (const args of [[], ["--operation-id", OP_ID]]) {
+        const result = await run(["reset-credits", "main", "--consume", "--yes", ...args]);
+        expect(result.code).toBe(2);
+        expect(result.stderr).toContain("OCX dashboard");
+        expect(result.stderr).not.toContain(OP_ID);
+        expect(requests).toHaveLength(0);
+      }
     });
 
     test("R7-c: the id without --consume is a usage error, not a silent read", async () => {
@@ -2299,7 +2217,7 @@ describe("ocx account CLI (issue #180 matrix)", () => {
       const result = await run(["reset-credits", "main", "--consume", "--yes", "--operation-id", "nope"]);
 
       expect(result.code).toBe(2);
-      expect(result.stderr).toContain("UUIDv4");
+      expect(result.stderr).toContain("OCX dashboard");
       expect(requests).toHaveLength(0);
     });
 

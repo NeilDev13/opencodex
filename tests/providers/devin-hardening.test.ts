@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { normalizeDevinModelId } from "../../src/adapters/devin";
 import { mapOcxMessagesToDevin } from "../../src/adapters/devin";
-import { parseDevinAuthPaste, refreshDevinToken } from "../../src/oauth/devin";
+import { buildSignInUrl, parseDevinAuthPaste, refreshDevinToken } from "../../src/oauth/devin";
+import { DEFAULT_REGION } from "../../src/oauth/devin/types";
 import { DEVIN_DEFAULT_API_SERVER, resolveDevinApiBaseUrl, validateDevinApiBaseUrl } from "../../src/oauth/devin/api-base";
 import { registerUser } from "../../src/oauth/devin/register-user";
 import { anySignal } from "../../src/lib/abort";
@@ -84,6 +85,31 @@ describe("devin auth paste", () => {
     expect(() => parseDevinAuthPaste("this is not a token")).toThrow(/not a Devin auth token/i);
     expect(() => parseDevinAuthPaste("short")).toThrow(/not a Devin auth token/i);
     expect(() => parseDevinAuthPaste("   ")).toThrow(/No auth token pasted/i);
+  });
+});
+
+describe("devin browser sign-in URL", () => {
+  test("opts out of windsurf.com's hand-off to the Devin account page", () => {
+    // Without no_redirect=true, windsurf.com/windsurf/signin rewrites itself in
+    // the browser to app.devin.ai/auth/windsurf/continue, which drops client_id
+    // and response_type and never shows the token this login asks to paste.
+    const url = new URL(buildSignInUrl(DEFAULT_REGION));
+    expect(url.origin + url.pathname).toBe("https://windsurf.com/windsurf/signin");
+    expect(url.searchParams.get("no_redirect")).toBe("true");
+    expect(url.searchParams.get("response_type")).toBe("token");
+    expect(url.searchParams.get("client_id")).toBe(DEFAULT_REGION.oauthClientId);
+    expect(url.searchParams.get("redirect_uri")).toBe("show-auth-token");
+    expect(url.searchParams.get("prompt")).toBe("login");
+    expect(url.searchParams.get("state")).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  test("sends only the expected parameters and a fresh state per sign-in", () => {
+    const first = new URL(buildSignInUrl(DEFAULT_REGION));
+    const second = new URL(buildSignInUrl(DEFAULT_REGION));
+    expect([...first.searchParams.keys()].sort()).toEqual(
+      ["client_id", "no_redirect", "prompt", "redirect_uri", "response_type", "state"],
+    );
+    expect(first.searchParams.get("state")).not.toBe(second.searchParams.get("state"));
   });
 });
 
@@ -235,7 +261,6 @@ describe("devin cloud request shape", () => {
     const inner = fields(completion);
     expect(inner[2]).toEqual({ wire: 0, value: 64n });
     expect(inner[3]).toEqual({ wire: 0, value: 128_000n });
-    // #6 and #11 are not part of the message the service accepts.
     expect(inner[6]).toBeUndefined();
     expect(inner[11]).toBeUndefined();
   });
@@ -449,7 +474,6 @@ describe("devin status classification across the newly reachable trailer codes",
   test("a request the service will not accept is never retried", () => {
     expect(cls(400)).toEqual({ status: 400, retryable: false });
     expect(cls(404)).toEqual({ status: 404, retryable: false });
-    // 501 is the one 5xx a second attempt cannot change.
     expect(cls(501)).toEqual({ status: 501, retryable: false });
   });
 
@@ -482,8 +506,6 @@ describe("devin reasoning replay", () => {
   }
 
   test("an assistant turn's thinking and signature ride the prompt instead of being dropped", () => {
-    // The adapter used to assert this field did not exist and drop the chain,
-    // so a reasoning model re-derived it on every turn of a tool loop.
     const history = mapOcxMessagesToDevin(parsedWith([
       { role: "user", content: [{ type: "text", text: "hi" }] },
       {
@@ -497,7 +519,6 @@ describe("devin reasoning replay", () => {
     const assistant = history.find(m => m.role === "assistant");
     expect(assistant?.thinking).toBe("step one");
     expect(assistant?.signature).toBe("sig-abc");
-    // Reasoning must not leak into the visible text.
     expect(assistant?.content).toBe("answer");
   });
 
@@ -549,12 +570,6 @@ describe("devin reasoning replay", () => {
   });
 
   test("a signature-only tail block cannot steal the pair or drop the turn", () => {
-    // Encrypted-only reasoning parts (thinking: "" + signature) are real: the
-    // Responses parser emits them for opaque blobs. Picking one as the replay
-    // unit used to send a signature with no thinking and drop a reasoning-only
-    // turn outright. Fed through the real parser: direct part injection used to
-    // bypass the shapes replay actually carries (including the unsigned-item
-    // signature dump covered below).
     const reasoningOnly = mapOcxMessagesToDevin(parseRequest({
       model: "swe-2",
       input: [

@@ -43,7 +43,7 @@ impl Homes {
         fs::create_dir_all(&ocx).unwrap();
         fs::create_dir_all(&codex).unwrap();
         fs::write(codex.join("config.toml"), ORIGINAL_CONFIG).unwrap();
-        let port = ocx_child::daemon::pick_ephemeral_link_port().unwrap();
+        let port = common::unique_link_port();
         Self {
             scratch,
             ocx,
@@ -136,7 +136,7 @@ fn collect(dir: &Path, out: &mut BTreeMap<PathBuf, Vec<u8>>) {
 
 fn spawn_with_creds(mut cmd: std::process::Command) -> Child {
     cmd.stdin(Stdio::piped());
-    let mut child = cmd.spawn().unwrap();
+    let mut child = spawn_child(&mut cmd).unwrap();
     child
         .stdin
         .take()
@@ -364,7 +364,7 @@ fn detach_expect_link_holds_both_locks_from_its_check_through_the_restore() {
     );
     barrier.apply(&mut cmd, "expect-link-checked");
     cmd.stdin(Stdio::null());
-    let child = cmd.spawn().unwrap();
+    let child = spawn_child(&mut cmd).unwrap();
     assert!(
         barrier.wait_reached("expect-link-checked", Duration::from_secs(20)),
         "detach never reached its link check"
@@ -617,9 +617,15 @@ fn a_reattach_interrupted_after_its_state_write_never_restores_the_previous_link
 fn an_attach_over_an_unreadable_state_never_restores_the_files_it_snapshotted() {
     let homes = Homes::new("owner-link-unreadable-prior");
     let _home = homes.attach(LINK_B);
-    // Attach reads this as no prior state, yet its rollback snapshot keeps B's files.
-    fs::write(homes.state_path(), b"{not json").unwrap();
     attach_until_barrier(&homes, LINK_A, "attach-before-daemon-start", true);
+    // Up to v2.100.38 an attach read an unreadable state.json as no prior state, yet its rollback
+    // snapshot kept B's files. This build refuses such an attach; the snapshot can still be there.
+    let path = homes.ocx.join("child").join("attach-rollback.json");
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    snapshot["priorState"] = serde_json::Value::Null;
+    snapshot["stateBytes"] = serde_json::json!(b"{not json".to_vec());
+    fs::write(&path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
     assert_eq!(homes.owner()["linkId"], LINK_A);
     let report = assert_refused_untouched(&homes, LINK_A, 5, "conflict");
     assert_eq!(report["record"], "attach-rollback");
@@ -633,10 +639,10 @@ fn purge_removes_the_planted_binary_while_the_lifecycle_lock_is_held() {
     let bin_dir = fake_home.join(".cache").join("opencodex").join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let planted = bin_dir.join("ocx-child");
-    fs::copy(env!("CARGO_BIN_EXE_ocx-child"), &planted).unwrap();
+    copy_executable(env!("CARGO_BIN_EXE_ocx-child"), &planted);
     let _home = homes.attach(LINK_A);
     let barrier = Barrier::new(&homes.scratch.0, "purge");
-    let mut cmd = std::process::Command::new(&planted);
+    let mut cmd = common::process::command(&planted);
     cmd.args(["detach", "--purge", "--json", "--expect-link", LINK_A])
         .env("HOME", &fake_home)
         .env("OPENCODEX_HOME", &homes.ocx)
@@ -646,7 +652,7 @@ fn purge_removes_the_planted_binary_while_the_lifecycle_lock_is_held() {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     barrier.apply(&mut cmd, "purge-before-remove");
-    let child = cmd.spawn().unwrap();
+    let child = spawn_child(&mut cmd).unwrap();
     assert!(
         barrier.wait_reached("purge-before-remove", Duration::from_secs(20)),
         "detach never reached the purge"
@@ -747,7 +753,7 @@ fn planted_command(
     port: u16,
     args: &[&str],
 ) -> std::process::Command {
-    let mut cmd = std::process::Command::new(planted);
+    let mut cmd = common::process::command(planted);
     cmd.args(args)
         .env("HOME", fake_home)
         .env("OPENCODEX_HOME", ocx)
@@ -770,7 +776,7 @@ fn a_relay_of_another_home_keeps_the_planted_binary_from_being_purged() {
     let bin_dir = fake_home.join(".cache").join("opencodex").join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let planted = bin_dir.join("ocx-child");
-    fs::copy(env!("CARGO_BIN_EXE_ocx-child"), &planted).unwrap();
+    copy_executable(env!("CARGO_BIN_EXE_ocx-child"), &planted);
 
     let home = MockHomeServer::start(&raw_token(), KEY_ID, LINK_A);
     let tunnel = home.port.to_string();
@@ -786,15 +792,14 @@ fn a_relay_of_another_home_keeps_the_planted_binary_from_being_purged() {
     );
 
     let purge = |label: &str| {
-        let out = planted_command(
+        let out = output_child(&mut planted_command(
             &planted,
             &fake_home,
             &y.ocx,
             &y.codex,
             y.port,
             &["detach", "--purge", "--json", "--expect-link", LINK_B],
-        )
-        .output()
+        ))
         .unwrap();
         assert!(
             out.status.success(),
@@ -810,9 +815,15 @@ fn a_relay_of_another_home_keeps_the_planted_binary_from_being_purged() {
         "the purge removed a binary another home's relay runs from"
     );
 
-    let out = planted_command(&planted, &fake_home, &x.ocx, &x.codex, x.port, &["detach"])
-        .output()
-        .unwrap();
+    let out = output_child(&mut planted_command(
+        &planted,
+        &fake_home,
+        &x.ocx,
+        &x.codex,
+        x.port,
+        &["detach"],
+    ))
+    .unwrap();
     assert!(
         out.status.success(),
         "X detach failed: {}",
@@ -831,7 +842,7 @@ fn the_in_use_lock_file_stays_so_no_relay_can_lock_a_fresh_one_during_a_purge() 
     let bin_dir = fake_home.join(".cache").join("opencodex").join("bin");
     fs::create_dir_all(&bin_dir).unwrap();
     let planted = bin_dir.join("ocx-child");
-    fs::copy(env!("CARGO_BIN_EXE_ocx-child"), &planted).unwrap();
+    copy_executable(env!("CARGO_BIN_EXE_ocx-child"), &planted);
     let lock_path = bin_dir.join(".ocx-child-in-use.lock");
     let barrier = Barrier::new(&homes.scratch.0, "stable");
     let mut cmd = planted_command(
@@ -843,7 +854,7 @@ fn the_in_use_lock_file_stays_so_no_relay_can_lock_a_fresh_one_during_a_purge() 
         &["detach", "--purge", "--json", "--expect-link", LINK_A],
     );
     barrier.apply(&mut cmd, "purge-holding-in-use");
-    let child = cmd.spawn().unwrap();
+    let child = spawn_child(&mut cmd).unwrap();
     assert!(
         barrier.wait_reached("purge-holding-in-use", Duration::from_secs(20)),
         "the purge never took the in-use lock"

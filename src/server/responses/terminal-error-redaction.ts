@@ -1,4 +1,5 @@
 import { REDACTED_SECRET, SENSITIVE_KEY_PATTERN, redactSecretString, redactSecrets } from "../../lib/redact";
+import { isResolvedProviderHeaderSecret, resolvedProviderHeaderSecretsWithin } from "../../providers/provider-header-resolve";
 import {
   CREDENTIAL_SUBSTRING_MIN_LENGTH,
   SENT_VALUE_GUARD_SCAN_CHARS,
@@ -11,12 +12,12 @@ import {
 import { replaceSseDataPayload, sseDataPayload, type SseBlockRewrite } from "../sse-payload-rewrite";
 import { isUntypedBareUpstreamError } from "../bare-upstream-error";
 import { CYBER_POLICY_ERROR_CODE, isCyberPolicyCode, isCyberPolicyMessage, isTerminalRefusalCode, recognizedUpstreamError } from "../../lib/errors";
+import { isReplayRefusalCode } from "../../lib/upstream-retry";
 
-/**
- * A custom header carries a credential when a credential word is a whole segment of its name
- * (x-auth-token, x-proxy-secret), so a name that merely contains one (x-author) is not swept in.
- */
-const CREDENTIAL_HEADER_SEGMENT = /(?:^|[-_])(?:api[-_]?key|secret|passwd|password|credentials?|auth|token)(?:$|[-_])/i;
+// `key` alone covers vendor names such as Azure APIM's `ocp-apim-subscription-key`.
+const CREDENTIAL_HEADER_SEGMENT = /(?:^|[-_])(?:api[-_]?key|key|secret|passwd|password|credentials?|auth|token)(?:$|[-_])/i;
+// Protocol headers carry fixed vocabulary, never a credential, even when every value is masked.
+const PROTOCOL_HEADER = /^(?:content-type|accept|accept-encoding|user-agent)$/i;
 /** A split-out part made only of letters, dots and underscores reads as protocol vocabulary (response, type). */
 const PROTOCOL_WORD = /^[A-Za-z._]+$/;
 /** An SSE event line naming a protocol event, which masking never rewrites. */
@@ -43,7 +44,10 @@ function withEscapedSpelling(part: string): string[] {
  */
 function isPublicClassValue(key: string, value: unknown): boolean {
   if (typeof value !== "string") return false;
-  if (key === "code") return isTerminalRefusalCode(value) || isCyberPolicyCode(value) || recognizedUpstreamError({ code: value }) !== undefined;
+  if (key === "code") {
+    return isReplayRefusalCode(value) || isTerminalRefusalCode(value) || isCyberPolicyCode(value)
+      || recognizedUpstreamError({ code: value }) !== undefined;
+  }
   if (key === "type") return recognizedUpstreamError({ type: value }) !== undefined;
   return false;
 }
@@ -80,17 +84,14 @@ function keepPolicyEvidence(original: unknown, masked: unknown): unknown {
   return masked;
 }
 
-/**
- * Mask the selected outbound credential even when upstream echoes only its raw value. A secret
- * containing a quote, backslash or control character appears JSON-escaped inside an SSE payload,
- * so the escaped spelling is masked too. Custom credential headers count as well as the fixed list,
- * and every part a server could authenticate with on its own is masked once it is long enough not
- * to occur in copy by chance and is not a protocol word. The full credential is masked at any
- * length. Spans are merged before replacement, so overlapping credentials leave nothing between them.
- */
-export function createOutboundCredentialMask(outboundHeaders: Record<string, string>): (text: string) => string {
+/** Mask the selected outbound credential even when upstream echoes only its raw value. */
+export function createOutboundCredentialMask(
+  outboundHeaders: Record<string, string>,
+  options: { includeAllValues?: boolean } = {},
+): (text: string) => string {
   const secrets = Object.entries(outboundHeaders)
-    .filter(([name]) => SENSITIVE_KEY_PATTERN.test(name) || CREDENTIAL_HEADER_SEGMENT.test(name))
+    .filter(([name, value]) => (options.includeAllValues === true && !PROTOCOL_HEADER.test(name))
+      || SENSITIVE_KEY_PATTERN.test(name) || CREDENTIAL_HEADER_SEGMENT.test(name) || isResolvedProviderHeaderSecret(value))
     .flatMap(([name, value]) => {
       const credential = /^(?:authorization|proxy-authorization)$/i.test(name)
         ? value.replace(/^\S+\s+/, "")
@@ -100,19 +101,14 @@ export function createOutboundCredentialMask(outboundHeaders: Record<string, str
         .filter(part => part.length >= CREDENTIAL_SUBSTRING_MIN_LENGTH && !PROTOCOL_WORD.test(part))]);
       return [...parts].flatMap(withEscapedSpelling);
     });
+  const embedded = Object.values(outboundHeaders).flatMap(resolvedProviderHeaderSecretsWithin).flatMap(withEscapedSpelling);
   // Indexed once per request: masking each string of a frame is then linear in that string alone.
-  const index = new SecretIndex(secrets);
+  const index = new SecretIndex([...secrets, ...embedded]);
   return (text) => maskSecretSpans(text, REDACTED_SECRET, index);
 }
 
-/**
- * The mask for copy a terminal boundary synthesizes from upstream evidence (verdict tails, policy
- * terminals, buffered error presentations). Beyond the exact credential mask, copy that repeats any
- * value this request sent is refused whole ({@link createSentValueGuard}: credential-named values
- * whole or by any 8+ character excerpt, other non-correlation values whole at 8+). Only the scanned
- * head of the copy is returned, so nothing unread is emitted. Request-correlation identifiers are
- * not credentials and are left to diagnostics, as the outbound registry leaves them.
- */
+// The mask for copy a terminal boundary synthesizes from upstream evidence (verdict tails, policy
+// terminals, buffered error presentations).
 export function createSynthesizedCopyMask(
   outboundHeaders: Record<string, string>,
   repeatsSentValue = createSentValueGuard(outboundHeaders),
@@ -287,14 +283,7 @@ export function createForwardedEvidenceRedaction(
   };
 }
 
-/**
- * Mask upstream diagnostics before either SSE delivery or buffered JSON reconstruction. Bare evidence
- * passes through unchanged: an untyped envelope reaches no client (every delivery path ends in a
- * terminal boundary or the buffered collector, which withhold it and build the terminal from guarded
- * copy), and a typed `error` frame is redacted by the boundary after it is classified
- * ({@link createForwardedEvidenceRedaction}), so the boundary behind the tee rewrite classifies the
- * provider's own frame exactly as the inspector does.
- */
+/** Mask upstream diagnostics before either SSE delivery or buffered JSON reconstruction. */
 export function createTerminalErrorRedactionBlockRewrite(
   outboundHeaders: Record<string, string>,
   maskCredential = createOutboundCredentialMask(outboundHeaders),

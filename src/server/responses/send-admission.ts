@@ -1,15 +1,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
+import { currentTurnReplayState, turnReplayRefusal, type TurnReplayState } from "../../lib/turn-replay-gate";
+import { projectReplayRefusal, retainReplayRefusal, UPSTREAM_RESET_REPLAY_REFUSED_CODE } from "../../lib/upstream-retry";
 
-/**
- * Combo admission, checked again at the physical send.
- *
- * A Combo child and a Combo the router collapses to one pick check the key's model scope and paid
- * consent before they dispatch, then still wait on transport and sidecar preparation and on provider
- * pacing. Either can be withdrawn during those waits, so the send boundary checks again.
- *
- * Each request runs in its own slot, nested in the slot of the request or Combo loop that started it.
- * A send passes every check up that chain, and a check a nested request adds stays in its own slot.
- */
 interface SendAdmission {
   parent: SendAdmission | undefined;
   /** The answer for a request that may no longer send, or undefined while it still may. */
@@ -26,10 +18,13 @@ export class SendAdmissionRefusedError extends Error {
   }
 }
 
-/**
- * Run one dispatch in a new slot nested in the current one. A refused send answers with its refusal,
- * whatever the dispatch made of the thrown error.
- */
+export class TurnReplaySealedError extends Error {
+  constructor() {
+    super("The turn was already dispatched and may not be sent again");
+    this.name = "TurnReplaySealedError";
+  }
+}
+
 export async function runWithSendAdmission(
   refusal: (() => Response | undefined) | undefined,
   run: () => Promise<Response>,
@@ -46,7 +41,6 @@ export async function runWithSendAdmission(
   return { response: admission.refused, refused: true };
 }
 
-/** Open the slot of one request. */
 export async function withSendAdmissionScope(run: () => Promise<Response>): Promise<Response> {
   return (await runWithSendAdmission(undefined, run)).response;
 }
@@ -61,7 +55,6 @@ function assertAdmitted(innermost: SendAdmission | undefined): void {
   for (let admission = innermost; admission; admission = admission.parent) {
     const refused = admission.refusal?.();
     if (!refused) continue;
-    // Every slot from the send up to the one whose check failed answers with this refusal.
     for (let marked = innermost; marked; marked = marked.parent) {
       marked.refused = refused;
       if (marked === admission) break;
@@ -75,15 +68,22 @@ export function assertSendAdmission(): void {
   assertAdmitted(admissionScope.getStore());
 }
 
-/**
- * Bind the current request's admission for work that socket callbacks start outside the request's
- * async context. `assert` checks a frame before it is written, and `run` keeps an HTTP fallback in
- * the request's admission, so its own physical send is checked.
- */
-export function captureSendAdmission(): { assert(): void; run<T>(work: () => T): T } {
+export function assertTurnReplayAdmission(
+  state: TurnReplayState | undefined = currentTurnReplayState(),
+  innermost: SendAdmission | undefined = admissionScope.getStore(),
+): void {
+  if (turnReplayRefusal(state) === undefined) return;
+  if (!innermost) throw new TurnReplaySealedError();
+  innermost.refused ??= retainReplayRefusal(projectReplayRefusal(UPSTREAM_RESET_REPLAY_REFUSED_CODE, true));
+  throw new SendAdmissionRefusedError();
+}
+
+export function captureSendAdmission(): { assert(): void; run<T>(work: () => T): T; readonly turn: TurnReplayState | undefined } {
   const captured = admissionScope.getStore();
+  const turn = currentTurnReplayState();
   return {
-    assert: () => assertAdmitted(captured),
+    assert: () => { assertAdmitted(captured); assertTurnReplayAdmission(turn, captured); },
     run: work => captured ? admissionScope.run(captured, work) : work(),
+    turn,
   };
 }

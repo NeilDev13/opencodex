@@ -34,18 +34,22 @@ async function emittedParameters(
   return body.tools?.[0]?.function.parameters;
 }
 
-/** Every node that carries $ref alongside any other key — what Moonshot rejects. */
-function siblingRefPaths(node: unknown, path = "$"): string[] {
+const SCHEMA_MAP_KEYS = new Set([
+  "properties", "patternProperties", "$defs", "definitions", "dependentSchemas", "dependencies",
+]);
+
+/** Every schema node that carries $ref alongside any other key — what Moonshot rejects. */
+function siblingRefPaths(node: unknown, path = "$", inMap = false): string[] {
   if (Array.isArray(node)) {
-    return node.flatMap((item, index) => siblingRefPaths(item, `${path}[${index}]`));
+    return node.flatMap((item, index) => siblingRefPaths(item, `${path}[${index}]`, false));
   }
   if (!node || typeof node !== "object") return [];
   const record = node as Record<string, unknown>;
   const keys = Object.keys(record);
-  const found = keys.includes("$ref") && keys.length > 1 ? [path] : [];
+  const found = !inMap && keys.includes("$ref") && keys.length > 1 ? [path] : [];
   return [
     ...found,
-    ...keys.flatMap(key => siblingRefPaths(record[key], `${path}.${key}`)),
+    ...keys.flatMap(key => siblingRefPaths(record[key], `${path}.${key}`, !inMap && SCHEMA_MAP_KEYS.has(key))),
   ];
 }
 
@@ -115,12 +119,84 @@ describe("Moonshot tool schema normalization (issue #2673)", () => {
       format: "uuid",
       description: "Target thread UUID for heartbeat automations.",
     });
-    // description-only siblings were already tolerated, but must still resolve to a real schema.
     expect(defs.__schema5).toEqual({
       type: "string",
       minLength: 1,
       description: "Short automation name.",
     });
+  });
+
+  test("treats property names that match schema keywords as names, not keywords", async () => {
+    const member = { $ref: "#/$defs/Str", description: "d" };
+    const parameters = await emittedParameters("https://api.moonshot.ai/v1", {
+      name: "keyword_named_properties",
+      description: "Properties named like schema keywords.",
+      parameters: {
+        type: "object",
+        properties: {
+          value: structuredClone(member),
+          default: structuredClone(member),
+          enum: structuredClone(member),
+          const: structuredClone(member),
+          $ref: structuredClone(member),
+          properties: structuredClone(member),
+        },
+        dependentRequired: { properties: ["value"] },
+        $defs: { Str: { type: "string", minLength: 1 } },
+      },
+    });
+
+    const properties = parameters?.properties as Record<string, unknown>;
+    const expected = { type: "string", minLength: 1, description: "d" };
+    // Every member is a schema and is repaired the same way, whatever its name.
+    for (const name of ["value", "default", "enum", "const", "$ref", "properties"]) {
+      expect(properties[name]).toEqual(expected);
+    }
+    // The name map itself gains no keywords, so no phantom parameter appears.
+    expect(Object.keys(properties).sort()).toEqual(["$ref", "const", "default", "enum", "properties", "value"]);
+    expect(parameters?.dependentRequired).toEqual({ properties: ["value"] });
+    expect(siblingRefPaths(parameters)).toEqual([]);
+
+    const extended = await emittedParameters("https://api.moonshot.ai/v1", {
+      name: "keyword_named_maps_and_composed_ref",
+      description: "Keyword-named members across schema maps and $ref composition.",
+      parameters: {
+        type: "object",
+        properties: {
+          composed: {
+            $ref: "#/$defs/Base",
+            properties: {
+              default: { $ref: "#/$defs/Str", maxLength: 10 },
+            },
+          },
+        },
+        patternProperties: { default: structuredClone(member) },
+        dependentSchemas: { properties: structuredClone(member) },
+        dependencies: {
+          properties: ["composed"],
+          default: structuredClone(member),
+        },
+        $defs: {
+          Str: { type: "string", minLength: 1 },
+          default: structuredClone(member),
+          Base: {
+            type: "object",
+            properties: { default: { type: "string", minLength: 3 } },
+          },
+        },
+      },
+    });
+    const composed = (extended?.properties as Record<string, Record<string, unknown>>).composed!;
+    expect((composed.properties as Record<string, unknown>).default).toEqual({
+      type: "string",
+      minLength: 3,
+      maxLength: 10,
+    });
+    expect((extended?.patternProperties as Record<string, unknown>).default).toEqual(expected);
+    expect((extended?.dependentSchemas as Record<string, unknown>).properties).toEqual(expected);
+    expect(extended?.dependencies).toEqual({ properties: ["composed"], default: expected });
+    expect((extended?.$defs as Record<string, unknown>).default).toEqual(expected);
+    expect(siblingRefPaths(extended)).toEqual([]);
   });
 
   test("leaves a bare $ref pointing at its definition", async () => {
@@ -216,22 +292,13 @@ describe("Moonshot tool schema normalization (issue #2673)", () => {
     expect(siblingRefPaths(parameters)).toEqual([]);
     const properties = parameters?.properties as Record<string, Record<string, unknown>>;
     const value = properties.value!;
-    // Set-valued assertions compose: neither side loses a member.
     expect(value.required).toEqual(["a", "b"]);
     expect(Object.keys(value.properties as Record<string, unknown>).sort()).toEqual(["a", "b"]);
     // Scalar assertions keep the narrowing overwrite - the node means the tighter bound.
     expect(value.minLength).toBe(5);
-    // A keyword only the target carries survives.
     expect(value.enum).toEqual(["x", "y"]);
   });
 
-  // BUG-R6: "the node narrows the target" was asserted, never enforced.
-  //
-  // The test above uses a node whose minLength is TIGHTER than the target's, so a plain
-  // overwrite and a real narrowing are indistinguishable there. When the node is LOOSER,
-  // the two diverge and the overwrite ships the weaker contract - the opposite of what
-  // the comment claims and of what `$ref` means under 2020-12, where the node and its
-  // target both apply.
   test("a looser sibling assertion does not relax the target", async () => {
     const parameters = await emittedParameters("https://api.moonshot.ai/v1", {
       name: "loosening_tool",

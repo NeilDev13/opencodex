@@ -1,22 +1,8 @@
+import type { JevQuotaPacingReport } from "../../lib/jev-quota-pacing-report";
+import { nativeAutoSendObserver, prepareNativeAutoSpeed } from "../native-auto-speed";
 import { clientFacingModelLabel } from "../../lib/error-destination";
-/**
- * Native Chat and Messages candidates inside the combo loop.
- *
- * Each opted-in ingress hands the combo its `ComboProtocolSource`; without one nothing here
- * runs. Messages supports canonical strict failover children without effort rewriting.
- * For the candidate the
- * combo is about to dispatch, the concrete route is settled the way the Chat ingress settles a
- * single route, and the native Chat lane's own eligibility rule decides whether the child goes
- * native. A native child runs `runNativeChatAttempt` (through the source) on the attempt the combo
- * already opened, with the combo's per-target budget, the client's abort signal and the turn
- * lease, built from a fresh copy of the source body; every other candidate keeps the bridge.
- * Under `unrepresentable: "reject"` a candidate whose path would drop a requested feature is never
- * picked, and a combo whose every enabled candidate is skipped answers the ingress refusal.
- *
- * No `./` sibling import on purpose: `core-options.ts` names this module's types, so an edge back
- * into the owner graph would close a cycle.
- */
-import type { OcxConfig } from "../../types";
+/** Native Chat and Messages candidates inside the combo loop. */
+import type { OcxComboSpeedTier, OcxConfig } from "../../types";
 import type { RouteResult } from "../../router";
 import type { AdmissionModelScope } from "../admission-model-scope";
 import type { AdmissionLease } from "../../lib/admission";
@@ -33,12 +19,15 @@ import {
   sealRequestAttemptIdentity,
   type RequestLogContext,
 } from "../request-log";
-import { captureRouteStaticPolicy, routeConcreteModel } from "../../router";
+import { captureRouteStaticPolicy, routeComboTargetModel } from "../../router";
+import { resolveComboTargetProvider } from "../../combos/target-provider";
 import { comboDefaultEffort, concreteComboRequestBody, getCombo, type JevDecision } from "../../combos";
 import { comboAdvertisesEffortUnion } from "../../combos/capability-policy";
 import { comboStripsReasoningControls, stripUnsupportedReasoningControls } from "../../combos/request";
+import { comboBlocksSpeedTier } from "../../combos/speed";
 import { clampComboCallerEffort } from "../../combos/request-capability";
 import { supportedLadderFor } from "../effort-policy";
+import { isNewReasoningLevel } from "../../reasoning-effort";
 import { applyDroidReasoningDefault } from "../droid-reasoning-default";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { resolveOpenCodeGoTransport } from "../../providers/opencode-go-transport";
@@ -80,11 +69,12 @@ function hasUnnamedInlineToolDefinition(body: Record<string, unknown>): boolean 
 import { isRequestExecutionBudget } from "../../lib/request-execution-budget";
 import { markResponseNonReplayable } from "../../lib/upstream-retry";
 import { redactSecretString } from "../../lib/redact";
-import { upstreamWireForAdapter } from "../../protocols/contract";
+import { upstreamWireForAdapter, type ProtocolReasonCode } from "../../protocols/contract";
+import { forcedMessagesToolChoiceHandling, withAutoMessagesToolChoice } from "../../protocols/forced-tool-choice";
 import { checkRepresentable, unrepresentableMessage } from "../../protocols/guard";
 import { deliveryModeForLane, requestPathForLane } from "../../protocols/path";
 import { resolveProtocolSettings } from "../../protocols/settings";
-import { addProtocolEntryReason, markAttemptProtocolPath, markProtocolBlocked } from "../../protocols/trace";
+import { addProtocolEntryReason, addProtocolReason, markAttemptProtocolPath, markProtocolBlocked } from "../../protocols/trace";
 import { markClientWire } from "../inference/client-wire";
 
 type Rec = Record<string, unknown>;
@@ -99,7 +89,9 @@ export interface NativeComboChildRun {
   attemptHandle: InferenceAttempt;
   sendBudget: RequestExecutionBudget;
   comboDispatchPermit?: SingleUseDispatchPermit;
+  comboSpeedTiers?: readonly OcxComboSpeedTier[];
   turnAdmissionLease?: AdmissionLease;
+  onWireSend?: () => void;
   onFirstOutput: () => void;
   /** Reports to the combo's child callbacks; it never writes the parent's final row itself. */
   finishLog: NativeChatFinishLog;
@@ -117,6 +109,10 @@ interface NativeMessagesComboSource {
   readonly inbound: "messages";
   readonly envelope: ProtocolEnvelope;
   readonly selector?: NativeMessagesSelector;
+  /** Called for the accepted Messages or bridge child before the parent log can finalize. */
+  onChildCommitted?(childLog: RequestLogContext, native: boolean): void;
+  /** Called for a non-replayable failed child whose response will be served. */
+  onChildFailed?(childLog: RequestLogContext, native: boolean): void;
   dispatchNativeChild(input: Omit<NativeComboChildRun, "finishLog"> & { finishLog: NativeMessagesFinishLog }): Promise<Response>;
 }
 
@@ -124,27 +120,27 @@ export type ComboProtocolSource = NativeChatComboSource | NativeMessagesComboSou
 
 /** The native plan for one dispatch: the settled route and its own fresh body. */
 export interface NativeComboChildPlan {
+  quotaPacing?: JevQuotaPacingReport;
   route: RouteResult;
   body: Rec;
   sendBudget: RequestExecutionBudget;
+  comboSpeedTiers?: readonly OcxComboSpeedTier[];
+  /** Why this child's forced `tool_choice` was replaced with "auto". */
+  forcedChoiceReason?: ProtocolReasonCode;
 }
 
 export interface ComboProtocolLanes {
-  /** Pick predicate. False for a candidate the `reject` policy skips or a translated child of a native-only tool. */
   pickable(target: ComboTarget): boolean;
   /** The ingress refusal when every enabled candidate was skipped; otherwise undefined. */
   refusal(): Response | undefined;
-  /**
-   * The native plan for the candidate about to dispatch, or undefined to keep the bridge.
-   * `decisionOwnsEffort` is the caller's pre-decision reading of `jevEffortMode`: re-reading a
-   * combo the management API can replace mid-decision would split this lane from its log label.
-   */
   nativeChild(
     target: ComboTarget,
     targetRoute: RouteResult,
     targetSendBudget: TransientSendBudget | undefined,
     initialDecision: Pick<JevDecision, "effort"> | undefined,
     decisionOwnsEffort: boolean,
+    comboSpeedTiers?: readonly OcxComboSpeedTier[],
+    jevQuotaPacing?: boolean,
   ): NativeComboChildPlan | undefined;
 }
 
@@ -154,13 +150,11 @@ interface CandidateVerdict {
   nativeOnly?: true;
 }
 
-/** Build opt-in native eligibility and child plans; only the initial plan applies a JEV choice. */
 export function createComboProtocolLanes(input: {
   source: ComboProtocolSource | undefined;
   req: Request;
   config: OcxConfig;
   logCtx: RequestLogContext;
-  /** The request's resolved model-scope snapshot; internal callers carry the caller's scope. */
   admissionScope: AdmissionModelScope | undefined;
   droidDefaultEffort?: string;
   comboId: string;
@@ -230,7 +224,7 @@ export function createComboProtocolLanes(input: {
     let verdict: CandidateVerdict = {};
     let targetRoute: RouteResult | undefined;
     try {
-      targetRoute = routeConcreteModel(config, key);
+      targetRoute = routeComboTargetModel(config, target);
     } catch {
       // Not evidence about the path; dispatch keeps the existing routing failure surface.
       targetRoute = undefined;
@@ -275,7 +269,7 @@ export function createComboProtocolLanes(input: {
     refusal: () => {
       if (!reject) return undefined;
       const enabled = targets.filter(target => {
-        const provider = config.providers[target.provider];
+        const provider = resolveComboTargetProvider(config, target).provider;
         return provider !== undefined && provider.disabled !== true;
       });
       if (enabled.length === 0) return undefined;
@@ -290,15 +284,30 @@ export function createComboProtocolLanes(input: {
         400, unrepresentableMessage(features), "invalid_request_error", "unsupported_feature",
       ), inbound);
     },
-    nativeChild: (target, targetRoute, targetSendBudget, initialDecision, decisionOwnsEffort) => {
+    nativeChild: (target, targetRoute, targetSendBudget, initialDecision, decisionOwnsEffort, comboSpeedTiers, jevQuotaPacing) => {
+      // Pacing accelerates Codex subscription sends only, and those leave through the bridge.
+      if (jevQuotaPacing) comboSpeedTiers = [];
       // Without the request's execution budget a native child could not share its sends, so it
       // keeps the bridge rather than opening a tracker of its own.
       if (!isRequestExecutionBudget(targetSendBudget)) return undefined;
       const route = settle(target, targetRoute);
       if (!nativeEligible(target, route)) return undefined;
+      if (inbound === "messages" && initialDecision) return undefined;
+      // releaseBody matches this copy by identity when the child fails.
       const body = envelope.freshBody();
+      const quotaPacing = prepareNativeAutoSpeed(config, body, "in-place", jevQuotaPacing)?.report;
       body.model = selector(target);
-      if (inbound === "messages") return initialDecision ? undefined : { route, body, sendBudget: targetSendBudget };
+      if (quotaPacing) comboSpeedTiers = [];
+      if (inbound === "messages") {
+        const callerTier = typeof body.service_tier === "string" ? body.service_tier : undefined;
+        if (comboBlocksSpeedTier(comboSpeedTiers, undefined, callerTier)) delete body.service_tier;
+        const forcedChoice = forcedMessagesToolChoiceHandling(body, route.modelId, config,
+          source.inbound === "messages" ? source.selector?.clientUserAgent : undefined);
+        if (forcedChoice?.action !== "auto") return { route, body, sendBudget: targetSendBudget, quotaPacing };
+        // In place, because releaseBody knows this copy by identity.
+        Object.assign(body, withAutoMessagesToolChoice(body));
+        return { route, body, sendBudget: targetSendBudget, quotaPacing, forcedChoiceReason: forcedChoice.reason };
+      }
       applyDroidReasoningDefault(body, droidDefaultEffort, {
         provider: targetRoute.provider,
         modelId: targetRoute.modelId,
@@ -321,7 +330,8 @@ export function createComboProtocolLanes(input: {
         if (initialDecision.effort === null) delete body.reasoning_effort;
         else body.reasoning_effort = initialDecision.effort;
       } else applyComboEffort(body, config, comboId, target, targetRoute);
-      return { route, body, sendBudget: targetSendBudget };
+      if (jevQuotaPacing) delete body.service_tier;
+      return { route, body, sendBudget: targetSendBudget, comboSpeedTiers, quotaPacing };
     },
   };
 }
@@ -356,8 +366,10 @@ function applyComboEffort(
   const hadEffort = Object.hasOwn(body, "reasoning_effort");
   // With no string anywhere, a present top-level value (an explicit null) is passed on as before.
   const callerEffort = typeof body.reasoning_effort === "string" ? body.reasoning_effort
-    // The parser reads a nested effort only when it is a level it knows; anything else is no effort.
-    : typeof nested === "string" && OUTPUT_CONFIG_EFFORTS.has(nested) ? nested
+    // A nested effort counts when it is a level name; the target decides about a new one (#10031).
+    // A forced default wins over a new one here, as it did when the name was ignored.
+    : typeof nested === "string" && (OUTPUT_CONFIG_EFFORTS.has(nested)
+      || (isNewReasoningLevel(nested) && combo.defaultEffortMode !== "force")) ? nested
     : hadEffort ? body.reasoning_effort : undefined;
   const shaped = concreteComboRequestBody(
     callerEffort !== undefined || hadEffort ? { reasoning: { effort: callerEffort } } : {},
@@ -386,15 +398,7 @@ export interface ComboChildCallbacks {
   onResponseComplete(model: string): void;
 }
 
-/**
- * Run one native child on the attempt the combo opened, and mark its client wire.
- *
- * The child's outcomes map onto the combo's existing child callbacks: a terminal or cancellation
- * after the response was handed over publishes through the gate (and so reaches the parent's
- * final-row owner only once the combo commits), while a failure answered before that is left to
- * the combo's ordinary failure path. A non-OK answer produced after output was observed is marked
- * non-replayable, so the combo stops instead of re-running a turn that already ran upstream.
- */
+/** Run one native child on the attempt the combo opened, and mark its client wire. */
 export async function dispatchNativeComboChild(input: {
   source: ComboProtocolSource;
   plan: NativeComboChildPlan;
@@ -410,10 +414,14 @@ export async function dispatchNativeComboChild(input: {
   const { plan, logCtx, childLog, attempt, startedAt, callbacks } = input;
   const inbound = input.source.inbound;
   childLog.providerAdapter = plan.route.provider.adapter;
+  // Match the bridge child's physical identity so the combo merge never records the
+  // configured selector as the wire or resolved model.
+  childLog.model = plan.route.modelId;
   markAttemptProtocolPath(attempt, {
     mode: deliveryModeForLane(inbound, "native", inbound),
     requestPath: requestPathForLane(inbound, "native", inbound),
   });
+  if (plan.forcedChoiceReason) addProtocolReason({ activeAttempt: attempt }, plan.forcedChoiceReason);
   let outputSeen = false;
   const finishLog: NativeChatFinishLog = (status, message, closeReason = "non_stream") => {
     if (message) childLog.upstreamError = redactSecretString(message).slice(0, 500);
@@ -447,6 +455,8 @@ export async function dispatchNativeComboChild(input: {
     attemptHandle,
     sendBudget: plan.sendBudget,
     comboDispatchPermit: input.comboDispatchPermit,
+    comboSpeedTiers: plan.comboSpeedTiers,
+    onWireSend: nativeAutoSendObserver(attempt, plan.quotaPacing),
     ...(input.turnAdmissionLease ? { turnAdmissionLease: input.turnAdmissionLease } : {}),
     onFirstOutput: () => {
       outputSeen = true;

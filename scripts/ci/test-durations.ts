@@ -15,20 +15,24 @@
  * macOS or Windows, never all three (#6982). A file measured in several logs records the mean of its
  * samples, which is why each table reads only its own platforms' logs.
  *
+ * Only a batch with one process at a time measures its files. The self-hosted Linux shards run four
+ * workers, whose output arrives in completed files, so their batches are ignored and the macOS shards and
+ * any hosted Linux shard supply the shared table.
+ *
  * Refresh both from one green `lane=all` dispatch on dev. `gh run view --log` refuses a run this
  * large, so read one job at a time:
  *
  *   gh run view <run-id> --job <job-id> --log > .tmp/<job>.log            (every suite shard)
- *   bun scripts/ci/test-durations.ts refresh --source "run <run-id>, ..." <test N/4 and macos N/4 logs>
+ *   bun scripts/ci/test-durations.ts refresh --source "run <run-id>, ..." <macos N/4 logs, and test N/2 logs of hosted runners>
  *   bun scripts/ci/test-durations.ts refresh --table scripts/ci/test-durations.windows.tsv \
- *     --source "run <run-id>, ..." <windows N/9 logs>
+ *     --source "run <run-id>, ..." <windows N/8 logs>
  *
  * Windows shards print their group headers with backslashes (`tests\a\b.test.ts:`); those paths are
  * stored with forward slashes, the form `run-bun-test-batches.sh` looks up.
  *
  * Files measured in the logs replace their rows; rows for files that still exist are kept; rows for
- * files that no longer exist are dropped. Attribution sweeps (a failed shard re-running files one at a
- * time) are ignored because they do not measure the batch shape the table is used for.
+ * files that no longer exist are dropped. Repeated batches, attribution sweeps and diagnostic runs of
+ * a failed shard are ignored because they do not measure a file's first run in its batch.
  */
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -68,7 +72,7 @@ export function parseJobLog(text: string): Map<string, number[]> {
     if (batch) {
       state.previousEnd = at;
       state.file = null;
-      state.attribution = batch[1]!.includes("attribution");
+      state.attribution = /attribution|repeat|diagnosis/.test(batch[1]!) || Number(/, (\d+) workers\)$/.exec(batch[1]!)?.[1] ?? 1) > 1;
       continue;
     }
     const file = FILE_HEADER.exec(body);

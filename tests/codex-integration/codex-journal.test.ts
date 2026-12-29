@@ -11,6 +11,8 @@ import {
 } from "../../src/codex/subagent-defaults";
 import { SPAWN_BUDGET_MS } from "../helpers/test-budget";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { buildProfileFile } from "../../src/codex/inject/config-toml";
+import { describeUnverifiedJournal } from "../../src/codex/journal";
 
 const repoRoot = dirname(fileURLToPath(new URL("../../package.json", import.meta.url)));
 
@@ -38,6 +40,37 @@ describe("codex-journal", () => {
 
   afterEach(() => {
     removeTreeWithRetry(testDir);
+  });
+
+  test("journal diagnosis distinguishes empty, absent, recorded and unreadable artifacts", () => {
+    const path = join(testDir, "opencodex-journal.json");
+    const original = readFileSync(join(testDir, "config.toml")).toString("base64");
+    const record = { version: 1, originalConfig: original, originalProfile: "", injectedConfigHash: "a".repeat(64) };
+    writeFileSync(path, JSON.stringify(record));
+    expect(describeUnverifiedJournal(testDir).slice(0, 2)).toEqual([
+      "config.toml: matches original. Injected state recorded.",
+      "opencodex.config.toml: now absent. Injected state not recorded.",
+    ]);
+    writeFileSync(join(testDir, "opencodex.config.toml"), "");
+    expect(describeUnverifiedJournal(testDir)).toEqual([]);
+    writeFileSync(path, JSON.stringify({ ...record, injectedConfigHash: "invalid" }));
+    expect(describeUnverifiedJournal(testDir)).toEqual(["Codex journal contains invalid injected-state evidence."]);
+    writeFileSync(path, JSON.stringify({ ...record, originalConfig: "???" }));
+    expect(describeUnverifiedJournal(testDir)).toEqual(["Codex journal contains an unreadable original snapshot."]);
+  });
+
+  test("journal diagnosis names each unreadable current file", () => {
+    writeFileSync(join(testDir, "opencodex-journal.json"), JSON.stringify({
+      version: 1, originalConfig: "", originalProfile: null,
+    }));
+    mkdirSync(join(testDir, "opencodex.config.toml"));
+    expect(describeUnverifiedJournal(testDir)).toEqual(["opencodex.config.toml could not be read safely."]);
+
+    writeFileSync(join(testDir, "config.toml"), Buffer.alloc(1024 * 1024 + 1));
+    expect(describeUnverifiedJournal(testDir)).toEqual([
+      "config.toml could not be read safely.",
+      "opencodex.config.toml could not be read safely.",
+    ]);
   });
 
   test("writeJournal creates journal file", () => {
@@ -558,7 +591,7 @@ describe("codex-journal", () => {
   });
 
   test("removeCodexConfig is a successful no-op when Codex is not installed", () => {
-    writeFileSync(join(testDir, "opencodex.config.toml"), 'openai_base_url = "http://127.0.0.1:10100/v1"\n', "utf8");
+    writeFileSync(join(testDir, "opencodex.config.toml"), buildProfileFile(10100), "utf8");
     rmSync(join(testDir, "config.toml"));
     const r = runScript(testDir, `
       const { removeCodexConfig, restoreNativeCodex } = require("./src/codex/inject");
@@ -1136,14 +1169,9 @@ describe("codex-journal", () => {
     const restore = source.slice(source.indexOf("export function restoreJournalState"));
     const body = restore.slice(0, restore.indexOf("\nexport "));
 
-    // The unlink result must decide profileRestored. The pre-fix shape set it
-    // unconditionally after a swallowed try/catch.
     expect(body).not.toMatch(/catch \{ \/\* ignore \*\/ \}\s*\n\s*\}\s*\n\s*profileRestored = true;/);
-    // ENOENT is the one benign unlink failure: the file is already gone, which is the
-    // outcome the removal wanted.
     expect(body).toContain('=== "ENOENT"');
-    // And completeness still gates journal deletion.
-    expect(body).toMatch(/if \(complete\) \{\s*try \{ publishCodexArtifact\(JOURNAL_PATH, held, \(_path, hooks\) => removeJournal\(hooks\)\)/);
+    expect(body).toMatch(/if \(complete(?: && !options\.deferRemoval)?\) \{\s*try \{ publishCodexArtifact\(JOURNAL_PATH, held, \(_path, hooks\) => removeJournal\(hooks\)\)/);
   });
 
   test("a sibling instance neither restores, injects over, nor drops the live owner's journal", () => {

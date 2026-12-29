@@ -74,6 +74,7 @@ opencodex state root does not undo those writes. Putting native Codex back is th
 | Path | Owner | Notes |
 | --- | --- | --- |
 | `~/.opencodex/config.json` | opencodex | Init creates via private temp plus no-replace hard link; dashboard and explicit updates use atomic replacement. |
+| `~/.opencodex/state-manifest.json` | opencodex | Format, kind and rollback rule of each store as of the last start. The full store list is in [`state-formats.md`](state-formats.md). |
 | `~/.opencodex/auth.json` | opencodex | OAuth tokens; not committed. Multiauth shape: `provider -> { activeAccountId, accounts[] }` (legacy single-credential values normalize on load; a one-time `auth.json.pre-multiauth` backup guards downgrades). ChatGPT scratch OAuth stays separate from the Codex account store. Logout, account deletion and provider deletion remove that provider from it and delete the file once empty; failed updates warn without becoming fatal. For multi-slot providers, credentials without `accountId`/email replace the active slot on a normal login; an explicit add-account login preserves the prior slot and appends a distinct one. Single-slot providers such as ChatGPT remain replacement-only. |
 | `~/.opencodex/codex-accounts.json` | opencodex | Hardened main-plus-added credential store used by `openai` in Pool mode. |
 | `~/.opencodex/catalog-backup.json` | opencodex | One-time pristine Codex catalog backup for restore; per-catalog copies are hashed variants (see [`catalog.md`](catalog.md)). |
@@ -119,8 +120,8 @@ still cover the rule, which is a judgement only review makes.
 - **INV-OPENAI-01** — OpenAI has one `openai` Codex-login provider with Pool(default)/Direct modes
   and a separate `openai-apikey`; see [`openai-tiers.md`](providers/openai-tiers.md).
   Enforced by `tests/adapters/openai/openai-provider-option.test.ts`.
-- **INV-AGENT-01** — Codex `spawn_agent` visibility depends on the first five featured catalog
-  entries.
+- **INV-AGENT-01** — Codex `spawn_agent` visibility depends on the first sixteen featured catalog
+  entries (`MAX_SUBAGENT_MODELS`).
   Enforced by `tests/codex-integration/catalog-full-picker-order.test.ts`.
 - **INV-AUTH-01** — The management plane (`/api/*`) and the data plane (`/v1/*`) never share an
   admission credential.
@@ -152,12 +153,12 @@ still cover the rule, which is a judgement only review makes.
   pre-rename comparison is refused, never overwritten (one landing between that comparison and the
   rename is not detectable); see [codex-home.md](codex-home.md#codex-home).
   Enforced by `tests/codex-integration/codex-restore-later-edits.test.ts`.
-- **INV-TESTS-01** — `tests/` is organised by domain (`tests/<domain>/`, mirroring `src/`); the explicit map
-  is `scripts/test-layout/layout.json` plus its `explicitShards` sibling maps, with regex seeds and migration state in
-  `scripts/test-layout/seeds.json`, and `tests/test-layout.test.ts` rejects a test outside its
-  domain. Only the two layout guards sit at the root. Source-oracle tests reach the repository
-  through `tests/helpers/repo-root.ts`, never `import.meta.dir + "/.."`. Provider additions register
-  their focused test in both the explicit layout map and its expected-map fixture.
+- **INV-TESTS-01** — `tests/` is organised by domain (`tests/<domain>/`, mirroring `src/`).
+  `tests/test-layout.test.ts` holds the list of domain directories and rejects a test at the root,
+  in an unknown or deeper directory, under `tests/helpers/` or `tests/fixtures/`, or with a file
+  name used in another domain. No list names individual test files, so files can merge and move
+  freely inside the convention. Source-oracle tests reach the repository through
+  `tests/helpers/repo-root.ts`, never `import.meta.dir + "/.."`.
   Enforced by `tests/test-layout.test.ts`.
 - **INV-START-01** — `ocx start` never answers a busy preferred port by starting on another one. It
   identifies the holder first and stops either way: refused as a duplicate when an opencodex answers
@@ -168,6 +169,10 @@ still cover the rule, which is a judgement only review makes.
   [`codex-home.md`](codex-home.md#codex-home)) never writes, restores or reverts the shared client
   routing: not at startup, not in its own exit cleanup, and not through an `ocx stop` of its runtime.
   Enforced by `tests/cli/cli-start-journal-order.test.ts`.
+- **INV-WRITER-01** — One process owns an `OPENCODEX_HOME` as its writer. The lock in `home-lease.sqlite`
+  decides, never `home-lease.json`, and a process superseded by a higher writer epoch cannot commit
+  ([Home Lease](home-lease.md)).
+  Enforced by `tests/lib/home-lease.test.ts`.
 - **INV-FENCE-01** — A proxy fenced by the package-tree guard stays discoverable by attested identity:
   `/healthz` keeps answering the local attestation challenge, and liveness accepts the fenced 503
   only for opted-in callers and only with a proof from the pid and port this home's runtime record
@@ -190,7 +195,7 @@ still cover the rule, which is a judgement only review makes.
   A proxy replay refusal is one such fact: the deferred HTTP logger in `src/server/relay.ts` and
   the client WebSocket handler in `src/server/index/websocket-handler.ts` read the in-process
   `isReplayRefusalResponse` marker and pass a synthetic `transport-ambiguous` cause
-  hint, so its 429 keeps the `upstream_reset_replay_refused` code but is never attributed as a
+  hint, so an `upstream_reset_replay_refused` response is never attributed as a
   provider rate limit. Combo failure rebuilds carry the marker and stamp the adopted child
   attempt before finalization; refusal-like provider text alone cannot establish it.
   Enforced by `tests/lib/failure-attribution.test.ts`.
@@ -252,8 +257,8 @@ still cover the rule, which is a judgement only review makes.
   Enforced by `tests/claude-integration/claude-cli-picker.test.ts`.
 
 CI enumerates that domain layout through `scripts/ci/run-bun-test-batches.sh`. Its default general
-scope and 12-file/120-second process shape leave the dedicated Linux storage-policy and api-usage
-jobs out of the general shards. The manual Windows matrix selects all-file scope and overrides the
+scope and 12-file/120-second process shape leave the storage-policy and api-usage tests, which the
+Linux `gates` job runs, out of the general shards. The manual Windows matrix selects all-file scope and overrides the
 process shape to six files and 480 seconds, so batching changes process size without changing the
 platform suite's file set. macOS shards select 1/4, 2/4, 3/4 and 4/4; control selects 1/1, all in twelve-file, one-worker
 batches bounded to 300 seconds, with dedicated worker-heavy families kept singleton. These
@@ -262,7 +267,8 @@ processes are one logical runner, while each process still installs its own isol
 guards. The workflow contract and process bounds live in
 [`ops/cross-platform-ci.md`](ops/cross-platform-ci.md).
 
-`structure/manifest.json` declares both source-review coverage and cross-cutting contract authority.
+`structure/manifest.json`, with the per-tier doc files it lists, declares both source-review coverage
+and cross-cutting contract authority.
 `scripts/structure-ssot.ts` validates that topology, and generated `structure/INDEX.md` publishes it.
 The [structure rules](AGENTS.md#the-source-to-doc-map) define when review requires a content edit;
 contract authority never reduces the source map's many-to-many review fan-out.
@@ -328,3 +334,7 @@ manual and automatic triggers, while subsequent turns keep their conversation se
   Enforced by `tests/clients/link-ocx-child-conformance.test.ts`.
 - **INV-LINK-CHILD-OPS-01** — A Home without links starts no Child-ops timer and loads no Child-ops host or scheduler (route modules loaded by status, DELETE or policy reads may import `child-policy` statically); the host starts when the link listener owns its socket and stops when it closes.
   Enforced by `tests/lab/link-child-ops-no-timer.test.ts`.
+- **INV-LINK-EPHEMERAL-01** — An ephemeral lease link (link.ephemeral/1) is admitted only on the link ingress, by the key fingerprint in its own record; the previous generation's key is refused from the write that replaces it and an expired lease from its expiry instant, and no step of issue, replacement, expiry or sweep runs ssh or writes a tombstone.
+  Enforced by `tests/server/link-ephemeral-home.test.ts`.
+- **INV-LINK-CODEX-ROUTING-01** — A per-link Codex routing override (link.codex-routing/1) changes only `links.json`: setting, clearing or reading it never runs the Home's Codex injection or writes the Home's config, Codex `config.toml` or settings document, and `GET /v1/link-management/codex-routing` answers only the one unexpired link the admitting key belongs to, never a link a header or query names.
+  Enforced by `tests/server/link-codex-routing-home.test.ts`.

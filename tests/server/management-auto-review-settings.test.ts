@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, readFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ManagementRequest as Request } from "../helpers/management-auth";
@@ -9,11 +9,6 @@ import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import type { OcxConfig } from "../../src/types";
 
-/**
- * The Models settings panel needs a settable reviewer without hand-editing config.json. The
- * endpoint writes the global block, degrades nothing, and rejects a malformed selector before it
- * can reach the catalog stamper.
- */
 function config(): OcxConfig {
   return { port: 10100, defaultProvider: "openai", providers: {} };
 }
@@ -84,8 +79,6 @@ describe("auto-review-settings API", () => {
     expect(res.status).toBe(200);
     const body = await res.json() as { ok: boolean; enabled: boolean; model: string; catalogRefresh: { status: string } };
     expect([body.ok, body.enabled, body.model]).toEqual([true, true, "9router/ocg-muse-spark-1.3-contributor"]);
-    // The reviewer stamps live in the catalog, so the write converges it and reports the
-    // disposition instead of claiming an update the catalog never adopted.
     expect(body.catalogRefresh.status).toBe("committed");
     expect(target.autoReviewOverride).toEqual({ enabled: true, model: "9router/ocg-muse-spark-1.3-contributor" });
     const persisted = JSON.parse(readFileSync(join(home!, "config.json"), "utf8")) as OcxConfig;
@@ -148,8 +141,6 @@ describe("auto-review-settings API", () => {
       target.configRebaseProvenance = { version: 1, deletedTopLevelKeys: ["customModels"] };
       throw new Error("disk full");
     })).rejects.toThrow("disk full");
-    // The block is mutated in place for live readers; a failed save must not leave a value the
-    // request was told did not persist, or the next catalog sync adopts it anyway.
     expect(target.autoReviewOverride).toEqual(confirmed);
     expect(target.configRebaseProvenance).toEqual(confirmedProvenance);
 
@@ -163,9 +154,67 @@ describe("auto-review-settings API", () => {
   test("PUT keeps the override when persistence reports that it was published", async () => {
     const target = config();
     const error = new ConfigWritePublishedError(new Error("bookkeeping"));
-    await expect(manage(target, "PUT", { enabled: true, model: "9router/x" }, undefined, () => {
+    const res = await manage(target, "PUT", { enabled: true, model: "9router/x" }, undefined, () => {
       throw error;
-    })).rejects.toBe(error);
+    });
+    expect(res.status).toBe(500);
+    expect(await res.json()).toMatchObject({ published: true, bookkeepingError: { code: "config_bookkeeping_failed" } });
     expect(target.autoReviewOverride).toEqual({ enabled: true, model: "9router/x" });
+  });
+});
+
+describe("auto-review-settings/effective API (#9489)", () => {
+  let codexHome: string | undefined;
+  let previousCodexHome: string | undefined;
+  beforeEach(() => {
+    previousCodexHome = process.env.CODEX_HOME;
+    codexHome = mkdtempSync(join(tmpdir(), "ocx-auto-review-effective-"));
+    process.env.CODEX_HOME = codexHome;
+  });
+  afterEach(() => {
+    if (previousCodexHome === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = previousCodexHome;
+    if (codexHome) { removeTreeWithRetry(codexHome); codexHome = undefined; }
+  });
+
+  async function effective(target: OcxConfig): Promise<Response> {
+    const req = new Request("http://localhost/api/auto-review-settings/effective", {
+      method: "GET",
+      headers: { origin: "http://127.0.0.1:10100", host: "127.0.0.1:10100" },
+    });
+    const res = await handleManagementAPI(req, new URL(req.url), target, { createManagementConvergeCodex: catalogConvergenceFactory() });
+    expect(res).not.toBeNull();
+    return res!;
+  }
+
+  test("answers with empty lists when no catalog has been synced", async () => {
+    const res = await effective(config());
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ rows: [], selectors: [] });
+  });
+
+  test("reports each catalog row's resolved reviewer and the setting that supplies it", async () => {
+    writeFileSync(join(codexHome!, "opencodex-catalog.json"), JSON.stringify({ models: [
+      { slug: "gpt-5.6-sol" },
+      { slug: "9router/flash" },
+      { slug: "9router/muse" },
+    ] }));
+    const target = config();
+    target.providers = {
+      "9router": {
+        adapter: "openai-responses", baseUrl: "https://router.example.test/v1",
+        autoReviewModel: "muse", autoReviewModelOverrides: { flash: "gpt-5.6-sol" },
+      },
+    } as unknown as OcxConfig["providers"];
+    const res = await effective(target);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({
+      rows: [
+        { slug: "gpt-5.6-sol", target: null, source: "none" },
+        { slug: "9router/flash", provider: "9router", modelKey: "flash", target: "gpt-5.6-sol", source: "model" },
+        { slug: "9router/muse", provider: "9router", modelKey: "muse", target: "9router/muse", source: "provider" },
+      ],
+      selectors: ["gpt-5.6-sol", "9router/flash", "9router/muse"],
+    });
   });
 });

@@ -7,7 +7,7 @@ Claude passthrough and direct compact use this policy. `src/lib/abort.ts` keeps 
 linked after clearing or disabling the header timer; `src/server/claude-messages.ts` retains dev's
 `fetchWithHeaderDeadline` success/error cleanup and timeout provenance. Local pacing admission
 still pauses positive header clocks; `src/web-search/header-deadline.ts` distinguishes disabled
-budgets from exhausted positive budgets. The hosted-search pacing wrapper carries the separate adapter support executor while keeping inference admission and its header deadline intact. Default image/search sidecar deadlines stay unchanged.
+budgets from exhausted positive budgets. Bounded error-body inspection after search headers also pauses this clock; a later key rotation resumes the remaining network budget. Image sends end their header timer before inspecting the body. Caller cancellation remains linked during both inspections. The hosted-search pacing wrapper carries the separate adapter support executor while keeping inference admission and its header deadline intact. Default image/search sidecar deadlines stay unchanged.
 Native Chat/Messages, non-forward Responses (including adapter retries/continuations), and keyed
 compact start header clocks at the final send after pacing and credential/destination refresh.
 Header and subsequent body policy follow the serving URL across local/public transitions.
@@ -32,6 +32,11 @@ Responses passthrough uses global budgets, including header timing in the shared
 dispatch. Native Chat/Messages and compact also use global settings. The `compaction-v1` marker
 keeps the global budgets when compact hands off to the Responses pipeline, including HTTP
 retries and streaming `runTurn` delivery. Each `runTurn` adapter owns its transport deadlines.
+`providers.<name>.turnTimeoutMs` sets the wall-clock ceiling of one coding-agent CLI turn in
+`src/adapters/coding-agent/turn.ts` (`claude-cli`, `codebuddy`, `qoder`) and the persistent
+`src/adapters/claude-cli/sdk-session.ts` path: 300,000 ms when omitted, no timer for `0`. It shares the
+validation, POST carry and PATCH rules below, and is independent of the stall budget.
+`tests/providers/coding-agent-turn-timeout.test.ts` covers default, configured, disabled and cancelled turns.
 The proxy applies the provider stall budget to ordinary streaming `runTurn` delivery.
 Buffered `runTurn` has no provider stall watchdog.
 
@@ -45,12 +50,12 @@ uses the provider header setting and includes it in the outer watchdog budget. T
 budget sized to cover the bridge's component deadlines, including when the provider stall
 setting is zero. Load degrades malformed provider values to "inherit" (`leaf-validators.ts`).
 
-Both fields are editor-owned in `src/server/auth-cors.ts`. The shared provider management
-validator requires integers from 0 through 2147483647 ms or 2147483 seconds respectively.
-Canonical OpenAI validates both overrides from the original input before comparing the seed
+All three fields are editor-owned in `src/server/auth-cors.ts`. The shared provider management
+validator requires integers from 0 through 2147483647 ms, or 2147483 seconds for the stall budget.
+Canonical OpenAI validates the header and stall overrides from the original input before comparing the seed
 with those two overrides omitted from the comparison copy.
 `src/server/management/provider-overwrite-carry.ts` retains an omitted POST override from
-the latest live same-name row. Its PATCH mask deletes either override on explicit `null` and
+the latest live same-name row. Its PATCH mask deletes an override on explicit `null` and
 refuses invalid values before persistence. See [Durable provider PATCH](../gui-and-management-api.md#durable-provider-patch).
 `tests/responses/provider-upstream-deadlines.test.ts` covers override, inherit and per-provider
 disable for ordinary requests, and the global clocks for compact HTTP retries, buffered bodies
@@ -72,7 +77,11 @@ deadlines remain authoritative. Public JSON reads retain their legacy total/inac
 `max(connectTimeoutMs ?? 200000, 5000)`. `src/lib/bounded-body.ts` arms no non-positive body timer;
 byte caps and cancellation remain active. `src/server/responses/compact-response-body.ts` applies
 the same raw 32 MiB body limit and inactivity policy to native compact delivery and to retaining
-a refusal before a paced retry. The compact default is 300 seconds even locally.
+a refusal before a paced retry. Its `bufferCompactResponseWithBytes` helper returns the already-read
+`Uint8Array` alongside the buffered `Response` on completed reads (and omits `bytes` on null-body,
+cancelled, oversized, stalled, or failed reads), with `bufferCompactResponse` remaining a wrapper,
+so `src/server/responses/compact.ts` decodes inspection and error text directly from those bytes
+instead of cloning the buffered response body. The compact default is 300 seconds even locally.
 If the retry cannot send, an oversized body returns 502
 (`compact_response_too_large`) and a stalled body returns 504 (`upstream_stall_timeout`).
 Unset local header and stall clocks do not create an overall bound before
@@ -99,6 +108,8 @@ leg read catch in `src/web-search/passthrough-bridge.ts` report as `upstream_sta
 injection chains (`isNativeControlResponse`) stay unguarded: between responses they wait for the client's continuation,
 which a byte-silence clock cannot tell from upstream silence, and they keep their own timeliness checks. `tests/responses/responses-native-sse-stall.test.ts` covers explicit
 local and public expiry and the unset and `0` cases.
+
+The dispatched-POST refusal rule also applies to Kiro's owned attempt deadline and the image loop's physical-send deadline. The shared `fetchWithHeaderTimeout` follows the same split when its executor reports a physical-send receipt; with any other executor a POST deadline is still refused. Before dispatch, an image deadline remains an ordinary timeout; after dispatch, the exact owned deadline cause returns a fixed replay refusal. Caller cancellation wins in both cases. The HTTP response-header timer ends when headers arrive and never governs consumption of a healthy slow body. See the [wire error contract](../data-planes/error-detail.md#client-error-bodies-chat).
 
 ## Offline wait and resend
 
@@ -136,11 +147,11 @@ belong to the network that went away.
 `src/types/config.ts` declares `opencodeClientExport`; `src/config/schema/leaf-validators.ts`
 accepts positive milliseconds or `false` and drops malformed fields or blocks.
 
-`src/clients/config-export.ts` emits only configured `opencodeClientExport` fields into the
+`src/clients/config-export/opencode.ts` emits only configured `opencodeClientExport` fields into the
 generated V1 provider `options` and V2 provider `settings`: `headerTimeoutMs` maps to
 `headerTimeout`, `chunkTimeoutMs` to `chunkTimeout`, and `timeoutMs` to `timeout`. Positive
 milliseconds or `false` pass through; unset fields retain the client's native defaults. These
 are provider-wide settings, including public and local models multiplexed through that provider.
-The builder remains pure; managed writes retain the existing ownership and snapshot rules.
+The builder remains pure; managed writes retain the existing ownership and snapshot rules. `src/clients/config-export.ts` re-exports it.
 
 Web-search fallback fetches record dispatch after local pacing admits the send and checks cancellation. A rejected admission neither spends a send nor creates missing credit evidence.

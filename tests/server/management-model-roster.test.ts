@@ -1,4 +1,4 @@
-import { describe, expect, test } from "bun:test";
+import { describe, expect, spyOn, test } from "bun:test";
 import { afterEach, beforeEach } from "bun:test";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -14,6 +14,7 @@ import {
 import type { CatalogModel } from "../../src/codex/catalog";
 import type { OcxConfig } from "../../src/types";
 import { clearModelCache, reconcileModelCacheProviders, setCached } from "../../src/codex/model-cache";
+import * as router from "../../src/router";
 
 /**
  * A read-only caller has to be able to see what a writer would write without performing the
@@ -67,6 +68,36 @@ describe("a supplied roster replaces the gather and keeps the projection", () =>
     expect(row?.disabled).toBe(true);
   });
 
+  test("management models flag only cross-provider redirects for the recovery picker", async () => {
+    const ids = ["qualified", "vendor/native", "bare", "local", "plain"];
+    const config: OcxConfig = {
+      ...CONFIG,
+      providers: {
+        ...CONFIG.providers,
+        supplied: { ...CONFIG.providers.supplied!, models: ids, modelAliases: { qualified: "stale" } },
+        backup: { adapter: "openai-chat", baseUrl: "https://backup.example/v1", authMode: "key", apiKey: "fixture-only" },
+      },
+      blockedModelRedirects: {
+        "supplied/qualified": "backup/redirected",
+        "supplied/vendor/native": "backup/redirected",
+        bare: "backup/redirected",
+        local: "replacement",
+      },
+    };
+    const roster: CatalogModel[] = [...ids, "stale"].map(id => ({ id, provider: "supplied" }));
+    const resolve = spyOn(router, "routeConcreteModel");
+    try {
+      const rows = await listManagementModelRows(config, { models: roster });
+      expect(rows.filter(row => row.provider === "supplied")).toHaveLength(6);
+      expect(rows.filter(row => row.compactionRecoveryRedirected).map(row => row.namespaced).sort())
+        .toEqual(["supplied/bare", "supplied/qualified", "supplied/stale", "supplied/vendor-native"]);
+      expect(resolve.mock.calls.map(([, selector]) => selector).sort())
+        .toEqual(["supplied/bare", "supplied/qualified", "supplied/stale", "supplied/vendor-native"]);
+    } finally {
+      resolve.mockRestore();
+    }
+  });
+
   test("the export projection accepts a supplied roster without gathering", async () => {
     // Visibility and provider selection decide which rows survive here, so this asserts the call
     // completes through the same path rather than pinning that policy from outside.
@@ -74,12 +105,6 @@ describe("a supplied roster replaces the gather and keeps the projection", () =>
   });
 });
 
-/**
- * A native row is only a real choice while the canonical OpenAI provider can route it. This is
- * the export half of a defect the launcher had too: `/api/client-config` and every integration
- * route read this roster, so listing bare `gpt-*` rows under a disabled provider handed a client
- * a picker whose selections the router refuses with `NoEnabledOpenAiProviderError`.
- */
 describe("native rows follow the provider that can actually serve them", () => {
   const FORWARDED = {
     adapter: "openai-responses" as const,
@@ -130,12 +155,9 @@ describe("native rows follow the provider that can actually serve them", () => {
 describe("a preview reads only a roster an authoritative load already finished", () => {
   test("a cold process has none, and an ordinary load leaves the final projection behind", async () => {
     resetExportSnapshotForTests();
-    // Recoverable rather than broken: the operator opens the models view and the snapshot appears.
     expect(previewExportModels(CONFIG)).toBeNull();
 
     const exported = await loadExportModels(CONFIG, SUPPLIED);
-    // The FINAL projection, not an input to it: rebuilding from raw provider caches would miss
-    // static and forward providers and skip the filtering this applies afterwards.
     expect(previewExportModels(CONFIG)).toEqual(exported);
   });
 
@@ -158,9 +180,6 @@ describe("a preview reads only a roster an authoritative load already finished",
     await loadExportModels(CONFIG, SUPPLIED);
     expect(previewExportModels(CONFIG)).not.toBeNull();
 
-    // Same configuration file, different configuration object. The file digest alone cannot see
-    // this, and neither could a hand-written list of the fields that seemed to matter: fastRows
-    // changes what the export projection emits and no such list ever mentioned it.
     expect(previewExportModels({ ...CONFIG, fastRows: false } as OcxConfig)).toBeNull();
 
     // A difference that changes nothing about the roster is still a different configuration. The
@@ -179,8 +198,6 @@ describe("a preview reads only a roster an authoritative load already finished",
     await loadExportModels(CONFIG, SUPPLIED);
     expect(previewExportModels(CONFIG)).not.toBeNull();
 
-    // The real trigger: a discovery that succeeded and published different rows. The config key
-    // cannot see it, and an authority generation does not move for it either.
     expect(setCached("supplied", [{ id: "discovered-later", provider: "supplied" }])).toBe(true);
     expect(previewExportModels(CONFIG)).toBeNull();
   });
@@ -217,9 +234,6 @@ describe("a preview reads only a roster an authoritative load already finished",
 
   test("a provider that leaves and returns cannot match a roster built before it left", async () => {
     resetExportSnapshotForTests();
-    // The provider has to be CACHED for reconciliation to have anything to remove. Supplying a
-    // roster skips the gather, so without this nothing tracks "supplied" and the prune is a no-op
-    // that proves nothing.
     expect(setCached("supplied", [{ id: "cached-before-removal", provider: "supplied" }])).toBe(true);
     await loadExportModels(CONFIG, SUPPLIED);
     expect(previewExportModels(CONFIG)).not.toBeNull();
@@ -260,8 +274,6 @@ describe("a preview reads only a roster an authoritative load already finished",
     const snapshot = previewExportModels(CONFIG);
     expect(snapshot?.some(model => model.id === "mutated-by-the-caller")).toBe(false);
 
-    // The same has to hold for a reader: holding the retained objects would let a consumer edit
-    // the roster every later preview plans against.
     const read = previewExportModels(CONFIG);
     const readFirst = read?.[0];
     expect(readFirst).toBeDefined();

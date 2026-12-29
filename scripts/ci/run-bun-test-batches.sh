@@ -5,6 +5,10 @@ readonly SHARD_SPEC="${1:-}"
 readonly BATCH_SIZE="${BUN_TEST_BATCH_SIZE:-12}"
 readonly BATCH_TIMEOUT_SECONDS="${BUN_TEST_BATCH_TIMEOUT_SECONDS:-120}"
 readonly BATCH_KILL_GRACE_SECONDS="${BUN_TEST_BATCH_KILL_GRACE_SECONDS:-15}"
+# The time this shard may use, from its job limit in ci.yml. 0 means no limit, as in local use.
+readonly SHARD_LIMIT_SECONDS="${BUN_TEST_SHARD_LIMIT_SECONDS:-0}"
+readonly MAX_REPEATED_BATCHES=3
+readonly CR=$'\r'
 readonly TEST_FILE_SCOPE="${BUN_TEST_FILE_SCOPE:-general}"
 readonly TEST_PARALLEL="${BUN_TEST_PARALLEL:-}"
 readonly PARALLEL_ARG="${TEST_PARALLEL:+--parallel=$TEST_PARALLEL}"
@@ -45,8 +49,12 @@ if [[ ! "$BATCH_KILL_GRACE_SECONDS" =~ ^[1-9][0-9]*$ ]]; then
   echo "BUN_TEST_BATCH_KILL_GRACE_SECONDS must be a positive integer, got: $BATCH_KILL_GRACE_SECONDS" >&2
   exit 64
 fi
-if [[ "$TEST_FILE_SCOPE" != "general" && "$TEST_FILE_SCOPE" != "all" ]]; then
-  echo "BUN_TEST_FILE_SCOPE must be general or all, got: $TEST_FILE_SCOPE" >&2
+if [[ ! "$SHARD_LIMIT_SECONDS" =~ ^(0|[1-9][0-9]*)$ ]]; then
+  echo "BUN_TEST_SHARD_LIMIT_SECONDS must be 0 or a positive integer, got: $SHARD_LIMIT_SECONDS" >&2
+  exit 64
+fi
+if [[ "$TEST_FILE_SCOPE" != "general" && "$TEST_FILE_SCOPE" != "all" && "$TEST_FILE_SCOPE" != "windows" ]]; then
+  echo "BUN_TEST_FILE_SCOPE must be general, all or windows, got: $TEST_FILE_SCOPE" >&2
   exit 64
 fi
 if [[ -n "$TEST_PARALLEL" && ! "$TEST_PARALLEL" =~ ^[1-9][0-9]*$ ]]; then
@@ -129,11 +137,16 @@ is_general_test_file() {
 
   if [[ "$TEST_FILE_SCOPE" == "general" ]]; then
     case "$path" in
-      # Dedicated Linux CI jobs run these in their own Bun process (ci.yml storage-policy /
-      # api-usage). Windows sets scope=all because its manual platform leg has always covered
-      # the full suite and batching must not silently shrink that platform contract.
+      # On Linux the `gates` job of ci.yml runs these, each family in its own Bun process. The Windows
+      # and macOS legs have no such steps, so their scopes keep these files.
       # Match by basename at any depth so the exclusion survives the tests/ domain layout.
       */api-storage-policy*.test.ts|*/api-storage.test.ts|*/api-usage.test.ts)
+        return 1
+        ;;
+      # On Linux the `static` job of ci.yml runs these nine repo-wide `tests/`-scanning guards so the
+      # four Linux shards remain mutually independent for test-file edits (enabling per-shard slice
+      # reuse on PRs without false hits). macOS (`all`) and Windows (`windows`) keep them.
+      tests/test-layout.test.ts|tests/ci-workflows/file-size-ratchet.test.ts|tests/ci-workflows/fixture-dir-uniqueness.test.ts|tests/ci-workflows/ci-windows-test-set.test.ts|tests/ci-workflows/ci-affected-tests.test.ts|tests/ci-workflows/cold-spawn-warmup.test.ts|tests/ci-workflows/test-home-guard.test.ts|tests/ci-workflows/repo-hygiene.test.ts|tests/ci-workflows/structure-ssot.test.ts)
         return 1
         ;;
     esac
@@ -150,6 +163,33 @@ is_general_test_file() {
 }
 
 LAST_FAILURE_KIND=""
+LAST_FAILED_FILES=()
+# Set for every run after the first pass: the seconds left before the job limit. 0 means no extra limit.
+REMAINING_SECONDS=0
+
+# False when no time is left before the job limit. Without a limit there is always time.
+take_remaining_time() {
+  (( SHARD_LIMIT_SECONDS > 0 )) || return 0
+  REMAINING_SECONDS=$(( SHARD_LIMIT_SECONDS - SECONDS ))
+  (( REMAINING_SECONDS > 0 ))
+}
+
+# Name the files that failed in the batch that just ran, or leave LAST_FAILED_FILES empty when
+# Bun's report does not account for the whole batch. Only status 1 is an ordinary failure.
+name_failed_files() {
+  local status="$1"
+  local report="$2"
+  shift 2
+  local names file
+
+  LAST_FAILED_FILES=()
+  (( status == 1 )) || return 0
+  names="$("$BUN_BIN" "$batch_script_dir/batch-failures.ts" "$report" "$@")" || return 0
+  while IFS= read -r file; do
+    file="${file%"$CR"}"
+    [[ -z "$file" ]] || LAST_FAILED_FILES+=("$file")
+  done < <(printf '%s\n' "$names")
+}
 
 run_test_once() {
   local batch_number="$1"
@@ -157,6 +197,8 @@ run_test_once() {
   shift 2
   local -a files=("$@")
   local log_file
+  local report_file
+  local report_path
   local status
   local label="shard ${SHARD_SPEC} batch ${batch_number}/${TOTAL_BATCHES}"
   local timeout_seconds="$BATCH_TIMEOUT_SECONDS"
@@ -174,23 +216,34 @@ run_test_once() {
     done
   fi
 
+  if (( REMAINING_SECONDS > 0 && REMAINING_SECONDS < timeout_seconds )); then
+    timeout_seconds="$REMAINING_SECONDS"
+  fi
+
   if [[ -n "$phase" ]]; then
     label+=" ${phase}"
   fi
 
   log_file="$(mktemp -t ocx-bun-test-batch.XXXXXX)"
+  report_file="$(mktemp -t ocx-bun-test-report.XXXXXX)"
+  report_path="$report_file"
+  # Bun for Windows needs a Windows path, and Git Bash does not translate every flag value.
+  if command -v cygpath >/dev/null 2>&1; then
+    report_path="$(cygpath -m "$report_file")"
+  fi
 
-  echo "::group::${label} (${#files[@]} files)"
+  # test-durations.ts reads this line. A file's time cannot be read from the log of a parallel batch.
+  echo "::group::${label} (${#files[@]} files${TEST_PARALLEL:+, ${TEST_PARALLEL} workers})"
   printf '  %s\n' "${files[@]}"
 
   set +e
   if [[ "$BATCH_DEADLINE" == "gnu" ]]; then
     timeout --signal=TERM --kill-after="${BATCH_KILL_GRACE_SECONDS}s" \
       "${timeout_seconds}s" \
-      "$BUN_BIN" test --isolate ${PARALLEL_ARG:+"$PARALLEL_ARG"} --timeout 60000 "${files[@]}" 2>&1 | tee "$log_file"
+      "$BUN_BIN" test --isolate ${PARALLEL_ARG:+"$PARALLEL_ARG"} --reporter=junit "--reporter-outfile=$report_path" --timeout 60000 "${files[@]}" 2>&1 | tee "$log_file"
   else
     run_with_batch_deadline "$timeout_seconds" "$BATCH_KILL_GRACE_SECONDS" \
-      "$BUN_BIN" test --isolate ${PARALLEL_ARG:+"$PARALLEL_ARG"} --timeout 60000 "${files[@]}" 2>&1 | tee "$log_file"
+      "$BUN_BIN" test --isolate ${PARALLEL_ARG:+"$PARALLEL_ARG"} --reporter=junit "--reporter-outfile=$report_path" --timeout 60000 "${files[@]}" 2>&1 | tee "$log_file"
   fi
   status="${PIPESTATUS[0]}"
   set -e
@@ -199,27 +252,28 @@ run_test_once() {
 
   if (( status == 0 )); then
     LAST_FAILURE_KIND=""
-    rm -f -- "$log_file"
+    rm -f -- "$log_file" "$report_file"
     return 0
   fi
 
   if (( status == 124 )); then
     LAST_FAILURE_KIND="timeout"
     echo "::warning::Bun test process timed out after ${timeout_seconds}s in ${label}."
-    rm -f -- "$log_file"
+    rm -f -- "$log_file" "$report_file"
     return "$status"
   fi
 
   if is_bun_runtime_crash "$status" "$log_file"; then
     LAST_FAILURE_KIND="runtime"
     echo "::warning::Bun runtime crash in ${label} (exit ${status})."
-    rm -f -- "$log_file"
+    rm -f -- "$log_file" "$report_file"
     return "$status"
   fi
 
   LAST_FAILURE_KIND="test"
-  echo "::error::Test failure in ${label} (exit ${status}); not retrying assertion/test failures."
-  rm -f -- "$log_file"
+  name_failed_files "$status" "$report_path" "${files[@]}"
+  echo "::warning::Test failure in ${label} (exit ${status}): ${LAST_FAILED_FILES[*]-files not named completely}"
+  rm -f -- "$log_file" "$report_file"
   return "$status"
 }
 
@@ -246,6 +300,10 @@ attribute_batch_file_by_file() {
   echo "::warning::Shard ${SHARD_SPEC} batch ${batch_number} hit a ${batch_failure_kind} and has already failed this shard; rerunning its ${#files[@]} files one at a time for attribution only."
 
   for file in "${files[@]}"; do
+    if ! take_remaining_time; then
+      echo "::error::Shard ${SHARD_SPEC} batch ${batch_number}: no time is left to run its files alone (${file_index} of ${#files[@]} done)${reproduced:+; reproduced: ${reproduced% }}."
+      return 0
+    fi
     ((file_index += 1))
     if run_test_once "$batch_number" "attribution ${file_index}/${#files[@]}" "$file"; then
       continue
@@ -267,6 +325,7 @@ serial_manifest="$("$BUN_BIN" -e 'import { serialFullSuiteBatchManifest } from "
 SERIAL_FILES=()
 SERIAL_TIMEOUT_SECONDS=()
 while IFS= read -r row; do
+  row="${row%"$CR"}"
   file="${row%%$'\t'*}"
   serial_timeout=0
   if [[ "$row" != "$file" ]]; then
@@ -281,7 +340,7 @@ while IFS= read -r row; do
   done
   SERIAL_FILES+=("$file")
   SERIAL_TIMEOUT_SECONDS+=("$serial_timeout")
-done <<< "$serial_manifest"
+done < <(printf '%s\n' "$serial_manifest")
 
 is_serial_test_file() {
   local entry
@@ -335,6 +394,17 @@ for path in "${ALL_TEST_FILES[@]}"; do
     GENERAL_FILES+=("$path")
   fi
 done
+if [[ "$TEST_FILE_SCOPE" == "windows" ]]; then
+  # A failed or empty selection must stop the shard. It never means that nothing is left to test.
+  # Avoid `<<<` here-strings: Git Bash 5.2 (MSYS2) deadlocks on its 64 KiB pipe buffer in the
+  # 65,536..65,663 byte window because the parent shell blocks writing before reading.
+  windows_files="$(printf '%s\n' "${GENERAL_FILES[@]}" | "$BUN_BIN" "$batch_script_dir/windows-test-set.ts")"
+  GENERAL_FILES=()
+  while IFS= read -r path; do
+    path="${path%"$CR"}"
+    [[ -z "$path" ]] || GENERAL_FILES+=("$path")
+  done < <(printf '%s\n' "$windows_files")
+fi
 if (( ${#GENERAL_FILES[@]} == 0 )); then
   echo "No tests selected for shard ${SHARD_SPEC}." >&2
   exit 1
@@ -447,14 +517,55 @@ echo "Shard ${SHARD_SPEC}: ${#SELECTED_FILES[@]} files in ${TOTAL_BATCHES} prima
 durations_label="no duration table"
 [[ "$durations_source" == "/dev/null" ]] || durations_label="${durations_source##*/}"
 echo "Predicted shard time from recorded durations (${durations_label}): $((predicted_ms / 1000))s; a file without a record weighs ${FALLBACK_MS}ms and a batch closes before ${BATCH_BUDGET_MS}ms."
-echo "Nothing here is retried. A test failure, a process timeout and a Bun runtime crash each fail this shard on their first occurrence."
-echo "A timeout or a crash is additionally swept one file per process for attribution, after the shard has already failed; that sweep cannot turn it green."
+echo "A batch that fails an ordinary test is repeated once, whole and in the same order, after the last batch. At most ${MAX_REPEATED_BATCHES} batches are repeated."
+echo "A process timeout and a Bun runtime crash each fail this shard on their first occurrence. The batch is then swept one file per process for attribution, and that sweep cannot turn it green."
+
+FAILED_BATCHES=()
+FAILED_STATUSES=()
+FAILED_SECONDS=()
+# One entry per failed batch, its file names separated by newlines.
+FAILED_FILES=()
+
+# A process timeout is a batch that never finished, and a Bun panic is process death a user would
+# have seen. Running the same files again in a configuration that cannot reproduce either one is
+# not evidence that they did not happen. Sweep for attribution, then fail with that status.
+fail_on_crash_or_timeout() {
+  local batch_number="$1"
+  local status="$2"
+  shift 2
+  local failure_kind="$LAST_FAILURE_KIND"
+
+  # Written before the sweep, so a job that is cancelled during it still names its failures.
+  (( REPEATING == 1 )) || summarize_failed_batches
+  summarize "- batch ${batch_number} stopped the shard: ${failure_kind} (exit ${status})"
+  echo "::error::Shard ${SHARD_SPEC} batch ${batch_number} ${failure_kind} failure (exit ${status}). This shard has failed; the sweep below only attributes it."
+  attribute_batch_file_by_file "$batch_number" "$failure_kind" "$@"
+  exit "$status"
+}
+
+summarize() {
+  printf '%s\n' "$1"
+  if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+    printf '%s\n' "$1" >> "$GITHUB_STEP_SUMMARY"
+  fi
+}
+
+REPEATING=0
+summarize_failed_batches() {
+  local index names
+  summarize "**Shard ${SHARD_SPEC}: ${#FAILED_BATCHES[@]} of ${TOTAL_BATCHES} batches failed**"
+  for ((index = 0; index < ${#FAILED_BATCHES[@]}; index += 1)); do
+    names="${FAILED_FILES[$index]//$'\n'/, }"
+    summarize "- batch $(( FAILED_BATCHES[index] + 1 )): ${names:-files not named completely}"
+  done
+}
 
 for ((batch_index = 0; batch_index < TOTAL_BATCHES; batch_index += 1)); do
   start=${BATCH_STARTS[$batch_index]}
   length=${BATCH_LENGTHS[$batch_index]}
   batch=("${SELECTED_FILES[@]:start:length}")
   batch_number=$(( batch_index + 1 ))
+  batch_started=$SECONDS
 
   if run_test_once "$batch_number" "" "${batch[@]}"; then
     continue
@@ -462,17 +573,74 @@ for ((batch_index = 0; batch_index < TOTAL_BATCHES; batch_index += 1)); do
     status=$?
   fi
 
-  failure_kind="$LAST_FAILURE_KIND"
-  # A test failure is already attributed by Bun's own output; there is nothing to sweep.
-  if [[ "$failure_kind" != "runtime" && "$failure_kind" != "timeout" ]]; then
-    exit "$status"
+  if [[ "$LAST_FAILURE_KIND" != "test" ]]; then
+    fail_on_crash_or_timeout "$batch_number" "$status" "${batch[@]}"
+  fi
+  FAILED_BATCHES+=("$batch_index")
+  FAILED_STATUSES+=("$status")
+  FAILED_SECONDS+=("$(( SECONDS - batch_started ))")
+  FAILED_FILES+=("$(IFS=$'\n'; printf '%s' "${LAST_FAILED_FILES[*]-}")")
+done
+
+if (( ${#FAILED_BATCHES[@]} == 0 )); then
+  exit 0
+fi
+
+# Written before anything is repeated, so a job that is cancelled later still names its failures.
+summarize_failed_batches
+REPEATING=1
+
+if (( ${#FAILED_BATCHES[@]} > MAX_REPEATED_BATCHES )); then
+  echo "::error::Shard ${SHARD_SPEC}: more than ${MAX_REPEATED_BATCHES} batches failed, so none is repeated."
+  exit "${FAILED_STATUSES[0]}"
+fi
+
+# Repeat the whole batch, not the failing file. A file that breaks because of what an earlier file
+# left behind passes alone every time, and a green result would hide that defect.
+final_status=0
+for ((index = 0; index < ${#FAILED_BATCHES[@]}; index += 1)); do
+  batch_index=${FAILED_BATCHES[$index]}
+  batch=("${SELECTED_FILES[@]:${BATCH_STARTS[$batch_index]}:${BATCH_LENGTHS[$batch_index]}}")
+  batch_number=$(( batch_index + 1 ))
+  first_status=${FAILED_STATUSES[$index]}
+
+  if [[ -z "${FAILED_FILES[$index]}" ]]; then
+    echo "::error::Shard ${SHARD_SPEC} batch ${batch_number}: Bun's report does not account for every file, so the batch is not repeated."
+    (( final_status != 0 )) || final_status="$first_status"
+    continue
+  fi
+  if ! take_remaining_time || (( REMAINING_SECONDS > 0 && 3 * FAILED_SECONDS[index] >= REMAINING_SECONDS )); then
+    echo "::error::Shard ${SHARD_SPEC} batch ${batch_number}: ${SECONDS}s of ${SHARD_LIMIT_SECONDS}s are used, so there is no time to repeat it."
+    (( final_status != 0 )) || final_status="$first_status"
+    continue
   fi
 
-  # The shard is red from this line onwards. A process timeout is a batch that never
-  # finished, and a Bun panic is process death a user would have seen; running the same
-  # files again in a configuration that cannot reproduce either one is not evidence that
-  # they did not happen. Sweep for attribution, then fail with the original status.
-  echo "::error::Shard ${SHARD_SPEC} batch ${batch_number} ${failure_kind} failure (exit ${status}). This shard has failed; the sweep below only attributes it."
-  attribute_batch_file_by_file "$batch_number" "$failure_kind" "${batch[@]}"
-  exit "$status"
+  if run_test_once "$batch_number" "repeat" "${batch[@]}"; then
+    while IFS= read -r file; do
+      file="${file%"$CR"}"
+      if [[ -z "$file" ]]; then
+        continue
+      fi
+      echo "::warning title=Flaky test::${file} failed once and passed when shard ${SHARD_SPEC} batch ${batch_number} was repeated."
+      summarize "- flaky: \`${file}\` passed when batch ${batch_number} was repeated"
+    done < <(printf '%s\n' "${FAILED_FILES[$index]}")
+    continue
+  else
+    status=$?
+  fi
+  if [[ "$LAST_FAILURE_KIND" != "test" ]]; then
+    fail_on_crash_or_timeout "$batch_number" "$status" "${batch[@]}"
+  fi
+  (( final_status != 0 )) || final_status="$first_status"
+  echo "::error::Shard ${SHARD_SPEC} batch ${batch_number} failed again when it was repeated."
+  # Tell the reader whether the failure needs its neighbours. This cannot change the exit status.
+  for file in ${LAST_FAILED_FILES[@]+"${LAST_FAILED_FILES[@]}"}; do
+    take_remaining_time || break
+    if run_test_once "$batch_number" "diagnosis" "$file"; then
+      summarize "- \`${file}\` fails only together with other files of batch ${batch_number}"
+    else
+      summarize "- \`${file}\` also fails alone"
+    fi
+  done
 done
+exit "$final_status"

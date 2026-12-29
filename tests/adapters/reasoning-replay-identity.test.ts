@@ -222,11 +222,9 @@ describe("reasoning replay provider and credential identity", () => {
     });
     expect(parentThread).toBe("parent-thread");
     expect(childThread).toBe("child-thread");
-    // A caller that only carries the parent header still shares one record.
     expect(reasoningReplayConversationIdFromResponsesRequest({
       clientThreadId: "parent-thread",
     })).toBe("parent-thread");
-    // The request-log conversation id keeps preferring the parent header for both turns.
     expect(conversationIdFromResponsesRequest({
       clientThreadId: "parent-thread",
       threadIdHeader: "child-thread",
@@ -573,6 +571,31 @@ describe("selective opaque-blob rejection memos", () => {
       rememberReasoningReplayOpaqueBlobRejection(incomplete, new Set([digest(1)]));
       expect(getReasoningReplayOpaqueBlobRejection(incomplete)).toBeUndefined();
     }
+  });
+
+  test("incomplete veto evidence leaves the prior selection and its expiry intact", () => {
+    let clock = 1000;
+    clearReasoningReplayCacheForTests(() => clock);
+    const full = fingerprints(256);
+    rememberReasoningReplayOpaqueBlobRejection(scope(), full, "veto");
+    clock += 5 * 60 * 1000 - 1;
+    for (const evidence of [undefined, new Set<string>(), new Set(["bad"]), fingerprints(257), new Set([digest(256)])]) {
+      rememberReasoningReplayOpaqueBlobRejection(scope(), evidence, "veto");
+      expect(getReasoningReplayOpaqueBlobRejection(scope())).toEqual({ mode: "selective", fingerprints: full });
+    }
+    clock += 1;
+    expect(getReasoningReplayOpaqueBlobRejection(scope())).toBeUndefined();
+  });
+
+  test("veto evidence cannot prolong a blanket memo from a successful recovery", () => {
+    let clock = 1000;
+    clearReasoningReplayCacheForTests(() => clock);
+    rememberReasoningReplayOpaqueBlobRejection(scope());
+    clock += 5 * 60 * 1000 - 1;
+    rememberReasoningReplayOpaqueBlobRejection(scope(), fingerprints(1), "veto");
+    expect(getReasoningReplayOpaqueBlobRejection(scope())).toEqual({ mode: "blanket" });
+    clock += 1;
+    expect(getReasoningReplayOpaqueBlobRejection(scope())).toBeUndefined();
   });
 
   test("reads do not refresh five-minute expiry, expired memos do not merge, and clear resets both APIs", () => {

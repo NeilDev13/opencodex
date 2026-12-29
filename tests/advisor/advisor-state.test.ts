@@ -7,6 +7,8 @@ import {
 } from "../../src/responses/state";
 import { ADVISOR_TOOL_NAME } from "../../src/server/responses/advisor-slot";
 import { ADVISOR_RESULT_TOOL_NAME } from "../../src/advisor/state";
+import { advisorBackoffMs, advisorFailureScope } from "../../src/advisor/failure-backoff";
+import { resolveAdvisorSettings } from "../../src/advisor/settings";
 import {
   ADVISOR_FAILURE_COOLDOWN_MS,
   ADVISOR_INFLIGHT_TTL_MS,
@@ -20,6 +22,26 @@ import {
   hasOrientationEvidence,
   historyHasManualAdvisorResult,
 } from "../../src/advisor/state";
+
+test("failure windows evict expired scopes before the oldest live scope and isolate late settlements", () => {
+  const config = { advisor: { enabled: true, model: "m" } };
+  const scope = (task: string) => advisorFailureScope(config, config, task, "caller", resolveAdvisorSettings(config));
+  const first = scope("first");
+  first.pause(0, 10_000);
+  scope("expired").pause(0, 1);
+  for (let i = 0; i < 510; i++) scope(String(i)).pause(0, 10_000);
+  scope("next").pause(2, 10_000);
+  expect(first.paused(2)).toBe(true);
+  scope("newest").pause(2, 10_000);
+  expect(first.paused(2)).toBe(false);
+  const beforeEdit = scope("next");
+  config.advisor = { ...config.advisor };
+  beforeEdit.pause(10, 10_000);
+  expect(scope("next").paused(10)).toBe(false);
+  const now = Date.UTC(2025, 0, 1);
+  expect(advisorBackoffMs(new Date(now + 48 * 60 * 60_000).toUTCString(), now)).toBe(48 * 60 * 60_000);
+  expect(advisorBackoffMs("invalid", now)).toBe(60 * 60_000);
+});
 
 function parsedWithInput(input: unknown, options?: { threadId?: string }) {
   const parsed = parseRequest({ model: "deepseek/deepseek-v4", stream: false, input } as never);
@@ -45,7 +67,6 @@ describe("advisor preflight ledger — atomic claim", () => {
     const first = ledger.claim("k", 1_000);
     expect(first.state).toBe("claimed");
     expect(first.token).toBeDefined();
-    // A concurrent request for the same task must not start a second consultation.
     expect(ledger.claim("k", 1_001).state).toBe("inflight");
   });
 
@@ -135,7 +156,6 @@ describe("advisor preflight ledger — atomic claim", () => {
     }
     expect(saturated).toBe(88);
     expect(ledger.size()).toBe(512);
-    // Every admitted claim survived: the oldest is still in flight, not evicted.
     expect(ledger.claim("key-0", 599).state).toBe("inflight");
     expect(ledger.claim("key-511", 599).state).toBe("inflight");
     // A refused task is refused deterministically, and can claim once room exists.
@@ -472,7 +492,6 @@ describe("task identity digests", () => {
     const first = advisorLedgerKey(oriented("stable task text", "thread-S"), "m")!;
     const replay = advisorLedgerKey(oriented("stable task text", "thread-S"), "m")!;
     expect(replay).toBe(first);
-    // SHA-256-derived, fixed width, and the raw prompt never appears in the key.
     expect(first).toMatch(/^ak-[0-9a-f]{40}$/);
     expect(first).not.toContain("stable");
     expect(first).not.toContain("thread-S");

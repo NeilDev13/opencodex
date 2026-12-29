@@ -64,7 +64,7 @@ export type CodexCliInstallReason =
  | "unverified_standalone"
  | "inspection_failed";
 
-export type CodexCliCandidateSource = "environment" | "persisted";
+export type CodexCliCandidateSource = "environment" | "persisted" | "installer-default";
 export type CodexCliInstallEvidence =
   | "canonical_path"
   | "app_bundle_path"
@@ -172,11 +172,6 @@ export interface CodexCliInstallProvenanceDeps {
     platform: NodeJS.Platform,
     configDir: string,
   ) => CodexShimBackingForCommand;
-  /**
-   * Caller assertion that `env.CODEX_CLI_PATH` is the runtime the launcher actually
-   * selected, not merely a configured name. Only a proof-bound caller may set this;
-   * a persisted selection and an arbitrary environment stay unattested.
-   */
   readonly selectionAttested?: boolean;
   /**
    * The command the runtime resolver actually selected under the same evidence.
@@ -185,6 +180,11 @@ export interface CodexCliInstallProvenanceDeps {
    * turn a different installation managed.
    */
   readonly selectedCommand?: string | null;
+  /**
+   * Windows only: the visible bin directory of OpenAI's standalone installer. Defaults to
+   * `Programs\OpenAI\Codex\bin` under the known-folder LocalAppData; null skips recognition.
+   */
+  readonly windowsStandaloneBinDir?: string | null;
 }
 
 interface PackageManifestEvidence {
@@ -286,10 +286,6 @@ function readPersistedCandidate(
   }
 }
 
-/**
- * Observe configured candidate evidence without launching Codex, creating a
- * probe home, or persisting a replacement selection.
- */
 export function observeCodexRuntimeCandidateReadOnly(
   deps: CodexCliInstallProvenanceDeps = {},
 ): ReadOnlyCodexRuntimeCandidate | null {
@@ -369,7 +365,6 @@ function resolveCandidateCommandPath(
   return null;
 }
 
-/** Resolve selection under inspection's bounded, local-only filesystem policy. */
 export function observeCodexCliSelectedCommand(
   deps: CodexCliInstallProvenanceDeps,
   resolve: (deps: ResolveCodexRuntimeDeps) => ResolveCodexRuntimeResult = resolveCodexRuntime,
@@ -735,14 +730,6 @@ function nodeModuleDirs(fromDir: string, platform: NodeJS.Platform): string[] {
   return dirs;
 }
 
-/**
- * Node's global lookup list for the launcher process: NODE_PATH entries first,
- * then $HOME/.node_modules and $HOME/.node_libraries, then the lib/node directory
- * beside the install prefix of the node binary the captured PATH resolves.
- * 'complete' is false when any input cannot be modeled from the bound
- * environment — in that case 'require.resolve threw' cannot be proven and the
- * in-package vendor fallback lane stays unverifiable.
- */
 function globalModuleDirs(
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
@@ -918,14 +905,8 @@ function observeHeldFileSet(
   }
 }
 
-/**
- * Bind the versioned file set the supported npm-global layout defines: the
- * manifest, its declared bin/codex.js entrypoint, and the platform backing
- * (manifest plus vendored binary) at the locations the layout's modeled Node
- * lookup produces. The bound set is deliberately small and versioned; this is
- * not an execution proof, an artifact-authenticity claim, or a
- * whole-tree-integrity claim.
- */
+// The bound set is deliberately small and versioned; this is not an execution proof, an
+// artifact-authenticity claim, or a whole-tree-integrity claim.
 function observeInstallContent(
   manifest: PackageManifestEvidence,
   npmPrefix: string,
@@ -964,7 +945,6 @@ function observeInstallContent(
 
   const globals = globalModuleDirs(env, platform, deps);
   const lstat = deps.lstat ?? lstatSync;
-  // Probe one modeled lookup lane in order; the first hit wins.
   const probeDirs = (
     dirs: readonly string[],
   ): { kind: "none" } | { kind: "hit"; path: string; dir: string } | { kind: "refuse" } => {
@@ -1055,16 +1035,51 @@ function observeInstallContent(
     requests.map(req => ({ role: req.role, digest: observed.get(req.role)?.digest })));
 }
 
-/** Inspect ownership of one configured Codex CLI candidate, without mutation. */
+async function inspectWindowsStandaloneCandidate(
+  candidate: ReadOnlyCodexRuntimeCandidate | null,
+  deps: CodexCliInstallProvenanceDeps,
+): Promise<CodexCliInstallReport | null> {
+  const standaloneModule = await import("./cli-windows-standalone-provenance");
+  const binDir = deps.windowsStandaloneBinDir !== undefined
+    ? deps.windowsStandaloneBinDir
+    : await standaloneModule.defaultWindowsStandaloneCodexBinDir();
+  if (!binDir) return null;
+  if (candidate && !samePath(win32.normalize(candidate.command), win32.join(binDir, "codex.exe"), "win32")) return null;
+  const install = await standaloneModule.inspectWindowsStandaloneCodexInstall(binDir);
+  if (!install) return null;
+  return freezeReport({
+    schemaVersion: 1,
+    candidateAvailable: true,
+    candidateVersion: candidate?.version ?? null,
+    candidateSource: candidate?.evidence ?? "installer-default",
+    selectionAttested: false,
+    versionEvidence: Object.freeze({ kind: "package-manifest" as const }),
+    provenance: "standalone-unverified",
+    managed: false,
+    reason: "unverified_standalone",
+    location: publicExecutableLocation("codex.exe", "win32"),
+    installDigest: null,
+    installContentDigest: null,
+    packageVersion: install.version,
+    shim: Object.freeze({ status: "unknown", backingKind: null }),
+    evidence: Object.freeze(["canonical_path", "package_manifest"] as const),
+  });
+}
+
 export async function inspectCodexCliInstall(
   deps: CodexCliInstallProvenanceDeps = {},
 ): Promise<CodexCliInstallReport> {
   const platform = deps.platform ?? process.platform;
   const candidate = observeCodexRuntimeCandidateReadOnly(deps);
+  if (isWindowsPlatform(platform)) {
+    const standalone = await inspectWindowsStandaloneCandidate(candidate, deps);
+    if (standalone) return standalone;
+  }
   if (!candidate) {
-    // This slice reads no candidate or configuration file on Windows, so an
-    // absent proof-captured environment candidate does not establish that no
-    // Codex CLI exists: a persisted selection is simply never consulted there.
+    // Apart from the standalone installer layout above, this slice reads no
+    // candidate or configuration file on Windows, so an absent proof-captured
+    // environment candidate does not establish that no Codex CLI exists: a
+    // persisted selection is simply never consulted there.
     // Report the deferral that actually happened instead of the stronger claim
     // that the candidate is unavailable. POSIX retains its existing result
     // when no candidate is observed.

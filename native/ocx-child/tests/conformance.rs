@@ -1,14 +1,14 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use std::fs;
-use std::path::PathBuf;
+mod common;
+use std::{fs, path::PathBuf};
 
 use serde::Deserialize;
 
 use ocx_child::cli::AttachRollbackSnapshot;
 use ocx_child::codex_home::{ClaimPolicy, CodexHomeGuard};
 use ocx_child::codex_settings::{
-    HomeCodexSettings, codex_settings_digest, codex_settings_digest_payload,
+    CodexRoutingMode, HomeCodexSettings, codex_settings_digest, codex_settings_digest_payload,
     parse_home_codex_settings_document,
 };
 use ocx_child::http_wire::{
@@ -26,7 +26,7 @@ use ocx_child::relay_auth::{
 use ocx_child::routes::{RelayAuthKind, RouteDecision, classify_child_ingress};
 use ocx_child::state::ChildPaths;
 use ocx_child::toml_surgeon::{
-    apply_design_b_config, surgical_detach_config, toml_escape_basic_string,
+    StripPolicy, apply_design_b_config, surgical_detach_config, toml_escape_basic_string,
 };
 
 #[test]
@@ -45,12 +45,19 @@ fn detach_preserves_user_edited_web_search_with_managed_marker() {
         &catalog_target,
         &settings,
         None,
+        CodexRoutingMode::Default,
+        StripPolicy::legacy(10100),
     )
     .unwrap();
     // Unchanged: the journaled injected value is removed and the user's line comes back.
-    let untouched = surgical_detach_config(&injected, &ledger, &catalog_target)
-        .unwrap()
-        .unwrap();
+    let untouched = surgical_detach_config(
+        &injected,
+        &ledger,
+        &catalog_target,
+        StripPolicy::legacy(10100),
+    )
+    .unwrap()
+    .unwrap();
     assert!(untouched.contains("web_search = \"cached\""), "{untouched}");
     assert!(
         !untouched.contains("web_search = \"disabled\""),
@@ -58,9 +65,14 @@ fn detach_preserves_user_edited_web_search_with_managed_marker() {
     );
     let edited = injected.replace("web_search = \"disabled\"", "web_search = \"live\"");
     assert_ne!(edited, injected);
-    let restored = surgical_detach_config(&edited, &ledger, &catalog_target)
-        .unwrap()
-        .unwrap();
+    let restored = surgical_detach_config(
+        &edited,
+        &ledger,
+        &catalog_target,
+        StripPolicy::legacy(10100),
+    )
+    .unwrap()
+    .unwrap();
     assert!(restored.contains("web_search = \"live\""), "{restored}");
     assert!(!restored.contains("web_search = \"cached\""), "{restored}");
 }
@@ -1197,7 +1209,7 @@ fn assert_surgical_detach_keeps_unresolved_catalog(
         expected_error
     );
 
-    let detached = std::process::Command::new(env!("CARGO_BIN_EXE_ocx-child"))
+    let detached = common::process::command(env!("CARGO_BIN_EXE_ocx-child"))
         .args(["detach", "--json"])
         .env("OPENCODEX_HOME", &paths.opencodex_home)
         .env("CODEX_HOME", &paths.codex_home)
@@ -1598,7 +1610,7 @@ fn detach_recovers_a_durable_incomplete_attach_snapshot() {
     fs::create_dir(paths.codex_config_path()).unwrap();
     assert!(snapshot.restore(&detach_guard(&paths)).is_err());
     assert!(paths.rollback_file.is_file());
-    let wrong_home = std::process::Command::new(env!("CARGO_BIN_EXE_ocx-child"))
+    let wrong_home = common::process::command(env!("CARGO_BIN_EXE_ocx-child"))
         .arg("detach")
         .env("OPENCODEX_HOME", &other.opencodex_home)
         .env("CODEX_HOME", &other.codex_home)
@@ -1609,7 +1621,7 @@ fn detach_recovers_a_durable_incomplete_attach_snapshot() {
     assert!(paths.codex_config_path().is_dir());
     fs::remove_dir(paths.codex_config_path()).unwrap();
 
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ocx-child"))
+    let result = common::process::command(env!("CARGO_BIN_EXE_ocx-child"))
         .arg("detach")
         .env("OPENCODEX_HOME", &paths.opencodex_home)
         .env("CODEX_HOME", &paths.codex_home)
@@ -1646,7 +1658,7 @@ fn rollback_recovery_refuses_a_replaced_codex_home_directory() {
     fs::rename(&paths.codex_home, &saved).unwrap();
     fs::create_dir(&paths.codex_home).unwrap();
 
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ocx-child"))
+    let result = common::process::command(env!("CARGO_BIN_EXE_ocx-child"))
         .arg("detach")
         .env("OPENCODEX_HOME", &paths.opencodex_home)
         .env("CODEX_HOME", &paths.codex_home)
@@ -1663,7 +1675,7 @@ fn detach_preserves_orphaned_key_when_the_journal_is_missing() {
     let (_guard, paths, _other, _settings) = homes_fixture();
     fs::create_dir_all(&paths.child_dir).unwrap();
     fs::write(&paths.key_file, b"fixture-key").unwrap();
-    let result = std::process::Command::new(env!("CARGO_BIN_EXE_ocx-child"))
+    let result = common::process::command(env!("CARGO_BIN_EXE_ocx-child"))
         .arg("detach")
         .env("OPENCODEX_HOME", &paths.opencodex_home)
         .env("CODEX_HOME", &paths.codex_home)

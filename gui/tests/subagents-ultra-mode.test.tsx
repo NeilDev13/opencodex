@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import Subagents from "../src/pages/Subagents";
 import { LanguageProvider } from "../src/i18n/provider";
 
-const globals = ["document", "window", "navigator", "localStorage", "fetch", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 let container: HTMLElement;
 let root: Root | null = null;
@@ -25,53 +25,33 @@ function response(body: unknown, ok = true, status = 200): Response {
 }
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(globals.map(k => [k, Reflect.get(globalThis, k)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperty(testWindow.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-
+  dom = installDom({ navigatorLanguage: "en-US", saveGlobals: ["fetch"], createHost: true });
+  testWindow = dom.window;
+  container = dom.host;
   requests = [];
   v2Responses = [];
   v2Call = 0;
-  Object.defineProperty(globalThis, "fetch", {
-    configurable: true,
-    value: async (url: string, init?: RequestInit) => {
-      requests.push({ url: String(url), init });
-      const path = new URL(String(url), "http://localhost/").pathname;
-      if (path === "/api/v2") {
-        if (init?.method === "PUT") {
-          const latest = v2Responses.at(-1)?.body ?? { enabled: true, multiAgentMode: "v2", multiAgentModeHintText: null };
-          return response(latest);
+  dom.setFetch((async (url: string, init?: RequestInit) => {
+        requests.push({ url: String(url), init });
+        const path = new URL(String(url), "http://localhost/").pathname;
+        if (path === "/api/v2") {
+          if (init?.method === "PUT") {
+            const latest = v2Responses.at(-1)?.body ?? { enabled: true, multiAgentMode: "v2", multiAgentModeHintText: null };
+            return response(latest);
+          }
+          const next = v2Responses[Math.min(v2Call++, Math.max(v2Responses.length - 1, 0))];
+          return next ? response(next.body, next.ok, next.status ?? (next.ok ? 200 : 500)) : response({ enabled: false });
         }
-        const next = v2Responses[Math.min(v2Call++, Math.max(v2Responses.length - 1, 0))];
-        return next ? response(next.body, next.ok, next.status ?? (next.ok ? 200 : 500)) : response({ enabled: false });
-      }
-      if (path === "/api/subagent-models") return response({ available: [], chosen: [] });
-      if (path === "/api/subagent-model-fallback") return response({ available: [], models: [], pollMs: 60_000 });
-      if (path === "/api/injection-model") return response({ available: [], efforts: [] });
-      return response({});
-    },
-  });
-
-  container = testWindow.document.createElement("div") as unknown as HTMLElement;
-  testWindow.document.body.appendChild(container as never);
+        if (path === "/api/subagent-models") return response({ available: [], chosen: [] });
+        if (path === "/api/subagent-model-fallback") return response({ available: [], models: [], pollMs: 60_000 });
+        if (path === "/api/injection-model") return response({ available: [], efforts: [] });
+        return response({});
+      }) as typeof fetch);
 });
 
 afterEach(async () => {
-  if (root) {
-    const current = root;
-    await act(async () => { current.unmount(); });
-    root = null;
-  }
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
-  }
+  await dom.teardown(root);
+  root = null;
 });
 
 async function mount(apiBase = "") {
@@ -99,7 +79,7 @@ test("does not enable Ultra mode for the default surface even when V2 is enabled
   await mount();
 
   expect(ultraSwitch().disabled).toBe(true);
-  expect(ultraSwitch().getAttribute("aria-pressed")).toBe("false");
+  expect(ultraSwitch().getAttribute("aria-checked")).toBe("false");
 });
 
 test("an unconfirmed plaintext receipt refreshes applied state while keeping the save error", async () => {
@@ -162,7 +142,7 @@ test("an older server without a recommendation disables only preset installation
   await mount();
 
   expect(ultraSwitch().disabled).toBe(true);
-  expect(ultraSwitch().getAttribute("aria-pressed")).toBe("false");
+  expect(ultraSwitch().getAttribute("aria-checked")).toBe("false");
 });
 
 test.each([
@@ -186,7 +166,7 @@ test("an older server preserves an existing custom hint and still allows clearin
   await mount();
 
   expect(ultraSwitch().disabled).toBe(false);
-  expect(ultraSwitch().getAttribute("aria-pressed")).toBe("true");
+  expect(ultraSwitch().getAttribute("aria-checked")).toBe("true");
   await act(async () => { ultraSwitch().click(); });
 
   const request = requests.find(item => item.init?.method === "PUT" && new URL(item.url, "http://localhost/").pathname === "/api/v2");
@@ -338,5 +318,5 @@ test("a save refresh from an old API server cannot overwrite a newer server", as
     await new Promise(resolve => setTimeout(resolve, 10));
   });
   expect(ultraSwitch().disabled).toBe(true);
-  expect(ultraSwitch().getAttribute("aria-pressed")).toBe("false");
+  expect(ultraSwitch().getAttribute("aria-checked")).toBe("false");
 });

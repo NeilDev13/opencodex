@@ -33,6 +33,32 @@ describe("wantsFreshConnection", () => {
 });
 
 describe("providerFetch fresh connection dispatch", () => {
+  test("reuses a provider socket without borrowing the default pool or replacing a caller's session", async () => {
+    const peers: number[] = [];
+    const upstream = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(req, server) {
+      peers.push(server.requestIP(req)!.port);
+      return new Response("ok");
+    } });
+    const provider: OcxProviderConfig = { adapter: "openai-responses", baseUrl: upstream.url.href };
+    const session = new Bun.FetchSession();
+    try {
+      await (await fetch(upstream.url)).text();
+      for (let i = 0; i < 2; i++) await (await providerFetch(provider)(upstream.url, { method: "POST" })).text();
+      await (await session.fetch(upstream.url)).text();
+      const init: BunFetchRequestInit = { method: "POST", session };
+      await (await providerFetch(provider)(upstream.url, init)).text();
+
+      expect(peers).toHaveLength(5);
+      expect(peers[1]).not.toBe(peers[0]);
+      expect(peers[2]).toBe(peers[1]);
+      expect(peers[3]).not.toBe(peers[1]);
+      expect(peers[4]).toBe(peers[3]);
+    } finally {
+      session.close();
+      await upstream.stop(true);
+    }
+  });
+
   test("injects Connection: close and keepalive: false when host matches env", async () => {
     const previous = process.env.OCX_FRESH_CONNECTION_HOSTS;
     process.env.OCX_FRESH_CONNECTION_HOSTS = "special-relay.test";
@@ -328,8 +354,6 @@ describe("the OAuth dispatch boundary", () => {
         const headers = new Headers(send.init?.headers);
         expect(headers.get("Connection")).toBe("close");
         expect((send.init as { keepalive?: boolean } | undefined)?.keepalive).toBe(false);
-        // And the provider's own implementation still ran: only the xAI wrapper pins this header,
-        // so wrapping the selected fetch did not replace it with the generic executor.
         expect(headers.get("x-grok-req-id")).toBeTruthy();
       }
     } finally {

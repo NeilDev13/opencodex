@@ -22,8 +22,12 @@ import {
   upsertOAuthProvider,
 } from "../../oauth";
 import { removeCredential } from "../../oauth/store";
+import { isPassiveRead } from "../../lib/passive-read";
+import { projectUsageApps } from "../../usage/app-breakdown";
 import { getFailureProjection } from "../../usage/failure-projection-cache";
+import { parseClassifierStageFilter, type ClassifierStageFilter } from "../../usage/classifier-stage";
 import { MAX_USAGE_CONFIGURED_KEYS, parseUsageSource, snapshotConfiguredKeyIds } from "../../usage/source-filter";
+import { presentUnfilteredUsageSummary, selectsEverySource } from "./usage-source-presentation";
 import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/key-providers";
 import { deriveProviderPresets } from "../../providers/derive";
@@ -52,9 +56,10 @@ import {
   usageLogIdentityKey,
   usageLogRevisionKey,
 } from "../../usage/log";
+import { readUsageLedgerStatus } from "../../usage/ledger-status";
 import { getUsageDebugLogEntries } from "../../usage/debug";
 import { parseUsageTimeWindow, type UsageTimeWindow } from "../../usage/time-range";
-import { USAGE_RANGES, USAGE_SURFACES, parseRange, parseUsageSurface, rangeWindow, type UsageRange, type UsageSummary, type UsageSurface } from "../../usage/summary";
+import { USAGE_RANGES, USAGE_SUMMARY_SHAPE_VERSION, USAGE_SURFACES, parseRange, parseUsageSurface, rangeWindow, type UsageRange, type UsageSummary, type UsageSurface } from "../../usage/summary";
 import { stripCodexRuntimeProviderFields } from "../../codex/auth-context";
 import { getProviderRegistryEntry } from "../../providers/registry";
 import { getDebugLogEntries } from "../../lib/debug-log-buffer";
@@ -68,10 +73,12 @@ import {
 } from "../../lib/debug-settings";
 import type { OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
 import { drainAndShutdown } from "../lifecycle";
-import { getRequestLogEntries, queryRequestLogs, type RequestLogEntry } from "../request-log";
+import { getEvictedRequestLogDigests, getRequestLogEntries, queryRequestLogs, type RequestLogEntry } from "../request-log";
+import { listClientDeliveryLiveSnapshots } from "../client-delivery-live";
 import { decodeRequestLogCursor, selectRequestLogPoll } from "../request-log-cursor";
 import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../../usage/cost";
 import { userCostOverlayVersion } from "../../usage/user-cost-overlays";
+import { triggerPriceCatalogRefresh } from "../../usage/price-catalog";
 import type { PersistedUsageAttempt } from "../../usage/log";
 import { isAllowedRequestOrigin, jsonResponse, providerManagementConfigError, publicProviderBaseUrl, safeConfigDTO } from "../auth-cors";
 import { applySystemEnvToggle } from "../system-env";
@@ -79,7 +86,7 @@ import { applySystemEnvToggle } from "../system-env";
 import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostReason, costResult, requestLogDto, stripRegistryOnlyStaticHeaders, fetchAllModels } from "./shared";
 import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
 import type { ManagementContext } from "./context";
-import { readManagementJsonBody, rethrowManagementBodyTooLarge } from "./body";
+import { readManagementJsonBody, rethrowManagementBodyTooLarge, readManagementJsonObject } from "./body";
 import {
   discardUsageSummaryCacheEntry,
   getUsageSummaryCacheEntry,
@@ -117,7 +124,6 @@ function configuredUsageKeyIds(config: OcxConfig): string[] {
   return snapshotConfiguredKeyIds(keys.map(key => key.id));
 }
 
-/** Only used after a previously authorized session expires during an async read. */
 function expiredUsageSession(): Response {
   return Response.json({ error: "session_expired" }, { status: 401, headers: { "cache-control": "no-store" } });
 }
@@ -131,19 +137,35 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     if (rawCursor !== null && cursor === null) {
       return jsonResponse({ error: { code: "invalid_cursor", message: "invalid cursor" } }, 400);
     }
+    let classifierStage: ClassifierStageFilter | undefined;
+    try { classifierStage = parseClassifierStageFilter(url.searchParams.getAll("classifierStage")); }
+    catch { return jsonResponse({ error: { code: "invalid_classifier_stage", message: "invalid classifierStage" } }, 400); }
     const all = getRequestLogEntries();
     const queried = queryRequestLogs(all, url.searchParams);
     const total = queried.total;
+    // The display version is read before projecting: a price change during the projection resets the next poll.
+    const poll = selectRequestLogPoll(queried.logs, url.searchParams, cursor, undefined, {
+      earlier: queried.earlier,
+      evicted: getEvictedRequestLogDigests(),
+      displayVersion: userCostOverlayVersion(),
+    });
     // Not point-free: requestLogDto takes an options object second, and Array.map would pass the
     // element INDEX into it. An explicit arrow keeps the default (decode rate included) and is
     // what /api/logs wants; /api/request-history opts out at its own call sites.
-    const logs = queried.logs.map(entry => requestLogDto(entry));
-    const poll = selectRequestLogPoll(logs, url.searchParams, cursor);
+    const logs = poll.logs.map(entry => requestLogDto(entry));
+    const generatedAt = Date.now();
+    const requestId = url.searchParams.get("requestId")?.trim() || undefined;
+    const rowSelector = (["provider", "conversation", "conversationId", "model", "account", "protocolMode", "status", "classifierStage"] as const)
+      .some(key => (url.searchParams.get(key)?.trim() ?? "") !== "");
+    const active = rowSelector ? [] : listClientDeliveryLiveSnapshots({ requestId, now: generatedAt });
     return jsonResponse({
       timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      generatedAt: Date.now(),
+      generatedAt,
       total,
+      active,
+      ...(classifierStage !== undefined ? { classifierStage } : {}),
       ...poll,
+      logs,
     });
   }
 
@@ -173,28 +195,71 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
   }
 
   if (url.pathname === "/api/debug" && req.method === "PUT") {
-    let body: { debug?: unknown; usage?: unknown; injection?: unknown; claude?: unknown; reset?: unknown };
-    try { body = await readManagementJsonBody(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
+    let body: {
+      debug?: unknown;
+      usage?: unknown;
+      injection?: unknown;
+      claude?: unknown;
+      cursorClientToolTrace?: unknown;
+      reset?: unknown;
+    };
+    try { body = await readManagementJsonObject(req); } catch (error) { rethrowManagementBodyTooLarge(error); return jsonResponse({ error: "invalid JSON body" }, 400); }
     if (body.reset === true) return jsonResponse(clearDebugSettings());
     if (body.reset === "debug" || body.reset === "provider") return jsonResponse(clearDebugSetting("debug"));
     if (body.reset === "usage") return jsonResponse(clearDebugSetting("usage"));
     if (body.reset === "injection") return jsonResponse(clearDebugSetting("injection"));
     if (body.reset === "claude") return jsonResponse(clearDebugSetting("claude"));
+    if (body.reset === "cursorClientToolTrace") {
+      const { disarmCursorClientToolTrace } = await import("../../adapters/cursor/client-tool-trace");
+      disarmCursorClientToolTrace();
+      return jsonResponse(getDebugSettings());
+    }
     const partial: Partial<Record<DebugFlag, boolean>> = {};
     for (const key of ["debug", "usage", "injection", "claude"] as const) {
       if (body[key] === undefined) continue;
       if (typeof body[key] !== "boolean") return jsonResponse({ error: `${key} must be a boolean` }, 400);
       partial[key] = body[key];
     }
-    if (Object.keys(partial).length === 0) {
-      return jsonResponse({ error: "provide debug/usage/injection/claude booleans or reset:true" }, 400);
+    let traceUpdate: { arm: boolean; targetTool?: string } | undefined;
+    if (body.cursorClientToolTrace !== undefined) {
+      const rawTrace = body.cursorClientToolTrace;
+      if (typeof rawTrace === "boolean") {
+        traceUpdate = { arm: rawTrace };
+      } else if (rawTrace && typeof rawTrace === "object" && !Array.isArray(rawTrace)) {
+        const record = rawTrace as { arm?: unknown; targetTool?: unknown };
+        if (typeof record.arm !== "boolean") {
+          return jsonResponse({ error: "cursorClientToolTrace.arm must be a boolean" }, 400);
+        }
+        if (record.targetTool !== undefined) {
+          const { isValidCursorClientToolTraceTarget } = await import("../../adapters/cursor/client-tool-trace");
+          if (typeof record.targetTool !== "string" || !isValidCursorClientToolTraceTarget(record.targetTool)) {
+            return jsonResponse({ error: "cursorClientToolTrace.targetTool must be 1..128 identifier chars" }, 400);
+          }
+          if (!record.arm) {
+            return jsonResponse({ error: "cursorClientToolTrace.targetTool cannot be set when arm is false" }, 400);
+          }
+          traceUpdate = { arm: true, targetTool: record.targetTool.trim() };
+        } else {
+          traceUpdate = { arm: record.arm };
+        }
+      } else {
+        return jsonResponse({ error: "cursorClientToolTrace must be a boolean or { arm: boolean, targetTool?: string }" }, 400);
+      }
+    }
+    if (Object.keys(partial).length === 0 && traceUpdate === undefined) {
+      return jsonResponse({ error: "provide debug/usage/injection/claude booleans, cursorClientToolTrace, or reset" }, 400);
+    }
+    if (traceUpdate) {
+      const { armCursorClientToolTrace, disarmCursorClientToolTrace } = await import("../../adapters/cursor/client-tool-trace");
+      if (traceUpdate.arm) armCursorClientToolTrace(traceUpdate.targetTool ? { targetTool: traceUpdate.targetTool } : undefined);
+      else disarmCursorClientToolTrace();
     }
     // Turning capture off should also flush already-captured entries (privacy contract).
     if (partial.claude === false) {
       const { clearClaudeInboundDebug } = await import("../../claude/inbound-debug");
       clearClaudeInboundDebug();
     }
-    return jsonResponse(setDebugSettings(partial));
+    return jsonResponse(Object.keys(partial).length > 0 ? setDebugSettings(partial) : getDebugSettings());
   }
 
   if (url.pathname === "/api/usage/source-facets" && req.method === "GET") {
@@ -232,12 +297,15 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
     if (denied) return denied;
     if (ctx.config.runtimeRole === "client") return jsonResponse({ error: "device inventory unavailable on a child" }, 403);
     try {
-      const aliases = new Map<string, string | null>();
+      const links = new Map<string, string | null>();
       for (const link of readStoreFor(ctx).links) {
-        aliases.set(link.apiKeyId, aliases.has(link.apiKeyId) ? null : link.alias);
+        links.set(link.apiKeyId, links.has(link.apiKeyId) ? null : link.alias);
       }
-      const devices = [...aliases].sort(([left], [right]) => left.localeCompare(right))
-        .map(([apiKeyId, alias]) => ({ apiKeyId, alias }));
+      const devices = configuredUsageKeyIds(config).map(id => {
+        if (links.has(id)) return { apiKeyId: id, alias: links.get(id)!, linked: true, configured: true };
+        const name = config.apiKeys?.find(key => key.id === id)?.name.trim() ?? "";
+        return { apiKeyId: id, alias: name && name.length <= 255 ? name : null, linked: false, configured: true };
+      });
       return Response.json({ devices }, { headers: { "cache-control": "no-store" } });
     } catch {
       return jsonResponse({ error: "link_store_unavailable" }, 503);
@@ -245,8 +313,24 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
   }
 
   if (url.pathname === "/api/usage" && req.method === "GET") {
+    const usageAccept = req.headers.get("accept");
+    let classifierStage: ClassifierStageFilter | undefined;
+    try { classifierStage = parseClassifierStageFilter(url.searchParams.getAll("classifierStage")); }
+    catch { return jsonResponse({ error: { code: "invalid_classifier_stage", message: "invalid classifierStage" } }, 400); }
+    if (classifierStage !== undefined && (url.searchParams.get("jev") === "1" || url.searchParams.get("failures") === "1")) {
+      return jsonResponse({ error: "classifierStage is unavailable for this report mode" }, 400);
+    }
+    triggerPriceCatalogRefresh();
     const source = parseUsageSource(url.searchParams);
     if (source.kind === "invalid") return jsonResponse({ error: "invalid usage source filter" }, 400);
+    const usageReply = (body: UsageSummary): Response => {
+      // Preserve the legacy Link wire shape without mutating totals shared with the Home dashboard.
+      if (isPassiveRead() && source.kind === "legacy") {
+        const { nonReadInputTokens, nonReadInputRequests, breakdownRequests, durationMs, durationSamples, ...summary } = body.summary;
+        body = { ...body, summary };
+      }
+      return Response.json(projectUsageApps(body, usageAccept), { headers: { "cache-control": "no-store" } });
+    };
     const unconfigured = source.kind === "filtered" && source.filter.device.kind === "unconfigured";
     const sessionGuard = unconfigured ? (await import("./link-route-state")).auth : null;
     if (sessionGuard) {
@@ -294,10 +378,6 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         historyIncomplete: projection.historyIncomplete,
         unattributedFailures: projection.unattributedFailures,
         invalidTimestampFailures: projection.invalidTimestampFailures,
-        // Every field here is a closed roster member, a count or a timestamp. The scanner's
-        // checkpoint identity, the configured provider name, the model and the account label
-        // stay internal -- a grouping that promises to carry no content has to keep that
-        // promise at its boundary too.
         failures: projection.groups,
       });
     }
@@ -316,10 +396,12 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       provider: url.searchParams.get("provider"),
       model: url.searchParams.get("model"),
       apiKeyId: url.searchParams.get("apiKeyId"),
+      ...(classifierStage !== undefined ? { classifierStage } : {}),
       ...(source.kind === "filtered" ? { sourceFilter: source.filter } : {}),
       ...(configuredIds ? { configuredApiKeyIds: configuredIds } : {}),
     };
-    const filterRequested = source.kind === "filtered" || window !== undefined || [filter.provider, filter.model, filter.apiKeyId]
+    const everySource = selectsEverySource(source);
+    const filterRequested = classifierStage !== undefined || (source.kind === "filtered" && !everySource) || window !== undefined || [filter.provider, filter.model, filter.apiKeyId]
       .some(value => typeof value === "string" && value.trim() !== "");
     const now = Date.now();
     try {
@@ -336,16 +418,17 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         && !filterRequested
         && cached.identityKey === identityKey
         && cached.maxReadBytes === effectiveReadLimit
+        && cached.shapeVersion === USAGE_SUMMARY_SHAPE_VERSION
         && cached.overlayVersion === userCostOverlayVersion()
         && cached.timeZone === observedTimeZone
         && now < cached.freshUntil
         && now < cached.expiresAt
         && observedSize >= cached.lastSeenSize) {
-        return jsonResponse(refreshedUsageSummary(cached.summary, range, now));
+        return usageReply(presentUnfilteredUsageSummary(refreshedUsageSummary(cached.summary, range, now), everySource));
       }
       if (cached && !filterRequested) discardUsageSummaryCacheEntry(cacheKey);
       if (filterRequested) {
-        const filteredAggregate = await getFilteredUsageAggregate(filter, window);
+        const filteredAggregate = await getFilteredUsageAggregate(filter, window, req.signal);
         if (sessionGuard) {
           const denied = sessionGuard(ctx, "dashboard");
           if (denied) return expiredUsageSession();
@@ -366,7 +449,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
           snapshotWindowStart: accumulator.snapshotWindow.start,
           snapshotWindowEnd: accumulator.snapshotWindow.end,
         };
-        return unconfigured ? Response.json(body, { headers: { "cache-control": "no-store" } }) : jsonResponse(body);
+        return usageReply(body);
       }
 
       const configuredApiKeyIds = (config.apiKeys ?? []).map(key => key.id);
@@ -400,7 +483,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
         || currentTimeZone !== aggregate.timeZone) {
         // The aggregate is internally consistent, but an input changed after
         // its scan. Serve it uncached and let the next request rebuild.
-        return jsonResponse(requestedSummary);
+        return usageReply(presentUnfilteredUsageSummary(requestedSummary, everySource));
       }
       // Derived from the canonical constants rather than re-listed: a subset
       // literal type-checks perfectly happily, so a range added to the union
@@ -420,6 +503,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
             revisionKey,
             identityKey: snapshotIdentity,
             maxReadBytes: effectiveReadLimit,
+            shapeVersion: USAGE_SUMMARY_SHAPE_VERSION,
             overlayVersion: aggregate.overlayVersion,
             timeZone: aggregate.timeZone,
             expiresAt: usageSummaryExpiresAt(nextRange, nextSurface, now),
@@ -430,7 +514,7 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
           });
         }
       }
-      return jsonResponse(requestedSummary);
+      return usageReply(presentUnfilteredUsageSummary(requestedSummary, everySource));
     } catch {
       if (sessionGuard && sessionGuard(ctx, "dashboard")) return expiredUsageSession();
       // A missing ledger is handled as an empty installation by the reader. Reaching this catch
@@ -438,6 +522,14 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
       // transport status aligned with the JEV projection above so every dashboard consumer can
       // retain its last valid snapshot instead of caching fabricated zero totals.
       return jsonResponse({ error: "read_failed" }, 500);
+    }
+  }
+
+  if (url.pathname === "/api/storage/ledger" && req.method === "GET") {
+    try {
+      return jsonResponse(readUsageLedgerStatus({ compression: config.usageLedgerCompression === true }));
+    } catch {
+      return jsonResponse({ error: "ledger_status_failed" }, 500);
     }
   }
 
@@ -676,7 +768,6 @@ export async function handleLogsUsageRoutes(ctx: ManagementContext): Promise<Res
           policy: normalizeStorageCleanupPolicy(config.storageCleanupPolicy),
         }, 409);
       }
-      // Return promptly — clients poll GET for skip/defer/success/error outcomes.
       return jsonResponse({
         ok: true,
         started: true,

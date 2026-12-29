@@ -123,6 +123,19 @@ ocx logout <provider>
 | `dsh-account` | `dsh-account` | `https://api.deepseek.com/anthropic` | 実験的なインポート優先アカウントプロバイダー。インストールおよびサインイン済みの DeepSeek Harness (DSH) Desktop アカウントを再利用します。明示的なインポート時に `~/.dsh/.credentials.yaml` から厳格に読み取り専用で資格情報を読み込みます。DeepSeek API キー課金とは完全に独立しています。 |
 | `github-copilot` | `openai-chat` | `https://api.githubcopilot.com` | 実験的。GitHub デバイスフロー + `copilot_internal` 交換（VS Code OAuth クライアント）。有効な Copilot サブスクリプションが必要で、公式のサードパーティ API ではありません。 |
 
+
+### データレジデンシー対応 GitHub Enterprise Cloud の GitHub Copilot
+
+既定の `github.com` ログインは変わりません。`octocorp.ghe.com` のようなデータレジデンシーのテナントでは、ログイン前に `github-copilot` プロバイダーへスキームなしのホスト名を設定します。
+
+```sh
+ocx provider add github-copilot --github-copilot-host octocorp.ghe.com
+ocx provider edit github-copilot --github-copilot-host octocorp.ghe.com
+ocx login github-copilot
+```
+
+指定できるのは `github.com`、省略、または単一ラベルの `<tenant>.ghe.com` のみです。GitHub Enterprise Server や任意のホストは拒否されます。サインインとトークン更新は `https://<tenant>.ghe.com`、アカウントとトークン交換は `https://api.<tenant>.ghe.com`、モデル検出と推論はテナントの `copilot-api.<tenant>.ghe.com`（または `copilot-proxy.<tenant>.ghe.com`）のみを使用します。テナント外のエンドポイントは公開 Copilot ホストへフォールバックせず拒否され、保存済みの各資格情報は発行時のホストを保持します。`--github-copilot-host -` で設定を消去できます。
+
 Google Antigravity のアカウント・プロバイダーのクォータ確認は、モデル一覧へのフォールバックも含め、固定の Google エンドポイントを使用します。その宛先では透過 Fake-IP DNS に対応し、TLS 検証、リダイレクト拒否、プライベートアドレス検査を維持します。カスタム base URL はモデル要求にのみ適用されます。`NO_PROXY` は直接接続のポリシーを維持します。
 
 ### Google ツールスキーマ損失診断
@@ -210,7 +223,7 @@ Kiro のログインには Kiro CLI が必要です。Unix では `curl -fsSL ht
 
 ## 3. API キーカタログ
 
-opencodex には組み込みプリセットが 114 個含まれています。キー方式 92、OAuth 18、ローカル 3、
+opencodex には組み込みプリセットが 132 個含まれています。キー方式 107、OAuth 19、ローカル 5、
 デフォルト ChatGPT 転送プリセット 1 です。ダッシュボードの **Add provider** ピッカーはキー発行ページを開き、
 入力したキーを検証した後保存します(検証はプロバイダー固有です)。主な項目は以下のとおりです:
 
@@ -353,14 +366,14 @@ Nscale の service token は [Nscale Console](https://console.nscale.com) で作
 ID には `x-api-key` で Anthropic Messages を使います。Command Code がそれらを
 `/provider/v1/messages` でのみ提供するためです。別のエンドポイントに `commandcode` という名前を
 再利用したプロバイダーは、独自の通信方式を維持します。OAuth プリセット（`command-code`）は
-保存済みアカウントの bearer を使って認証付き discovery を行い、`/alpha/generate` からの生成を
+保存済みアカウントの bearer を使って認証付き discovery を行い、`/v1/generate` からの生成を
 NDJSON としてストリーミングします。ゲートウェイがテキストとして返した MiMo のツール呼び出し
 マークアップは、実際の呼び出しと重複する場合に取り除きます。MiMo モデルでネイティブの呼び出しが
 存在しない完全な宣言済みツール呼び出しは、正常に終了した場合にのみ復元します。中断または
 フィルターされたターンではマークアップをテキストのまま残します。Provider API キーは
 [Command Code Studio](https://commandcode.ai/studio/) で作成します。
 
-**Command Code の quota:** ダッシュボードと `ocx account refresh` は、正規ホスト `https://api.commandcode.ai` 上の `/alpha/billing/credits` ウィンドウ（5時間と週次）を照会します。OAuth プリセット (`command-code`) は保存済みアカウント bearer を使い、Provider-API キープリセット (`commandcode`) は設定済みの有効キーを使います。ユーザーが編集した類似ホストは照会しません。期間支出が返る場合は、残りの monthly / purchased / free credits を USD ウィンドウとして表示します。
+**Command Code の quota:** ダッシュボードと `ocx account refresh` は、正規ホスト `https://api.commandcode.ai` 上の `/v1/billing/credits` ウィンドウ（5時間と週次）を照会します。OAuth プリセット (`command-code`) は保存済みアカウント bearer を使い、Provider-API キープリセット (`commandcode`) は設定済みの有効キーを使います。ユーザーが編集した類似ホストは照会しません。期間支出が返る場合は、残りの monthly / purchased / free credits を USD ウィンドウとして表示します。
 
 OrcaRouter のブラウザーログイン（`ocx login orcarouter-oauth`）では、キー交換の成功応答本文は
 64 KiB 以下の有効な UTF-8 JSON である必要があります。このキー交換リクエストの既存の
@@ -464,7 +477,7 @@ Sol/Terra/Luna をフォールバックリストに入れています。
 
 | Codex 経路 | 事前登録されたモデル ID | Codex に表示されるコンテキスト |
 | --- | --- | --- |
-| Codex ログイン(Pool または Direct) | `gpt-5.6-*` | 922,000 |
+| Codex ログイン(Pool または Direct) | `gpt-5.6-*` | 272,000 / 872,000 |
 | OpenAI (API キー) | `openai-apikey/gpt-5.6-*` と `*-pro` | 922,000 (max input 922,000) |
 | OpenRouter | `openrouter/openai/gpt-5.6-sol`、`openrouter/openai/gpt-5.6-terra`、`openrouter/openai/gpt-5.6-luna` | 922,000 |
 | Codex | `gpt-6.1-terra` | 500,000 / 872,000 |
@@ -546,6 +559,16 @@ opencodex をローカルの OpenAI 互換サーバーに向けてください �
 | Ollama (local) | `http://localhost:11434/v1` |
 | vLLM | `http://localhost:8000/v1` |
 | LM Studio | `http://localhost:1234/v1` |
+| oMLX | `http://localhost:8000/v1`（Responses API。プリセットでメッセージ phase の推定が有効になります） |
+| Rapid-MLX | `http://localhost:8000/v1` |
+
+組み込み ID `vllm` は、`adapter: "openai-responses"` を保存しても既定で Chat Completions を使用します。
+この組み合わせを設定すると、ダッシュボードに確認画面が表示され、プロバイダー設定にも理由が表示されます。
+特定のモデルには `providers.vllm` に `"modelAdapters": { "org/model": "openai-responses" }` を追加します。
+`org/model` は上流サーバーのモデル一覧（通常は `/v1/models`）にある正確な ID に置き換えてください。
+Responses を既定にするには、`vllm-res` など別の ID でカスタムプロバイダーを作成し、`openai-responses` を選択します。
+カスタム ID にはローカルプリセットのネットワーク権限が引き継がれません。信頼できるローカルまたはプライベートネットワークの
+サーバーに接続する場合に限り、このプロバイダーに `"allowPrivateNetwork": true` を設定してください。
 
 ## すべての OpenAI 互換エンドポイント
 

@@ -25,6 +25,7 @@ import { readFileSync } from "node:fs";
 import { createHmac, randomBytes } from "node:crypto";
 import { GCP_CREDENTIAL_MARKER_PREFIX, providerKeychainEntry } from "../providers/api-key-resolve";
 import { vertexAmbientKeyIsCurrent, type VertexAmbientKeyAuthority } from "../providers/vertex-environment-authority";
+import { generationAlreadyReconciled, generationWriterMayCommit } from "./generation-fence";
 export { isGcpCredentialMaterial } from "./gcp-credential-input";
 import {
   captureConfigGeneration,
@@ -32,7 +33,6 @@ import {
   type GenerationContext,
 } from "./state-store-sweeper";
 
-/** Injectable fetch (tests pass a mock); defaults to the global fetch. */
 export type FetchImpl = typeof fetch;
 
 const OAUTH_TOKEN_URL = "https://oauth2.googleapis.com/token";
@@ -163,7 +163,7 @@ export function sweepExpiredGcpAdcTokens(now = Date.now()): number {
 }
 
 export function reconcileGcpAdcTokens(context: GenerationContext): number {
-  if (context.generation <= lastReconciledGeneration) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   // The periodic sweep registration has no request context, so no marker is active here: markers
   // travel per-request via getVertexAccessToken(options.markerAccount), and a marker-token cache
   // entry whose account no longer resolves is simply pruned by this sweep when it expires.
@@ -267,7 +267,6 @@ function currentAdcSourceKey(markerAccount: string | undefined): string {
   }
 }
 
-/** Every observed source transition gets a fresh incarnation, including A→B→A. */
 function observeAdcSource(markerAccount: string | undefined): { source: string; generation: number } {
   const scope = adcScope(markerAccount);
   const source = currentAdcSourceKey(markerAccount);
@@ -488,7 +487,7 @@ export async function getVertexAccessTokenWithAuthority(options?: { signal?: Abo
         throw new Error("Google OAuth token response has no access_token");
       }
       const expiresAtMs = Date.now() + Math.max(0, token.expires_in * 1000);
-      if (writerGeneration >= lastReconciledGeneration || liveSources.has(source)) {
+      if (generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveSources.has(source))) {
         tokenCache.set(source, { token: token.access_token, expiresAtMs, generation: expected.generation });
         sweepExpiredOnWrite(Date.now());
       }
@@ -547,7 +546,6 @@ function requestDigest(value: string): string {
   return createHmac("sha256", requestDigestKey).update(value).digest("hex");
 }
 
-/** Bind the exact credential and target used by a built Vertex request without storing the secret. */
 export function bindVertexRequestAuthority(request: object, target: string, header: string,
   authority: { source: string; generation: number; markerAccount?: string } | { ambientKey: VertexAmbientKeyAuthority }): void {
   requestAuthorities.set(request, {

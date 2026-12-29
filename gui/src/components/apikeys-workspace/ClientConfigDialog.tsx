@@ -1,17 +1,4 @@
-/**
- * Detail view for one export client's config (devlog 260802/010).
- *
- * The panel's rows carry the two actions a user actually performs — copy and
- * download. Everything needed to *understand* the payload rather than move it
- * lives here: the config bytes, where the file goes, which env var holds the
- * key, and the merge warning.
- *
- * Nothing behavioral is inherited from the CSS classes. `.modal-overlay` and
- * `.modal-card` supply appearance and scrolling only; the focus trap comes from
- * `showModal()`, and Escape, backdrop dismissal, and focus restoration are each
- * explicit below — the same contract `codex-account-reset-modal.tsx` implements.
- */
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useId, useRef } from "react";
 import { useT } from "../../i18n/shared";
 import { CopyableExample } from "../../pages/api-keys-copy";
 import type { ClientConfigEnvelope, ExportClientId } from "./client-config-clients";
@@ -22,6 +9,7 @@ export default function ClientConfigDialog({
   envelope,
   json,
   hasKeys,
+  announcement,
   onClose,
   onCopy,
   onDownload,
@@ -31,6 +19,7 @@ export default function ClientConfigDialog({
   /** Serialized once by the panel so the dialog and the row copy identical bytes. */
   json: string;
   hasKeys: boolean;
+  announcement: string;
   onClose: () => void;
   onCopy: () => void;
   onDownload: () => void;
@@ -38,6 +27,8 @@ export default function ClientConfigDialog({
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = `awi-clientconfig-dialog-${client}`;
+  const referenceOnly = client === "github-copilot-app";
+  const warningId = useId();
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -55,7 +46,7 @@ export default function ClientConfigDialog({
   }, [onClose]);
 
   return (
-    <dialog ref={dialogRef} className="modal-overlay" aria-labelledby={titleId} onCancel={handleCancel}>
+    <dialog ref={dialogRef} className="modal-overlay" aria-labelledby={titleId} aria-describedby={referenceOnly ? warningId : undefined} onCancel={handleCancel}>
       <button type="button" className="modal-backdrop-dismiss" aria-label={t("common.close")} tabIndex={-1} onClick={onClose} />
       <div className="modal-card awi-clientconfig-dialog" onClick={event => event.stopPropagation()} role="document">
         <div className="modal-head">
@@ -86,15 +77,21 @@ export default function ClientConfigDialog({
           </p>
         )}
 
-        <div className="awi-clientconfig-line">
-          <span className="muted text-label">{t("api.clientConfig.destination")}</span>
-          <CopyableExample text={envelope.destination} />
-        </div>
-        <div className="awi-clientconfig-line">
-          {client !== "cline" && envelope.apiKeyEnv !== "" && <span className="muted text-label">{t("api.clientConfig.envHint")}</span>}
-          <CopyableExample text={envelope.exportHint} />
-        </div>
-        <p className="muted small awi-clientconfig-merge">{t(client === "cline" ? "api.clientConfig.clineBundle" : "api.clientConfig.mergeWarning")}</p>
+        {referenceOnly ? (
+          <p id={warningId} className="muted small awi-clientconfig-merge">{t("api.clientConfig.copilotReferenceWarning")}</p>
+        ) : (
+          <>
+            <div className="awi-clientconfig-line">
+              <span className="muted text-label">{t("api.clientConfig.destination")}</span>
+              <CopyableExample text={envelope.destination} />
+            </div>
+            <div className="awi-clientconfig-line">
+              {client !== "cline" && envelope.apiKeyEnv !== "" && <span className="muted text-label">{t("api.clientConfig.envHint")}</span>}
+              <CopyableExample text={envelope.exportHint} />
+            </div>
+            <p className="muted small awi-clientconfig-merge">{t(client === "cline" ? "api.clientConfig.clineBundle" : "api.clientConfig.mergeWarning")}</p>
+          </>
+        )}
         {/* The old <details> is gone — this is the one place the answer lives now,
             so it is a labelled paragraph rather than a fold. */}
         {(client === "cline" || envelope.apiKeyEnv !== "") && <>
@@ -110,6 +107,7 @@ export default function ClientConfigDialog({
             {t("api.clientConfig.download")}
           </button>
         </div>
+        <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
       </div>
     </dialog>
   );

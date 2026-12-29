@@ -92,7 +92,6 @@ async function echoChunks(chunks: string[]): Promise<string> {
   return new Response(echoRequestedModel(body, "anth/claude-x", new MessagesSseFrameContext())).text();
 }
 
-/** What the client receives: the upstream stream with its selector echoed in message_start. */
 const ECHOED_SSE_TEXT = sseText(SSE_FRAMES.map((frame, index) => index === 0
   ? { ...frame, data: { ...frame.data, message: { ...(frame.data as { message: Record<string, unknown> }).message, model: "anth/claude-x" } } }
   : frame));
@@ -448,6 +447,21 @@ describe("managed native Messages", () => {
     expect(seen).toHaveLength(2);
   });
 
+  for (const enabled of [false, true]) test(`direct native Messages treats Auto as a local choice only when enabled (${enabled})`, async () => {
+    const config = fixtureConfig(startUpstream());
+    config.autoSpeed = { enabled };
+    const { requestId, response } = await send(config, { ...SOURCE_BODY, stream: false, service_tier: "auto", speed: "fast" });
+    expect(response.status).toBe(200);
+    expect(seen).toHaveLength(1);
+    const row = rowFor(requestId);
+    expect(row.requestedServiceTier).toBe("auto");
+    expect(seen[0]!.body.service_tier).toBe(enabled ? undefined : "auto");
+    if (enabled) expect(seen[0]!.body.speed).toBeUndefined();
+    const report = row.attempts?.[0]?.tierOutcome?.jevQuotaPacing;
+    expect(report).toEqual(enabled ? { requestedTier: "auto", sentTier: "standard", reason: "native_wire_standard" } : undefined);
+    expect(row.tierOutcome?.jevQuotaPacing).toEqual(report);
+  });
+
   test("sends exactly the allowlisted source body with the provider key and no caller credential", async () => {
     const config = fixtureConfig(startUpstream());
     const { requestId, response, text } = await send(config, { ...SOURCE_BODY, stream: false }, {
@@ -456,7 +470,6 @@ describe("managed native Messages", () => {
       "anthropic-beta": "fixture-beta",
     });
     expect(response.status).toBe(200);
-    // The client's selector is echoed, as on the translated lane.
     expect(JSON.parse(text)).toEqual({ ...MESSAGE_JSON, model: "anth/claude-x" });
     expect(seen).toHaveLength(1);
     const sent = seen[0]!;
@@ -509,15 +522,21 @@ describe("managed native Messages", () => {
     expect(config.providers.anth!.apiKey).toBe("fixture-key-alpha");
   });
 
-  test("an exhausted distributed pool refuses the next native request without an upstream send", async () => {
+  for (const auto of [false, true]) test(`an exhausted distributed pool refuses the next native request without an upstream send (Auto ${auto})`, async () => {
     const config = fixtureConfig(startUpstream(() => Response.json({ type: "error", error: { type: "rate_limit_error", message: "fixture cooldown" } },
       { status: 429, headers: { "retry-after": "30" } })), { pool: true });
     config.providers.anth!.requestPacing = { enabled: true, keySelection: "round-robin" };
+    if (auto) config.autoSpeed = { enabled: true };
     forgetApiKeyRotationCursor("anth"); saveConfig(config);
-    expect((await send(config, { ...SOURCE_BODY, stream: false })).response.status).toBe(429);
+    const body = { ...SOURCE_BODY, stream: false, ...(auto ? { service_tier: "auto" } : {}) };
+    const sent = await send(config, body);
+    expect(sent.response.status).toBe(429);
     expect(seen).toHaveLength(2);
-    const next = await send(config, { ...SOURCE_BODY, stream: false });
+    expect(rowFor(sent.requestId).tierOutcome?.jevQuotaPacing?.sentTier).toBe(auto ? "standard" : undefined);
+    const next = await send(config, body);
     expect(next.response.status).toBe(429); expect(seen).toHaveLength(2);
+    expect(rowFor(next.requestId).tierOutcome?.jevQuotaPacing).toBeUndefined();
+    expect(rowFor(next.requestId).attempts?.some(item => item.tierOutcome?.jevQuotaPacing)).toBeFalsy();
     expect(Number(next.response.headers.get("retry-after"))).toBeGreaterThan(0);
   });
 
@@ -547,7 +566,6 @@ describe("managed native Messages", () => {
       config.providers[providerName]!.baseUrl = "https://opencode.ai/zen/v1";
     }
     saveConfig(config);
-    // The Zen preset pins its public URL; intercept fetch so no external service is contacted.
     const fetchMock = spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const request = new Request(input, init);
       seen.push({ path: new URL(request.url).pathname, headers: request.headers, body: await request.json() as Record<string, unknown> });
@@ -579,7 +597,6 @@ describe("managed native Messages", () => {
     } else {
       expect(message).toBe(upstreamCode === "insufficient_quota" ? "The provider account has no remaining quota or credits." : "The provider rate limit was reached; retry later.");
     }
-    // The row carries the classified condition, never the provider's message.
     expect(row.upstreamError).toBeUndefined();
     expect(row.upstreamCondition).toBe("rate_limited");
     expect(text).not.toContain("fixture-key-alpha");
@@ -598,13 +615,12 @@ describe("managed native Messages", () => {
     const { requestId, response } = await send(config, { ...SOURCE_BODY, stream: false });
     expect(response.status).toBe(200);
     expect(seen).toHaveLength(1);
-    // The bridge rebuilds the body through the adapter, which has no top_k.
     expect(seen[0]!.body).not.toHaveProperty("top_k");
     expect(seen[0]!.body.stream).toBe(true);
     expect(rowFor(requestId).protocolTrace).toMatchObject({ inbound: "messages", mode: "legacy-bridge" });
   });
 
-  test("caller-forward passthrough is decided first and keeps the caller's credential", async () => {
+  for (const mode of ["omitted", "disabled", "enabled"]) test(`caller-forward passthrough keeps the caller credential with Auto ${mode}`, async () => {
     callerForward = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(req) {
       callerForwardSeen.push({ path: new URL(req.url).pathname, headers: req.headers, body: await req.json() as Record<string, unknown> });
       return Response.json(MESSAGE_JSON);
@@ -612,12 +628,17 @@ describe("managed native Messages", () => {
     const config = fixtureConfig(startUpstream(), {
       claudeCode: { anthropicBaseUrl: `http://127.0.0.1:${callerForward.port}` } as OcxConfig["claudeCode"],
     });
-    const { response } = await send(config, { model: "claude-haiku-4-5", max_tokens: 16, stream: false,
+    if (mode !== "omitted") config.autoSpeed = { enabled: mode === "enabled" };
+    const { response, requestId } = await send(config, { model: "claude-haiku-4-5", max_tokens: 16, stream: false,
+      ...(mode !== "omitted" ? { service_tier: "auto", speed: "fast" } : {}),
       messages: [{ role: "user", content: "fixture" }] }, { "x-api-key": "sk-ant-fixture-caller" });
     expect(response.status).toBe(200);
     expect(seen).toHaveLength(0);
     expect(callerForwardSeen).toHaveLength(1);
     expect(callerForwardSeen[0]!.headers.get("x-api-key")).toBe("sk-ant-fixture-caller");
+    expect(callerForwardSeen[0]!.body.service_tier).toBe(mode === "disabled" ? "auto" : undefined);
+    expect(callerForwardSeen[0]!.body.speed).toBe(mode === "disabled" ? "fast" : undefined);
+    expect(rowFor(requestId).tierOutcome?.jevQuotaPacing?.sentTier).toBe(mode === "enabled" ? "standard" : undefined);
   });
 
   test("a mid-stream upstream reset ends the relayed stream with an Anthropic error event and a failed row", async () => {
@@ -656,7 +677,6 @@ describe("managed native Messages", () => {
       expect(JSON.parse(text)).toMatchObject({ type: "error", error: { type: "api_error" } });
       expect(text).toContain("The proxy could not reach or read the provider.");
       const row = rowFor(requestId);
-      // Same row as the streaming lane for the same reset.
       expect(row.status).toBe(502);
       expect(row.terminalStatus).toBe("failed");
       expect(row.closeReason).toBe("terminal");
@@ -835,7 +855,70 @@ describe("managed native Messages", () => {
     }), config);
     expect(response.status).toBe(200);
     expect(await response.json()).toEqual({ input_tokens: estimateClaudeRequestTokens(sentBody, "anth/claude-x") });
-    // Counting sends nothing.
     expect(seen).toHaveLength(1);
   });
+
+  test("count_tokens leaves out the message output_config the native lane removes", async () => {
+    const config = fixtureConfig(startUpstream());
+    const source = { ...SOURCE_BODY, messages: [
+      ...SOURCE_BODY.messages, { role: "system", content: [], output_config: { effort: "high" } }, { role: "user", content: "next" },
+    ] };
+    await send(config, { ...source, stream: false });
+    const sentBody = seen[0]!.body;
+    expect(sentBody.messages).toHaveLength(2);
+    const response = await handleClaudeCountTokens(new Request("http://localhost/v1/messages/count_tokens", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(source),
+    }), config);
+    expect(await response.json()).toEqual({ input_tokens: estimateClaudeRequestTokens(sentBody, "anth/claude-x") });
+    expect(seen).toHaveLength(1);
+  });
+});
+
+describe("managed native Messages records the upstream's own model", () => {
+  const replyModeled = (model: unknown): Reply => seenRequest => {
+    if (seenRequest.body.stream === true) {
+      return new Response(sseText(SSE_FRAMES.map((frame, index) => index === 0
+        ? { ...frame, data: { ...frame.data, message: { ...(frame.data as { message: Record<string, unknown> }).message, model } } }
+        : frame)), { headers: { "content-type": "text/event-stream" } });
+    }
+    return Response.json({ ...MESSAGE_JSON, model });
+  };
+  const OTHER_KNOWN_MODEL = "gpt-5.5";
+
+  for (const stream of [false, true]) {
+    test(`records the wire model before the selector overwrites it, stream=${stream}`, async () => {
+      const config = fixtureConfig(startUpstream(replyModeled("claude-x")));
+      const { requestId, response, text } = await send(config, { ...SOURCE_BODY, stream });
+      expect(response.status).toBe(200);
+      expect(text).toContain('"model":"anth/claude-x"');
+      expect(text).not.toContain('"model":"claude-x"');
+      expect(rowFor(requestId).servedModel).toBe("claude-x");
+    });
+
+    test(`does not record an echoed client selector, stream=${stream}`, async () => {
+      const config = fixtureConfig(startUpstream(replyModeled("anth/claude-x")));
+      const { requestId, response } = await send(config, { ...SOURCE_BODY, stream });
+      expect(response.status).toBe(200);
+      expect(rowFor(requestId).servedModel).toBeUndefined();
+    });
+
+    test(`records a known model that differs from the route as a mismatch, stream=${stream}`, async () => {
+      const config = fixtureConfig(startUpstream(replyModeled(OTHER_KNOWN_MODEL)));
+      const { requestId, response, text } = await send(config, { ...SOURCE_BODY, stream });
+      expect(response.status).toBe(200);
+      expect(text).not.toContain(OTHER_KNOWN_MODEL);
+      const row = rowFor(requestId);
+      expect(row.servedModel).toBe(OTHER_KNOWN_MODEL);
+      expect(row.wireModel ?? row.model).not.toBe(OTHER_KNOWN_MODEL);
+    });
+
+    test(`drops an unknown reported model, stream=${stream}`, async () => {
+      const config = fixtureConfig(startUpstream(replyModeled("unlisted-model-9")));
+      const { requestId, response } = await send(config, { ...SOURCE_BODY, stream });
+      expect(response.status).toBe(200);
+      expect(rowFor(requestId).servedModel).toBeUndefined();
+    });
+  }
 });

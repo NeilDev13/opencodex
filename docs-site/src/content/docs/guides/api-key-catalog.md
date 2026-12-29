@@ -9,9 +9,42 @@ stay on that page.
 
 For subscription account rotation, see [`reset-near-weighted`](/reference/configuration/providers/#reset-near-weighted) for the Codex and Anthropic OAuth pools. API-key pools use their own [key selection settings](/reference/configuration/providers/).
 
-opencodex ships 114 built-in presets: 92 key-based, 18 OAuth, three local, and one default
+opencodex ships 132 built-in presets: 107 key-based, 19 OAuth, five local, and one default
 ChatGPT-forward preset. The dashboard's **Add provider** picker opens a key provider's dashboard,
 validates the key where the provider can check one, and stores it. Notable entries:
+
+**[OpenDesign Router](https://go.open-design.ai/?utm_source=affiliate&utm_medium=creator&utm_campaign=affiliate_evergreen&utm_content=aff_091&ref=82ff13c263dc4eb5a2c393be795966e1) (affiliate)** provides subscription model access through a workspace
+API key. To use it:
+
+1. Choose a Go plan on the provider website, then create an API key in the workspace that has
+   access to that plan. See the [official API setup guide](https://open-design.ai/help/cloud-api/).
+2. In the opencodex dashboard, open **Add provider**, find **OpenDesign Router**, and enter that
+   workspace key. The preset uses the `openai-chat` adapter and
+   `https://amr-link.open-design.ai/v1`.
+3. Load the models available to the key and select a discovered model, for example
+   `deepseek-v4.1-flash` when included in your workspace. The routed model name is
+   `opendesign-go/deepseek-v4.1-flash`; opencodex sends the bare model id upstream.
+4. Connect your client using the [client support guide](/reference/client-support/) and send a short
+   request to the selected model.
+
+The catalog is fetched from `/models` with your workspace key; availability and usage limits
+follow your plan. This preset uses Chat Completions through the existing adapter. It does not
+sign in to an OpenDesign account or display subscription allowance windows.
+
+OpenDesign publishes these monthly credit limits on its [pricing page](https://open-design.ai/pricing/)
+and in its [billing guide](https://open-design.ai/help/billing/) (checked 2026-12-23). Credits are model
+usage value in USD, and API calls and the OpenDesign app draw from the same workspace pool.
+
+| Plan | All model credits per month | DeepSeek V4.1 Flash per month | DeepSeek V4.1 Flash per 7 days |
+| --- | --- | --- | --- |
+| Go | up to $220 | up to $140 | up to $30 |
+| Go Plus | up to $310 | up to $190 | up to $40 |
+| Go Pro | up to $780 | up to $425 | up to $90 |
+| Go Max | up to $1,410 | up to $710 | up to $150 |
+
+The DeepSeek V4.1 Flash columns are caps within the plan's Coding Plan credits, not extra credits. Go also
+limits this model to $10 per 5 hours. Your remaining balance and reset time are shown only in the OpenDesign
+Cloud console.
 
 **ClinePass** uses a Cline API key with the [official subscription catalog](https://docs.cline.bot/getting-started/clinepass)
 and [Chat Completions endpoint](https://docs.cline.bot/api/chat-completions), operated by Cline Bot Inc. under
@@ -53,6 +86,7 @@ region-pinned EU routes, is at [opper.ai/models](https://opper.ai/models). Opper
 | --- | --- |
 | **OpenAI (API key)** | `https://api.openai.com/v1` |
 | **Anthropic (API key)** | `https://api.anthropic.com` |
+| OpenDesign Router | `https://amr-link.open-design.ai/v1` |
 | **OpenRouter** | `https://openrouter.ai/api/v1` |
 | **Cline** | `https://api.cline.bot/api/v1` |
 | **ClinePass** | `https://api.cline.bot/api/v1` |
@@ -82,10 +116,12 @@ region-pinned EU routes, is at [opper.ai/models](https://opper.ai/models). Opper
 | Scaleway Generative APIs | `https://api.scaleway.ai/v1` |
 | Featherless AI | `https://api.featherless.ai/v1` |
 | Novita AI | `https://api.novita.ai/openai/v1` |
+| Telnyx | `https://api.telnyx.com/v2/ai/openai` |
 | Together | `https://api.together.xyz/v1` |
 | Fireworks | `https://api.fireworks.ai/inference/v1` |
 | Moonshot (Kimi API) · Kimi (coding) | `https://api.moonshot.ai/v1` · `https://api.kimi.com/coding/v1` |
 | Morph (Ultra plan) | `https://api.morphllm.com/v1` |
+| SubQ (Subquadratic) | `https://api.subq.ai/v1` |
 | Hugging Face | `https://router.huggingface.co/v1` |
 | NVIDIA NIM | `https://integrate.api.nvidia.com/v1` |
 | Z.AI (GLM Coding) | `https://api.z.ai` — Responses at `/api/v1/responses` by default; Chat Completions at `/api/coding/paas/v4/chat/completions` per model through `modelAdapters` |
@@ -105,6 +141,14 @@ region-pinned EU routes, is at [opper.ai/models](https://opper.ai/models). Opper
 | AI/ML API | `https://api.aimlapi.com/v1` |
 | cheapaimodel | `https://api.cheapaimodel.ai/v1` |
 | AbliteratedLLM | `https://api.abliteratedllm.dev/v1` |
+| Atlara | `https://api.atlara.ai/v1` |
+| ModAPI | `https://modapi.ai/v1` |
+| Nodecode | `https://api.nodecode.ai/v1` |
+| CometAPI | `https://api.cometapi.com/v1` |
+| NodeHelix | `https://nodehelix.io/api/v1` |
+| OpenLux | `https://api.openlux.ai/v1` |
+| NotHoly | `https://api.notholy.com/v1` |
+| AIGROW | `https://aigrow.gg/v1` |
 | OpenGateway | `https://apis.opengateway.ai/v1` |
 | GitLab Duo | `https://cloud.gitlab.com/ai/v1/proxy/openai/v1` |
 | Cloudflare AI Gateway | `https://gateway.ai.cloudflare.com/v1/{account-id}/{gateway}/anthropic` |
@@ -198,7 +242,7 @@ your API key's own delivery policy decides how TokenLab serves each request.
 
 The [model catalog](https://tokenlab.sh/docs/en/api-reference/models/list-models) is public without
 a key, but a supplied key is validated and scopes results to its model permissions and delivery
-policy. Use a valid key with a funded workspace for inference. `gpt-5.6-terra` is the seeded
+policy. Use a valid key with a funded workspace for inference. `gpt-6.2-sol` is the seeded
 default; choose another discovered model if your key does not allow it. The provider and model
 prefixes remain separate: `tokenlab/gpt-5.6-terra` sends `gpt-5.6-terra` upstream.
 TokenLab's [terms](https://tokenlab.sh/tos) and [privacy policy](https://tokenlab.sh/privacy-policy)
@@ -211,7 +255,8 @@ give it your key directly or as the reference `${MODELFLARE_API_KEY}` so the key
 environment. The preset uses Chat Completions. The following existing models
 were verified with chat, streaming and tool calls: `glm-5.3-flash` (the default),
 `claude-sonnet-5-5`, `gpt-6.1-sol` and `deepseek-v4-flash`.
-`gpt-6.1-terra` is a preemptive seed mirroring Sol; it has not been inference-verified here.
+`gpt-6.1-terra` is a preemptive seed mirroring Sol, and `claude-sonnet-5-6` one mirroring Sonnet 5.5;
+neither has been inference-verified here.
 You can add other Chat-compatible
 Modelflare models as custom models. Image and video models use separate Modelflare endpoints and
 do not work through this Chat preset. An ordinary Modelflare key is bound to one routing group and
@@ -244,10 +289,27 @@ is an OpenAI-compatible gateway at `https://api.aimlapi.com/v1`. Create an [API 
 then select **AI/ML API** in `ocx init` or the dashboard's **Add provider** picker, or run
 `ocx provider add aimlapi`. Provide the key directly or as `${AIMLAPI_API_KEY}`.
 The preset uses Chat Completions and preserves vendor-prefixed model IDs, such as
-`openai/gpt-5.6-terra` (the default). Live discovery filters the public `GET /v1/models` catalog
+`openai/gpt-6.2-sol` (the default). Live discovery filters the public `GET /v1/models` catalog
 to Chat Completions entries. The public catalog cannot validate API keys.
 Requests to the preset destination carry the `X-AIMLAPI-Source` attribution header. It is removed
 when the preset is configured with another origin.
+
+**SubQ (Subquadratic)**, operated by Subquadratic Inc. under its [Terms](https://subq.ai/terms) and
+[Privacy Policy](https://subq.ai/privacy-policy), is an OpenAI-compatible API at
+`https://api.subq.ai/v1`. Create an [API key](https://console.subq.ai/api-keys), then select
+**SubQ (Subquadratic)** in `ocx init` or the dashboard's **Add provider** picker, or run
+`ocx provider add subq`. Provide the key directly or as `${SUBQ_API_KEY}`.
+The preset uses the `openai-responses` adapter by default and seeds `subq-savant-1.4` and its
+`subq-savant-latest` alias with a 4,000,000-token context window, text and image input, and
+`low`, `high`, and `max` reasoning efforts (default `high`). Savant always reasons and fixes
+`temperature` at `1`; the preset maps `none` and `minimal` to `low`, `medium` to `high`, and
+`xhigh` and `ultra` to `max`, and never sends `reasoning_effort: "none"` (the Chat wire also omits
+`temperature`; documented `top_p` and penalties remain forwarded). Live discovery reads
+authenticated `GET /v1/models` and hides decision-only `subq-snap` rows, which are served only at
+`POST /v1/systemone` and are not chat models. See the
+[model reference](https://docs.subq.ai/using-the-api/models/),
+[Responses API](https://docs.subq.ai/endpoints/responses-api/), and
+[Chat Completions API](https://docs.subq.ai/endpoints/chat-completions-api/).
 
 **cheapaimodel** is a pay-per-token API gateway for open-weight models (DeepSeek, GLM, Kimi) and
 Grok, operated by LINKOVA PTE. LTD. Create an [API key](https://console.cheapaimodel.ai/keys) on a
@@ -280,6 +342,121 @@ with zero data retention. `glm-5.3` and `glm-5.3-fast` are text only, so images 
 vision sidecar. `reasoning_effort` is sent as `low`, `medium` or `high`; higher levels are sent as
 `high`. AbliteratedLLM's [terms](https://abliteratedllm.dev/terms) and
 [privacy policy](https://abliteratedllm.dev/privacy) apply to requests sent to this service.
+
+**Atlara** is a local-first, OpenAI-compatible API for open models, operated by Saara Inc., doing
+business as Atlara: the [Atlara](https://atlara.ai) desktop app runs open models on your own computer,
+and `https://api.atlara.ai/v1` serves them in the cloud. Create an API key at
+[cloud.atlara.ai](https://cloud.atlara.ai), then select **Atlara** in `ocx init` or the dashboard's
+**Add provider** picker, or run `ocx provider add atlara --api-key '${ATLARA_API_KEY}'` (single
+quotes keep the shell from expanding it, so the config stores the reference, not the key). The preset sends every client through
+[Chat Completions](https://cloud.atlara.ai/docs); `DeepSeek-V4.1-Flash` is the default. Live discovery
+reads `GET /v1/models?type=chat` with the key (401 without a valid one) and lists the rows whose
+`model_type` is `chat` and whose `supported_parameters` include `tools`; embedding, image and
+transcription rows are excluded. Context windows and image input come from each row's
+`context_length` and `architecture.input_modalities`.
+Atlara's [terms](https://atlara.ai/terms) and [privacy policy](https://atlara.ai/privacy) apply to
+requests sent to this service.
+
+**ModAPI** is a pay-as-you-go API gateway with one key for OpenAI, Anthropic, Google, DeepSeek, GLM,
+Kimi, Grok and other chat models, billed at a discount on each model's official rate. Create an
+[API key](https://modapi.ai/keys), then select **ModAPI** in `ocx init` or the dashboard's **Add provider**
+picker, or run `ocx provider add modapi`, and give it the key directly or as the reference
+`${MODAPI_API_KEY}`. The preset sends every client through Chat Completions at `https://modapi.ai/v1`.
+Live discovery reads the key-gated `GET /v1/models`, which answers 401 without a valid key, so it also
+validates the key. Discovery keeps the rows whose `supported_endpoint_types` include `openai` and leaves
+out image, video, speech, embedding and rerank models. `claude-sonnet-5-5` is the default.
+The seeded `claude-opus-5-6` and `claude-sonnet-5-6` are preemptive: ModAPI did not list them on 2026-12-22. The preset
+declares no context windows, input modalities or reasoning levels; set them in the provider editor
+if you need them. See the [ModAPI docs](https://modapi.ai/docs/) and [pricing](https://modapi.ai/pricing).
+
+**[Nodecode](https://nodecode.ai/abliterated)** is a pay-per-token API for Cyber v1
+(`nodecode-cyber-v1`), an abliterated open-weight coding and security model operated by Foresight
+Labs (based in the EU, Dutch KvK 97182214) with memory-only zero data retention. Create an
+[API key](https://nodecode.ai/account/keys) (`sk-nc-` prefix), then select **Nodecode** in
+`ocx init` or the dashboard's **Add provider** picker, or run `ocx provider add nodecode` and
+supply the key directly or as `${NODECODE_API_KEY}`. The preset sends every client through Chat
+Completions at `https://api.nodecode.ai/v1` (documented in the
+[Cyber v1 docs](https://nodecode.ai/docs/cyber) and [OpenAPI spec](https://nodecode.ai/openapi.json)),
+rather than the service's Responses or Anthropic Messages endpoints. `GET /v1/models` rejects an
+invalid Bearer key with `401`, so key validation works during login; live discovery is off
+(`liveModels: false`) because `/v1/models` also lists a classifier model (`nodecode-decide-v1`) and
+an image model (`nodecode-image-v1`). `nodecode-cyber-v1` is seeded with a 1,048,576-token context
+window, 131,072 max output tokens, text and image input, tool calling, and `reasoning_effort`
+across `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Nodecode's
+[terms](https://nodecode.ai/terms) and [privacy policy](https://nodecode.ai/privacy) apply to
+requests sent to this service.
+
+**[CometAPI](https://www.cometapi.com/quickstart/?utm_source=github&utm_medium=oss_sponsor&utm_campaign=opencodex&utm_content=sponsor_main)**
+([sponsor](https://github.com/lidge-jun/opencodex/blob/dev/SPONSORS.md)) is a pay-as-you-go
+multi-model API gateway with one key for 480+ models including GPT, Claude, Gemini, Grok and
+DeepSeek. Create an API key via the
+[CometAPI quickstart](https://www.cometapi.com/quickstart/?utm_source=github&utm_medium=oss_sponsor&utm_campaign=opencodex&utm_content=sponsor_main),
+then select **CometAPI** in `ocx init` or the dashboard's **Add provider** picker, or run
+`ocx provider add cometapi` and supply the key directly or as `${COMETAPI_API_KEY}`. The preset
+targets `https://api.cometapi.com/v1` with `gpt-6.2-sol` as the default model. `GET /v1/models`
+rejects missing or invalid keys with `401` for login validation, and live discovery keeps chat
+models while filtering out image, video, speech, embedding and rerank entries. Verified GPT models
+default to OpenAI Responses for Codex and tool-calling compatibility; other models route through
+OpenAI Chat Completions, and explicit per-model `modelAdapters` entries still override the default.
+
+On upgrade, a saved OpenAI API row on the canonical destination with the previous `gpt-5.5` default moves to `gpt-6.2-sol` when its saved model list includes the new default, and the old `gpt-5.6-terra` TokenLab default moves the same way. This happens once: if you later choose the old model again, it stays. OrcaRouter (API and OAuth), AI/ML API and BizRouter similarly upgrade their old defaults to `openai/gpt-6.2-sol` when that model is in the saved list; an untouched previous seed gains it automatically. BizRouter uses Responses for this model on its canonical destination and now preserves a custom destination instead of retargeting it to BizRouter. Other defaults and custom destinations are not migrated.
+
+**[NodeHelix](https://nodehelix.io)** is a pay-as-you-go AI inference gateway operated by PT
+Trifidia Cipta Korpora with prepaid IDR billing via QRIS and Virtual Account. Create an
+[API key](https://nodehelix.io/dashboard/ai) (`nh_sk_` prefix), then select **NodeHelix** in
+`ocx init` or the dashboard's **Add provider** picker, or run `ocx provider add nodehelix` and
+supply the key directly or as `${NODEHELIX_API_KEY}`. The preset sends every client through Chat
+Completions at `https://nodehelix.io/api/v1` (documented in the
+[NodeHelix docs](https://nodehelix.io/docs), [OpenAPI spec](https://nodehelix.io/api/v1/openapi.json),
+and [pricing feed](https://nodehelix.io/pricing.json)), rather than the service's Anthropic
+Messages endpoint. `GET /api/v1/models` is public and answers `200` without validating a key, and
+also lists image (`seedream-*`) and video (`seedance-*`) models, so live discovery is off
+(`liveModels: false`) and key validation reports unknown (`apiKeyValidation: "unknown"`). The
+preset seeds the 12 DeepSeek, GLM, and Seed chat models with `deepseek-v4.1-flash` as the default
+and a 32,768-token output limit; `deepseek-v4-pro`, `glm-5.2`, and `deepseek-v4-flash` are text
+only, so images for them go to the vision sidecar when one is enabled and available. NodeHelix's [terms](https://nodehelix.io/terms)
+and [privacy policy](https://nodehelix.io/privacy) apply to requests sent to this service.
+
+**[OpenLux](https://www.openlux.ai)** is a pay-as-you-go AI API gateway
+operated by COGNIS AI PTE. LTD. (Singapore): one OpenAI-compatible key for Claude, GPT, Gemini,
+DeepSeek, GLM, Qwen, Kimi and more. Create an
+[API key](https://www.openlux.ai/console/token), then select **OpenLux** in
+`ocx init` or the dashboard's **Add provider** picker, or run `ocx provider add openlux` and
+supply the key directly or as `${OPENLUX_API_KEY}`. The preset sends every client through Chat
+Completions at `https://api.openlux.ai/v1` (documented in the
+[OpenLux API reference](https://doc.openlux.ai/en/reference/v1/chat/completions)).
+`GET /v1/models` answers `401` without a valid key, so live discovery doubles as key validation;
+the catalog also lists image, video, speech, embedding and rerank models, so discovery keeps only
+rows served on Chat Completions (`supported_endpoint_types` contains `openai`) that carry the
+tool-calling tag (`工具`). The preset seeds eight chat models with `deepseek-v4.1-flash` as the
+default. OpenLux's [terms](https://www.openlux.ai/policies/terms) and
+[privacy policy](https://www.openlux.ai/policies/privacy) apply to requests sent to this service.
+
+**NotHoly** is a pay-per-token API for abliterated open-weight models, for reverse engineering,
+pentest, bug bounty, red team and malware analysis work, prepaid in USD. Create an API key in the
+[NotHoly console](https://notholy.com/console/api-keys), then select **NotHoly** in `ocx init` or the dashboard's
+**Add provider** picker, or run `ocx provider add notholy`, and give it the key directly or as the
+reference `${NOTHOLY_API_KEY}`. The preset sends every client through
+[Chat Completions](https://docs.notholy.com/en/api/chat-completions) at `https://api.notholy.com/v1`
+and uses a seeded model list: the public [`GET /v1/models`](https://docs.notholy.com/en/api/models)
+answers without a key and cannot validate one, so live discovery is off. `notholy-vector` is the default.
+`notholy-specter` is text only, so images for it go to the vision sidecar when one is enabled and available. `reasoning_effort` is sent
+as `low`, `high` or `max`; the API runs any standard level at the nearest one the model lists
+([Reasoning](https://docs.notholy.com/en/guides/reasoning)). NotHoly's
+[terms](https://notholy.com/en/terms) apply to requests sent to this service.
+
+**AIGROW** is a prepaid API gateway with one key for Claude, GPT, Gemini, Grok and other chat models,
+operated by PeakCore LLC. Create an [API key](https://aigrow.gg/dashboard), then select **AIGROW** in
+`ocx init` or the dashboard's **Add provider** picker, or run `ocx provider add aigrow`, and give it
+the key directly or as the reference `${AIGROW_API_KEY}`. The preset sends every client through Chat
+Completions at `https://aigrow.gg/v1`, because the service's Responses endpoint serves some GPT models
+only and refuses hosted tools. Live discovery reads `GET /v1/models`, which rejects an invalid key
+with `401`, and keeps the rows whose `architecture.output_modalities` include `text`; context windows
+come from each row's `context_length`. `claude-sonnet-5.5` is the default. Claude models are sent
+without a JSON `response_format`, and `claude-opus-5.6` and `claude-sonnet-5.6` also without
+`temperature`, `top_p` and a forced `tool_choice`, which the service refuses for them. See the
+[AIGROW guide](https://aigrow.gg/ai-api/guide); its [terms](https://aigrow.gg/terms) and
+[privacy policy](https://aigrow.gg/privacy) apply to requests sent to this service.
 
 The provider editor also accepts an optional `inputModalities` fallback: a nonempty array containing
 `text`, `image`, `audio`, or `video`. Exact per-model declarations take precedence. Invalid values
@@ -315,6 +492,17 @@ historical URL pinning: saved custom URLs, including `https://opencode.ai/infere
 route through the canonical `https://opencode.ai/zen/go/v1` endpoint and inherit Go defaults.
 Gemini then uses Go's native model endpoint with key authentication. A differently named
 custom provider keeps its configured URL and does not receive this Gemini pin.
+Codex model discovery on OpenCode Go reads the advertised input formats and
+token limits. A model such as `minimax-m4` that lists raster image inputs can be
+selected for native image input without a vision sidecar. A lower configured
+context limit still applies.
+Live discovery also exposes `opencode-go/deepseek-v4-pro` on the Chat Completions wire
+with its published 1,000,000-token context window, native text-only input (covered by
+the vision sidecar when enabled), `high`/`max` reasoning effort ladder (`low`, `medium`,
+and `xhigh` requests map to `high`), reasoning summaries, `reasoning_content` replay on
+tool-call continuations, and `json_schema` downgraded to `json_object`. Other unverified
+third-party gateway `deepseek-v4-pro` routes remain excluded from the routed catalog.
+
 Go selects protocols by exact model ID: GPT 6 Luna, GPT 5.6 Luna, Grok 4.6/4.7 and
 Muse Spark Contributor use Responses; Claude Haiku 5.5, MiniMax M2.7/M3 and
 Qwen3.7 Plus/3.8 Max/3.8 Flash use Anthropic Messages. Legacy MiniMax M2.5 and
@@ -379,6 +567,27 @@ with no redirect, so switch a saved V2.5 default before then; opencodex does not
 
 **Reasoning capabilities.** Model metadata describes three independent capabilities: `supportsReasoning`, `supportsThinkingToggle`, and `supportsReasoningEffort`. An omitted value is unknown; `false` is an explicit declaration. `defaultThinkingEnabled` records the default switch state, while `reasoningEfforts` lists actual strength choices. Per-model declarations live in the provider's `modelCapabilities` map; reasoning axes merge over registry defaults using case-insensitive model IDs, with operator values taking precedence. `/v1/models` exposes the corresponding `supports_reasoning`, `supports_thinking_toggle`, `supports_reasoning_effort`, and `default_thinking_enabled` fields under `capabilities`, without inventing an effort list for fixed-strength models.
 
+**Bedrock Responses compatibility.** Some Responses endpoints reject `output.encrypted_content` in `include` or `search_content_types` in hosted web-search declarations. For a model that rejects either field, add its exact model entry to `modelCapabilities`:
+
+```json
+{
+  "modelCapabilities": {
+    "global.amazon.ergo-1.0": {
+      "responsesOutputEncryptedContent": false,
+      "responsesWebSearchContentTypes": false
+    }
+  }
+}
+```
+
+These two settings match the model ID with exact spelling and case. Use `PATCH /api/providers?name=<provider>` to change either boolean; set one to `null` to clear just that override. A false value removes only its corresponding field from the final Responses request. Other search options and encrypted reasoning items stay intact. The catalog declares hosted search as `text` for the restricted native Responses model, while sidecar routes keep `text_and_image`; `supports_search_tool` remains enabled for deferred tool discovery.
+For custom catalog rows, the exact model entry also sets the Codex `web_search_tool_type`, whether the row
+stands alone or replaces a discovered provider model.
+
+Trusted OpenAI API entries keep this restriction. A combo advertises text-only hosted search if any eligible member requires it.
+
+Before downgrading, back up your configuration. Older versions may discard `responsesOutputEncryptedContent` and `responsesWebSearchContentTypes` when they save it.
+
 Legacy configurations with an explicit empty effort list and no reasoning capability declarations retain `capabilities.supports_reasoning: false` in `/v1/models` discovery. An explicit `supportsReasoning: true` or `supportsThinkingToggle: true` still advertises thinking when the effort list is empty.
 
 Public MiMo V2.6 is one instance: its three models support reasoning and an on/off switch, but no adjustable intensity; thinking defaults to enabled. The wire adapter sends `thinking.type: enabled/disabled`. OCX's Responses ingress also accepts `reasoning.enabled` independently of `reasoning.effort`. For clients that only offer effort enums, Codex catalogs and OpenCode/Kilo exports represent this switch as `none/high`; those values are client compatibility aliases, not MiMo strength levels. Client-owned labels may still say “High.” Fixed reasoning models without a switch get no fabricated control. Xiaomi's [deep-thinking guide](https://mimo.mi.com/docs/en-US/quick-start/usage-guide/other/deep-thinking) describes the public MiMo switch; free, token-plan, third-party routes and older MiMo models keep their existing declarations.
@@ -419,6 +628,25 @@ longer list them. A saved model list keeps whatever it already holds.
 On the pay-as-you-go Ark route, Kimi K3.1 Pro (`kimi-k3-1-pro`, including dated versions)
 replays tool-only assistant turns with an empty string. Its endpoint rejects the legacy
 empty-text array with HTTP 400; other Ark models keep their existing continuation format.
+
+**Volcengine Ark plan quota probes (opt-in).** Custom Ark Coding Plan (`/api/coding*`) and Agent
+Plan (`/api/plan*`) provider URLs inherit their respective curated plan catalogs automatically.
+Quota probing for those plan routes queries Volcengine's OpenAPI control plane
+(`https://open.volcengineapi.com`, signed with Volcengine V4 HMAC-SHA256) and therefore requires a
+Volcengine IAM AccessKey/SecretKey pair in the proxy environment — your Ark inference API key is
+separate and is never sent to the control plane:
+
+- Primary credential pair: `VOLCENGINE_ACCESS_KEY_ID` and `VOLCENGINE_SECRET_ACCESS_KEY`
+- Fallback credential pair: `ARK_ACCESS_KEY_ID` and `ARK_SECRET_ACCESS_KEY`
+
+The primary pair is evaluated as a unit: if either `VOLCENGINE_*` variable is non-empty, opencodex
+uses that pair exclusively and will not mix it with `ARK_*` variables; only when both
+`VOLCENGINE_*` variables are unset or blank does it read the `ARK_*` pair. When no complete
+AccessKey/SecretKey pair is configured, quota reports unavailable rather than falling back to the
+inference key. Endpoint selection stays strictly scoped to the configured base URL (`/api/plan*`
+queries `GetAFPUsage`, `/api/coding*` queries `GetCodingPlanUsage`, with no cross-plan fallback).
+Reported usage is display-only at the Volcengine account scope and does not drive inference key
+selection.
 
 > **Volcengine Plan usage restriction:** Volcengine documents Coding Plan and Agent Plan quota as
 > valid only inside supported AI coding tools, and warns that using a plan key for general API
@@ -461,14 +689,14 @@ preset (`commandcode`) sends the active configured key: most model ids use Chat 
 Bearer header, while `claude-*` ids use Anthropic Messages with `x-api-key`, because Command Code
 serves them only on `/provider/v1/messages`. A provider that reuses the `commandcode` name for a
 different endpoint keeps its own wire. The OAuth preset (`command-code`) uses the stored account bearer for
-authenticated discovery and streams generation from `/alpha/generate` as NDJSON. MiMo tool-call
+authenticated discovery and streams generation from `/v1/generate` as NDJSON. MiMo tool-call
 markup echoed by the gateway as text is removed when it duplicates a real call. On MiMo models, a
 complete declared-tool call with no native counterpart is restored only after a clean finish;
 interrupted or filtered turns leave the markup as text. Create Provider-API keys at
 [Command Code Studio](https://commandcode.ai/studio/).
 
 For a provider using the native `command-code` adapter, `projectContext: "on"` opts into
-sending local project files in the `/alpha/generate` `memory`, `taste`, and `skills` fields.
+sending local project files in the `/v1/generate` `memory`, `taste`, and `skills` fields.
 With `projectContext` unset or `"off"`, no project files (`AGENTS.md`, taste, or skills)
 are read or sent; the existing `config` metadata payload is unchanged.
 The roots are resolved from the **opencodex proxy process working directory**, not from a
@@ -539,14 +767,15 @@ served over `/v1/responses`. Create a key in
 [the Meta developer console](https://dev.meta.ai/docs/authentication) — Meta calls this
 variable `MODEL_API_KEY`, but opencodex derives the env var from the provider id, so
 export it as **`META_MODEL_API_KEY`** (or paste it during `ocx init`). The account needs a
-payment method before it will serve requests, and every call is metered per token. Three
-models are seeded, each with a 1M context window: `meta-model/muse-spark-1.3` and
-`meta-model/muse-spark-1.3-contributor` with the vendor's `minimal`/`low`/`medium`/`high`/`xhigh`
-ladder, and `meta-model/muse-wonder-1.0` (Muse Wonder, preview) with `minimal` through `max`.
+payment method before it will serve requests, and every call is metered per token. Four
+models are seeded: `meta-model/muse-spark-1.3` and `meta-model/muse-spark-1.3-contributor` with
+the vendor's `minimal`/`low`/`medium`/`high`/`xhigh` ladder; `meta-model/muse-ember-1.1` with
+a 1M context window, 524,288-token output cap, `minimal` through `max` and `max` as its default;
+and `meta-model/muse-wonder-1.0` (Muse Wonder, preview) with `minimal` through `max`.
 Muse Wonder is Standard mode only on the Model API: it has no Contributor tier and costs
 $4 per 1M input and $20 per 1M output tokens. Muse Wonder Full is available only inside Muse
 Code subscriptions, so it is not seeded.
-On startup, an untouched saved two-Spark model list gains Muse Wonder when `meta-model` uses
+On startup, an untouched saved Spark model list gains Muse Ember and Muse Wonder when `meta-model` uses
 `https://api.meta.ai/v1` or has no saved endpoint override. Custom gateway destinations and
 hand-edited model lists stay unchanged. Existing per-model context-window overrides and output
 limits are preserved; Wonder's context window is filled only into an existing window map.
@@ -556,7 +785,7 @@ voice models on the same host.
 Two things worth knowing before you pick it. **A Muse Code subscription does not apply
 here:** Meta scopes that credential to the Muse Code CLI and bills any other key
 pay-as-you-go. And the Contributor tier is cheap because Meta trains on your prompts —
-roughly 92% off input, 96% off output, and 99% off cached input — so keep confidential
+roughly 93% off input, 96% off output, and 99% off cached input — so keep confidential
 material off it. Muse Spark is also reachable through resellers, with a narrower roster:
 `command-code` carries both tiers, while `opencode-go` serves only
 `muse-spark-1.3-contributor`.
@@ -564,13 +793,17 @@ material off it. Muse Spark is also reachable through resellers, with a narrower
 **Meta Muse Code (`meta-muse`).** A plain macOS login first tries the API key already
 stored by `muse login`. With no local credential, or on another platform, it starts the
 browser device-approval flow. Add-account and reauthentication skip local import to avoid
-reusing the account being replaced. OpenCodex never launches the Muse CLI. If device login
+reusing the account being replaced. The login flow never launches the Muse CLI. If device login
 fails without cancellation, an available manual-input surface can accept a pasted key;
 that key faces the same format and Model API validation as an imported key. On macOS,
 approve the Keychain prompt on the proxy host within 120 seconds. Import refusals
 show the failure reason and offer an existing-key paste field without starting another
 login. Add account on an already configured provider bypasses local import. See
 [Platform support](/reference/platform-support/) for the full per-platform picture.
+
+An explicit unified quota refresh can run the local `muse` CLI to list models and read usage without
+sending a prompt. Its quota appears under **Muse CLI**, even without a stored OAuth account.
+Clearing an OAuth account’s cooldown lets routing try it again until a new limit is reported.
 
 Starting any Meta Muse login through the management API requires a dashboard session,
 including add-account and reauthentication. A raw admin token or forged GUI headers receive
@@ -581,12 +814,12 @@ The management OAuth provider list therefore omits Meta Muse for raw-admin-token
 open a session-authenticated dashboard to use that login flow. This changes discovery only,
 not the admission checks on login start or manual continuation.
 
-All three seeded `meta-muse` models (Muse Spark 1.3, its Contributor tier and Muse Wonder)
+All four seeded `meta-muse` models (Muse Spark 1.3, its Contributor tier, Muse Ember 1.1 and Muse Wonder)
 expose `minimal`/`low`/`medium`/`high`/`xhigh`/`max` to
 routed clients, including Grok's effort picker. Requests use
 `User-Agent: muse-build/1.3.0 (opencodex compatibility)` so Meta accepts the Muse Code
 effort contract. An explicit provider User-Agent overrides this default and may cause
-`max` to be rejected. On `meta-model` only Muse Wonder accepts `max`; its Spark rows and
+`max` to be rejected. On `meta-model`, Muse Ember and Muse Wonder accept `max`; its Spark rows and
 OpenCode Go keep the `xhigh` ceiling. Advertising `max` is the model's contract and does not
 prove your Muse Code plan covers Muse Wonder.
 
@@ -624,7 +857,7 @@ log history, so an older request that finishes later cannot hide a newer success
 For a supported setup, use `meta-model` above with your own key.
 
 **Command Code quota.** The dashboard and `ocx account refresh` probe Command Code's
-`/alpha/billing/credits` windows (5-hour and weekly) on the canonical
+`/v1/billing/credits` windows (5-hour and weekly) on the canonical
 `https://api.commandcode.ai` host. The OAuth preset (`command-code`) uses the stored
 account bearer; the Provider-API key preset (`commandcode`) uses the active configured
 key. A user-edited lookalike base URL is never probed. Remaining monthly, purchased, and
@@ -685,6 +918,14 @@ and must not be normalized or rewritten before routing. Because the catalog is p
 the key as unverifiable instead of treating a successful list response as proof. Model capabilities
 vary, so the preset does not advertise provider-wide parallel tool calls or OpenAI `reasoning_effort`.
 Create a key in [Novita's key manager](https://novita.ai/settings/key-management).
+
+**Telnyx discovery.** The key-based preset uses the `openai-chat` adapter against
+`https://api.telnyx.com/v2/ai/openai`. Discovery reads `/models` and keeps only rows that report
+`owned_by: Telnyx` and a text generation task, so proxied third-party models, fine-tunes, speech and
+embedding rows are left out. `google/gemma-4-31B-it` is also left out because it rejects the default
+service tier. The preset sends the `developer` role as `system`, and limits the effort ladder for the
+models that reject some levels. Create a key in the
+[Mission Control Portal](https://portal.telnyx.com/#/app/api-keys).
 
 > **Baseten scope:** The preset covers Baseten's shared [Model APIs](https://docs.baseten.co/inference/model-apis/overview)
 > only. Use a personal [API key](https://docs.baseten.co/organization/api-keys) for local use, or a team key
@@ -754,7 +995,7 @@ OpenCodex provides official adapter support for Tencent Cloud's CodeBuddy Code C
   - Global: [CodeBuddy Global API Keys](https://www.codebuddy.ai/profile/keys)
   - CN: [CodeBuddy CN API Keys](https://copilot.tencent.com/profile/keys)
 - **Region Isolation:** `codebuddy` and `codebuddy-cn` use separate canonical endpoints (`https://www.codebuddy.ai` and `https://www.codebuddy.cn`) and isolated child environments (`CODEBUDDY_INTERNET_ENVIRONMENT=public` vs `internal`). Credentials are strictly region-scoped and never exchanged across environments. Overriding the canonical base URL fails closed.
-- **Model Discovery:** the proxy requests the CodeBuddy product configuration (`GET {baseUrl}/v3/config`) with the configured key as the `X-API-Key` header, and the roster in that answer is the authoritative roster of discovered models: it is the key's own account configuration, so it is proven to belong to the key — a different or wrong key answers the anonymous envelope with no roster instead of another account's models. The authenticated roster is the same list the CLI prints for `--model` (the "Currently supported" line of a signed-in CLI), can differ from the static manifest bundled with the CLI, and the vendor default selectors (`default` for CN, `default-model` for Global) never appear in it but remain callable: the catalog retains them during live discovery and on every fallback path. On start/sync the proxy binds the cached roster to an irreversible fingerprint of the configured key, so a key switch never observes a roster cached for the previous key, and degrades to the stale provider/key-fingerprint-scoped cache, then to the static seed in `src/providers/codebuddy-models.ts`, when the key does not authenticate or the request fails. Discovery failure logs contain only a category and HTTP status, without the gateway's message or a raw transport exception.
+- **Model Discovery:** the proxy requests the CodeBuddy product configuration (`GET {baseUrl}/v3/config`) with the configured key as the `X-API-Key` header, and the roster in that answer is the authoritative roster of discovered models: it is the key's own account configuration, so it is proven to belong to the key — a different or wrong key answers the anonymous envelope with no roster instead of another account's models. The authenticated roster is the same list the CLI prints for `--model` (the "Currently supported" line of a signed-in CLI), can differ from the static manifest bundled with the CLI, and the vendor default selectors (`default` for CN, `default-model` for Global) never appear in it but remain callable: the catalog retains them during live discovery and on every fallback path. On start/sync the proxy binds the cached roster to an irreversible fingerprint of the configured key, so a key switch never observes a roster cached for the previous key, and degrades to the stale provider/key-fingerprint-scoped cache, then to the static seed in `data/providers/registry.v1.json`, when the key does not authenticate or the request fails. Discovery failure logs contain only a category and HTTP status, without the gateway's message or a raw transport exception.
   The credentialed discovery request does not follow redirects; a 3xx response degrades the roster without forwarding the key to another origin.
 - **Tool Ownership and the Tool Bridge:** The CLI is always spawned with `--tools ""` and `--strict-mcp-config`, so it has no built-in or user-configured tools of its own. When a request carries a Codex tool catalog, the provider arms a capture-only MCP bridge: the validated catalog and MCP config are written to a private temp dir, the CLI is launched with `--mcp-config` and an exact `--allowedTools` list, and the `system/init` frame must report exactly that bridge server as connected or the turn fails closed. The bridge advertises the Codex tools and captures proposed calls but never executes anything: a completed tool-call batch is returned as `function_call` items (names mapped back to the request's wire names, at most 16 calls per assistant message), the process tree is terminated at `message_stop`, and the external Codex client alone performs approval, sandboxing, and execution. Parallel tool-use blocks are buffered and returned as complete calls even when their fragments interleave or CodeBuddy reuses a content-block index. A block left open at turn end, a same-index replacement before complete JSON arguments, or an argument fragment that cannot be attributed to an open block fails the turn instead of forwarding a partial or empty call. Tool results come back as the next request's input, and the conversation continues. Requests without tools keep the plain text-and-reasoning shape. If the CLI writes an unquoted `calls` control line followed by a named invoke control line into text or reasoning, in either DSML (`<｜｜DSML｜｜ calls>` / `<｜｜DSML｜｜ invoke name="…">`) or DeepSeek's native markup (`<｜tool▁calls｜>` / `<｜tool▁invoke name="…">`), OpenCodex refuses the turn instead of forwarding the scaffold or interpreting it as an executable call. Printed markup never reaches the tool bridge. Only markers that start at column zero outside a fenced code block match, so an example of either grammar stays ordinary answer text when it is written inline, quoted, indented, or placed in a fenced code block (the fence itself may be indented up to three spaces). An unindented, unfenced example of the two lines is refused even when prose introduces it.
 - **Tool Choice Enforcement:** When a request specifies `tool_choice: "required"` or selects a specific named tool, the bridge expects a tool call from the model. If the CLI completes the turn with plain text instead of capturing a tool call, OpenCodex fails closed with a 502 `tool_call_required` error rather than returning an invalid text completion.
@@ -798,14 +1039,16 @@ OpenCodex provides official adapter support for Qoder through the `qoder` (Globa
 - **Output guard:** If the CLI echoes OpenCodex tool-call/result replay envelopes into assistant text, the turn fails with `vendor_scaffold_detected` (502) instead of returning the envelope as a successful answer, and neither reasoning nor tool calls following the envelope are forwarded. Reasoning starts a fresh replay-text block, so earlier prose or code fences cannot hide an envelope in later text. If the CLI's turn already ended with its own error, that error is reported instead, still without the envelope. The proxy does not retry that failure automatically. Ordinary prose and closed fenced examples follow the shared envelope recognizer; an unverified overflowing fenced example is refused. Assistant text preserves Unicode characters split across CLI frames; unpaired surrogates are replaced with U+FFFD.
 - **Image Input:** Global continues forwarding supported images through the shared projection without a per-model vision allowlist. CN retains its vision-sidecar defaults. Its raw-image route admits only one canonical base64 PNG of at most 1 MiB decoded, 8192 pixels per edge, and 16 million total pixels in a single user turn with `DeepSeek-Flash` or `Qwen3.8-Flash`. Use `qoderclicn 1.1.70`: [issue #7516](https://github.com/lidge-jun/opencodex/issues/7516) reports Windows 11 x64 live success for those models on both `--attachment` and inline `--input-format stream-json --output-format stream-json` stdin; OpenCodex uses only stdin. The adapter validates base64 length/padding, decoded PNG signature and basic IHDR fields before CLI discovery; it does not decompress pixels or validate every PNG chunk/CRC. These ceilings are OpenCodex resource policy, not verified vendor maxima: the reported live evidence covers a 96×96 PNG, whose RGBA raster is only 36 KiB. Larger inputs require separate verification. Other CLI versions have not been verified, and the adapter does not probe the installed version. CN refuses raw URL images, other image formats/models, multiple images, tool-result images and image-bearing history/multi-turn replay before starting the CLI with `unsupported_input_modality`; use the vision sidecar for those inputs. Injected CLI tests cover serialization and cancellation without claiming live upstream support. Qoder's supported projection keeps image blocks in conversation order and marks unsupported references as `[image omitted: unsupported reference]`. Global stateless replay can still associate historical images unreliably with their original text; CN does not enable that unverified replay surface.
 - **PAT recovery:** For both Qoder presets, a multi-key API-key pool can switch to another PAT on a supported authentication rejection or account-level quota exhaustion, but only before response content or an event that makes replay unsafe. Recovery requires Qoder-specific classification and respects credential-hop and send budgets; an HTTP 401/429 or quota message alone is not permission to replay. Single-key configurations do not rotate. Sharing the CLI runner does not enable this API-key recovery for CodeBuddy or self-authenticated Claude CLI.
-- **Quota:** No public quota API is used, so totals and reset times are unavailable. Codes 110 (account daily limit) and 118 (personal Credits exhaustion)—whether reported as numbers or pure-numeric strings—report `insufficient_quota` and permit consideration of PAT recovery. Other supported quota codes also report `insufficient_quota` but do not authorize it. On `qoder-cn`, when `error_code` is absent, outer HTTP `403`/`"403"`, or `112`/`"112"` (with no non-403 error code on the response JSON object or its top-level `error`/`data` object, and no top-level field other than `pricingUrl` and 403 codes, so explanatory text such as a lock or permission message keeps the original error), the verified `inference.remoteChat.stream failed (403)` response whose JSON body carries `pricingUrl` at `https://qoder.com.cn/pricing` also reports `insufficient_quota` and permits PAT recovery; Global and unrelated 403s do not. Other explicit vendor error codes take precedence: any other numeric or non-numeric `error_code` (such as `114`, `130`, `PERMISSION_DENIED`, or `112` without that verified CN pricing-URL response) does not fall back to quota, pricing-URL, or authentication text. Without an explicit `error_code`, only the supported account-daily messages beginning “You've reached your daily usage limit for Chat” or “You have reached the daily usage limit”, with no team/model/shared qualifier, grant quota recovery; generic credit-limit text does not. Only quota failures eligible for PAT recovery enter key cooldown handling. When such a failure has no reset time, the failed key uses the existing default cooldown; nonrecoverable quota classifications do not create a cooldown through this path, and no next-day reset is inferred.
+- **Quota:** No public quota API is used, so totals and reset times are unavailable. Codes 110 (account daily limit) and 118 (personal Credits exhaustion)—whether reported as numbers or pure-numeric strings—report `insufficient_quota` and permit consideration of PAT recovery. Other supported quota codes also report `insufficient_quota` but do not authorize it. On `qoder-cn`, when `error_code` is absent, outer HTTP `403`/`"403"`, or `112`/`"112"` (with no non-403 error code on the response JSON object or its top-level `error`/`data` object, and no top-level field other than `pricingUrl` and 403 codes, so explanatory text such as a lock or permission message keeps the original error), the verified `inference.remoteChat.stream failed (403)` response whose JSON body carries `pricingUrl` at `https://qoder.com.cn/pricing` also reports `insufficient_quota` and permits PAT recovery; Global and unrelated 403s do not. Other explicit vendor error codes take precedence: any other numeric or non-numeric `error_code` (such as `115`, `130`, `PERMISSION_DENIED`, or `112` without that verified CN pricing-URL response) does not fall back to quota, pricing-URL, or authentication text. Without an explicit `error_code`, only the supported account-daily messages beginning “You've reached your daily usage limit for Chat” or “You have reached the daily usage limit”, with no team/model/shared qualifier, grant quota recovery; generic credit-limit text does not. Only quota failures eligible for PAT recovery enter key cooldown handling. When such a failure has no reset time, the failed key uses the existing default cooldown; nonrecoverable quota classifications do not create a cooldown through this path, and no next-day reset is inferred.
 - **Operators:** Qoder Global is operated by BRIGHT ZENITH PRIVATE LIMITED under the [product service terms](https://qoder.com/product-service); Qoder CN by 通义云启（杭州）信息技术有限公司 with Alibaba Cloud. Verify `ocx provider test qoder` (or `qoder-cn`) after configuring.
 
 ## Claude Code CLI (subscription)
 
 OpenCodex can spend a Claude subscription through Anthropic's own harness instead of replaying a
-Claude Code identity against the Messages API. The `claude-cli` preset runs the official Claude Code
-CLI headlessly (`claude -p`, `stream-json`) once per turn:
+Claude Code identity against the Messages API. The `claude-cli` preset drives the official Claude
+Code CLI headlessly over `stream-json` (stateless `claude -p --no-session-persistence` for turns
+without an active conversation owner, and persistent/resumable sessions with `--session-id` /
+`--resume` for verified owned conversations):
 
 ```json
 {
@@ -828,7 +1071,7 @@ CLI headlessly (`claude -p`, `stream-json`) once per turn:
   Classification follows the same fact: the preset is a keyless key row (`keyOptional`), so it needs
   no API key and no key field is offered for it. An API key saved on this row by other means is never
   handed to the harness — key billing belongs to the `anthropic-apikey` preset.
-- **In the dashboard:** the Add provider picker lists this preset under **Paid**, with the API rows,
+- **In the dashboard:** the Add provider picker lists this preset under **ACP / SDK**,
   and marks it with a **Subscription CLI** badge instead of **Free** — keyless here means the CLI
   owns the account, not that the traffic is free. Selecting it shows a warning in place of the key
   field: this is not an API-key path, it drives the signed-in CLI (`claude -p`) and bills that
@@ -836,10 +1079,12 @@ CLI headlessly (`claude -p`, `stream-json`) once per turn:
   it as paid and shows **Subscription CLI** as its auth mode. Any provider with
   `"adapter": "claude-cli"` is treated the same way, including a renamed or hand-written row: the
   dashboard lists it as ready without a key and never prompts for one.
-- **One sign-in serves the whole proxy:** the harness reads the Claude Code sign-in of the user
-  OpenCodex runs as, so every request routed through this row — from any client of the proxy —
-  spends that one Claude account. There is no per-client account, no pooling and no multiplexing;
-  giving several people their own Claude usage needs one proxy user per sign-in.
+- **Accounts are shared by the whole proxy:** by default the harness reads the Claude Code sign-in of
+  the user OpenCodex runs as, and every request routed through this row, from any client of the proxy,
+  spends that account. You can add more accounts to form a pool
+  ([Several Claude accounts](#several-claude-accounts)). Every client draws from the same pool. No
+  client gets an account of its own, so giving several people their own Claude usage still needs one
+  proxy user per person.
 - **Subscription usage:** the Providers workspace shows the plan's 5-hour, weekly and model-scoped
   windows from the last usage check OpenCodex recorded before a turn, for the account Claude Code is
   signed in to now. Opening the page never probes or launches the CLI, and **Refresh all quotas**
@@ -855,26 +1100,79 @@ CLI headlessly (`claude -p`, `stream-json`) once per turn:
   sidecar is not needed. An untouched v2.94.0 text-only roster is migrated; edited lists and explicit
   per-model capability overrides remain authoritative. Live verification used Claude Code 2.1.312
   and Fable 5.1; other model/CLI combinations still depend on their upstream image support.
-- **Isolation:** every turn runs in a scoped child environment with no inherited `ANTHROPIC_*`
+- **Isolation & session persistence:** every turn runs in a scoped child environment with no inherited `ANTHROPIC_*`
   variable (a `claude` already pointed at this proxy therefore cannot loop back into it), telemetry,
   feedback and the auto-updater disabled, and `--tools ""`, `--strict-mcp-config` plus
   `--setting-sources ""`. The harness loads no CLAUDE.md, skill, hook, plugin or MCP server from the
-  machine and can neither read, write, exec nor browse. No session is persisted between turns. The
-  official CLI is found on `PATH`, or at the native install location (`~/.local/bin/claude`) when
-  a service starts OpenCodex with an older `PATH`.
+  machine and can neither read, write, exec nor browse. Turns without an active conversation resume
+  owner run statelessly (`--no-session-persistence`) so no session is persisted between turns.
+  Verified owned conversations — including authenticated or admitted keyless loopback WebSocket
+  threads carrying a `thread-id` — can start without `--no-session-persistence` (`--session-id` /
+  `--resume`) so follow-up turns can reuse a live CLI child (up to 15 minutes idle, capped at 8 live
+  processes) or cold-resume by `session_id` (up to 30 minutes, capped at 64 entries). On those owned
+  turns, Claude Code persists session transcripts on the host under `<CLAUDE_CONFIG_DIR>/projects/`
+  (default `~/.claude/projects/`); operators can inspect or delete those transcripts there directly.
+  OpenCodex's pool retention, eviction, and proxy shutdown terminate retained CLI processes and
+  delete OpenCodex's temporary `0600` prompt/MCP staging directories, but do not delete Claude CLI's
+  own transcript files. The official CLI is found on `PATH`, or at the native install location
+  (`~/.local/bin/claude`) when a service starts OpenCodex with an older `PATH`.
+- **Transcript storage:** at 256 MiB of JSONL or 512 entries in the current project's transcript
+  directory, OpenCodex switches to stateless replay for subsequent turns. Replay can use more
+  input tokens. The same fallback applies if the directory cannot be checked safely, including
+  [long project names that Claude Code hashes](https://code.claude.com/docs/en/sessions).
+  The check times out after 1.5 seconds. If replay would omit history from a matching session,
+  OpenCodex refuses the turn and leaves any retained session intact. This also applies if
+  the session expires or is evicted during the check or if resuming fails. For conversations
+  with a verified owner, each successful stateless turn protects the history for 30 minutes
+  (up to 64 conversations), starting with the first turn. When stateless turns overlap on
+  the same thread, only the last successfully completed branch stays protected. Use a
+  separate `thread-id` for each independent branch. If the session expires during the
+  check, the protection covers only the current request; compact the conversation before retrying the refused turn. Revoking resume access during the storage check
+  cancels the turn. For HTTP 413, restore storage access if the session is still available
+  or compact the conversation. If all four checks are busy, retry after HTTP 503
+  (`claude_transcript_check_busy`). Direct streaming requests can open with HTTP 200 and
+  report the failure in the event stream. Check the error code before retrying.
+  Existing transcripts stay in place. Active turns can still write past the threshold.
 - **System prompt:** the caller's system and developer prompts replace the Claude Code preset
   (`--system-prompt-file`), so the turn answers the client's contract rather than the harness
   persona. The folded prompt is staged in a private per-turn file (mode `0600`) and passed by path,
   because process arguments are world-readable through process listing; a request that carries
   neither a system nor a developer prompt gets only the fixed conversation-replay instructions.
-- **Conversation caching:** each message is replayed as a separate stable text block, with the
-  current message formatted identically to its later history representation. Long history is cut
-  only at whole-message checkpoints. Tool catalogs serialize deterministically. Claude Code
-  controls cache breakpoints, so this makes prompt-cache reuse possible without guaranteeing it.
+- **Conversation caching:** on owned persistent sessions, follow-up turns validate the full canonical
+  history prefix (including tool-call order, IDs, arguments, and tool-result `isError`), model,
+  effort, thinking settings, system prompt, and canonical MCP tool catalog, then send only the new
+  delta turn over the live process or `--resume` so Anthropic's prompt-cache prefix stays intact;
+  any history edit, compaction, or configuration change retires the old session and starts fresh. On
+  stateless turns, each message is replayed as a separate stable text block, with the current
+  message formatted identically to its later history representation, long history cut only at
+  whole-message checkpoints, and deterministic tool catalog serialization. Claude Code controls
+  cache breakpoints, so stable replay makes prompt-cache reuse possible without guaranteeing it.
 - **Tool ownership:** when the request carries tools, an isolated capture-only MCP catalog exposes
   only the client's selected tools (the same bridge CodeBuddy uses). The CLI captures the call and
   the turn ends there; approval, sandboxing, execution and the returned result stay with Codex,
   Pi, or another client. Built-in tools and every other MCP server remain disabled.
+- **Structured output:** Responses `text.format` (`json_schema` and `json_object`) and Messages
+  `output_config.format` are enforced by OpenCodex around the existing Claude CLI route. The
+  supported `json_schema` subset is a root object using `string`, `number`, `boolean`, `integer`,
+  `object`, `array`, `null`, `properties`, `required`, `additionalProperties: false`, `items`,
+  `enum`, `const`, `type`, `title`, `description`; references, composition, unions, bounds,
+  patterns, formats and unsupported keywords are refused before any usage check or CLI launch with
+  `structured_output_schema_invalid`, as are missing schemas (including malformed Messages
+  `output_config.format` objects) and `strict: true` schemas outside the certifiable strict
+  subset. Chat Completions and Anthropic Messages return HTTP 400 for that refusal; Responses
+  returns HTTP 200 with `status: "failed"` and the same error code. `json_object` requires only a
+  plain JSON object. The original schema is staged as guidance in the private system prompt
+  (never in arguments, replay input or logs), while final JSON is buffered and validated against
+  the original caller schema (1 MiB, 64 levels, 100,000 values) before release; tool-call events
+  still stream immediately and a tool-use turn is not treated as the final structured answer.
+  Invalid, truncated, oversized, deep or cancelled output is never delivered as success; a
+  completed turn whose final output fails validation ends as `structured_output_not_conforming`.
+  Streaming Responses promotes that refusal to `response.failed` with the terminal-refusal
+  `invalid_prompt` error code and the structured-output message so Codex does not resend it;
+  buffered Responses keeps the reason on `response.incomplete`. Chat Completions and Anthropic
+  Messages return an explicit 502 error with code `structured_output_not_conforming` rather than a
+  finish frame or a retryable overload. Live Claude CLI schema enforcement is not assumed;
+  OpenCodex validates the returned JSON itself.
 - **Subscription limits and paid usage:** OpenCodex checks Anthropic's usage endpoint using
   the CLI's own sign-in. Measured 5-hour, weekly and model-specific exhaustion is cached for at
   most a minute, so a top-up or subscription reset can be detected before the old reset date.
@@ -896,11 +1194,63 @@ CLI headlessly (`claude -p`, `stream-json`) once per turn:
 > Anthropic. OpenCodex does not convert the login into an API key and does not reproduce the CLI's
 > HTTP identity.
 
+### Several Claude accounts
+
+Each additional account is a profile with its own Claude Code directory under
+`~/.opencodex/claude-cli-profiles/`. The existing sign-in is the `default` profile and OpenCodex never
+changes it. Manage profiles with [`ocx account claude-cli`](/reference/cli/providers-accounts/#accounts-of-cli-backed-providers)
+or the [management API](/reference/management-api/#claude-code-accounts) on the machine that runs OpenCodex.
+There is no dashboard page for them yet.
+
+1. Run `ocx account claude-cli add`. You may add a name or `--label`. Without them the profile is called
+   `account-2`, `account-3` and so on.
+2. Run the sign-in command it prints. It is written for PowerShell on Windows and for a POSIX shell elsewhere.
+3. Run `ocx account claude-cli refresh-quota account-2` to read the account's email, plan and quota. This
+   sends no model request.
+
+The pool strategy decides which account serves a request. Set it with
+`ocx account claude-cli settings --strategy <name>`:
+
+| Strategy | Behavior |
+| --- | --- |
+| `sticky-cache` (default) | Stays on the last account that worked, which keeps Anthropic's prompt cache useful. It starts with the selected account and moves when that account is unavailable. |
+| `round-robin` | Takes the available accounts in turn. |
+| `least-used` | Prefers the account with the lowest recorded usage for the requested model. Accounts without a reading come last. |
+| `pinned` | Uses only the selected account. If it is missing, requests fail with `claude_cli_account_unavailable`. |
+
+Select an account with `ocx account claude-cli use account-2`.
+
+- **Switching accounts during a request:** when an account reports a usage limit or a sign-in error
+  before any output, OpenCodex can repeat the request on the next available account. Once output has
+  started, the error goes to the client. A limit for one model family leaves the account available for
+  other models.
+- **Tool calls:** the result of a tool call goes back to the profile that issued the call. OpenCodex
+  remembers the profile of the last 1,024 calls for up to 24 hours. If you have more than one profile, it
+  remembers them across restarts too. If the profile has been removed since then, the request fails with
+  HTTP 409 `claude_cli_account_unavailable` and you need to start a new conversation. A call without a
+  known profile, for example one from another provider, is served by the pool. If you sign a profile in to
+  another account, its open tool calls continue there.
+- **Subagents, combos and remote devices:** they may use this provider by default. To allow only local
+  interactive requests, run `ocx account claude-cli settings --delegation-mode local-interactive-only` or start OpenCodex with
+  `OCX_CLAUDE_CLI_DELEGATION=0`. The environment variable overrides the saved setting, and `1` allows
+  every request.
+- **Removing an account:** run `ocx account claude-cli remove account-2 --yes`. OpenCodex waits up to 10
+  seconds for running requests and answers HTTP 409 `profile_in_use` if they are still going. The selected
+  account of a `pinned` pool cannot be removed (HTTP 409 `profile_pinned`), so select another one first. While a
+  removal runs, pinning the pool to that account answers HTTP 409 `profile_in_use`. Removal
+  deletes the profile directory, including its Claude Code transcripts, and on macOS its Keychain item. If
+  the Keychain item cannot be deleted, the profile stays and the answer is HTTP 409
+  `keychain_cleanup_failed`.
+
+Turn automatic usage checks off with `ocx account claude-cli settings --auto-quota-probe off`. Limits that the CLI reports itself
+still apply.
+
 ## Antigravity CLI (ACP, local)
 
 OpenCodex can use a Google Antigravity subscription through Google's own CLI instead of replaying an
 Antigravity credential. The `antigravity-acp` preset starts the official Antigravity CLI as `agy acp --sandbox`
-once per turn and talks to it over the Agent Client Protocol on stdin and stdout:
+for a new session and talks to it over the Agent Client Protocol on stdin and stdout. Eligible follow-up
+turns on the same live WebSocket can reuse the retained CLI process:
 
 ```json
 {
@@ -915,45 +1265,204 @@ once per turn and talks to it over the Agent Client Protocol on stdin and stdout
 
 In an interactive Codex chat, Gemini can request tools advertised by that chat, including project tools and connected apps. Codex executes the call with its usual approvals and returns the result in the same chat. Inline attachments and images returned by tools such as `view_image` require image input in both the selected Codex model entry and the ACP session.
 
+The quota dashboard shows the 5-hour and weekly quota left on the selected Antigravity CLI account, and **Accounts** shows it for each account. OpenCodex reads it with the CLI's own `agy usage --json` command, which sends no model turn. This requires `agy` 1.5.20 or later; update an older CLI with `agy update`. A reading is renewed at most once a minute while the dashboard needs it. To read it only when you choose **Refresh**, turn off **Check account quota automatically** in the provider settings, or set `"quotaPolling": false` on the provider row.
+
+Each tool call accepts arguments up to 2 MiB of serialized UTF-8, 64 levels deep and 10,000 JSON values. A call that exceeds a limit ends the current turn with `agy_acp_protocol`.
+
 - **Prerequisites:** Antigravity CLI 1.5.3 or newer on `PATH` (or `OPENCODEX_AGY_BIN` set to its absolute path),
-  signed in once on the proxy host with `agy acp --login` or an interactive `agy` session. A sign-in failure returns
+  signed in once on the proxy host with `agy acp --login` or an interactive `agy` session. When `PATH` has no `agy`,
+  as with the Desktop app opened from the macOS Finder or Dock, OpenCodex on macOS and Linux also looks for an
+  executable `~/.local/bin/agy` (where the official installer puts it), `/usr/local/bin/agy` and `/opt/homebrew/bin/agy`.
+  Automatic lookup outside `PATH` requires the proxy user or root to own the executable, every directory and any symlink along the way. Directories and the executable must deny group and other writes. For a trusted shared install, set `OPENCODEX_AGY_BIN` explicitly.
+  A sign-in failure returns
   HTTP 401 with code `agy_login_required` before the response starts. If the response is already streaming,
   it carries `agy_login_required` in the event stream.
 - **No credential stored:** the CLI owns its Google sign-in. OpenCodex never reads, stores or forwards it, and the row
-  refuses an API key, a key pool, account failover or an OAuth setting. There is one account, the CLI's, and no rotation.
+  refuses an API key, a key pool, account failover or an OAuth setting. New turns use the host CLI login unless you manually select a named login.
   Selecting this preset in `ocx init` skips the API key prompt. Running `ocx login antigravity-acp` prints the host sign-in command.
-- **Interactive use only:** Google's staff answers on the developer forum permit a personal app to launch the official
-  `agy acp` binary for the user's own account when use is interactive and user-directed, not an unattended worker pool
-  or automated agent loop, and point programmatic workloads to a Gemini API key or Vertex AI ([forum answer](https://discuss.ai.google.dev/t/tos-clarification-is-t3-code-official-antigravity-acp-agent-permitted-under-the-antigravity-terms-of-service/192027/2),
-  [forum answer](https://discuss.ai.google.dev/t/policy-question-omp-hosting-unmodified-antigravity-acp-for-one-user/199753)). OpenCodex enforces what it can know for certain: it refuses a Codex subagent turn
-  (`x-codex-parent-thread-id`), a turn Codex labels as a spawned thread or as its memory pipeline, a combo member, a
-  combo's internal decision call and a route chosen by subagent fallback with HTTP 403 `agy_acp_interactive_only`, and
-  configuration refuses this provider as a combo target, a combo's `decisionModel`, a subagent fallback, a
+- **Refresh models:** In the provider settings, enable **Discover models from provider** and click
+  **Discover now**, or run `ocx provider edit antigravity-acp --live-models on` followed by
+  `ocx models discover antigravity-acp`. OpenCodex opens a sandboxed ACP session using the selected
+  login and selects each advertised Gemini or Claude model to read its thinking levels, without sending a prompt.
+  The refresh saves those choices and the CLI's selected level for each visible model in the Codex catalog.
+  Models without a thinking-level selector have no effort choices and run with CLI-managed thinking even if Codex sends a global effort. An unsuccessful discovery falls back to the last successful list for
+  that login or the configured seed. The model selection and new-model visibility settings still apply.
+- **Manual account selection (macOS and Linux, agy 1.5.18+):** On the machine that runs the proxy, use
+  `ocx account agy add personal` and `ocx account agy add work`. Complete Google's terminal sign-in
+  for each label. In the local dashboard, open **Providers → Antigravity ACP → Accounts** to select a login.
+  On macOS, choose **Add account** to start Google sign-in in Terminal, then return to the list and select the new account.
+  The nickname is optional there and in `ocx account agy add`. Without one, OpenCodex uses the next free name, such as `account-2`.
+  When a login expires, choose **Re-login** on that account, or run `ocx account agy login work`. This also works for a healthy
+  account and for `default`. The account keeps its name, its place in the pool and its CLI data, and a named account's old login
+  stays in use until the new one is complete. Where the dashboard cannot open Terminal, the card shows the command to run.
+  Choose **Delete** beside a named account and confirm to remove its local login and CLI data, or run
+  `ocx account agy remove work`. Removing the selected account restores the default CLI account for new requests.
+  List them with `ocx account agy list` and select one with `ocx account agy use work`.
+  An in-flight turn keeps its original login. Use `ocx account agy use default` to return to the host CLI sign-in.
+  Each named login has a private, separate agy settings and file-token directory under
+  `~/.gemini/opencodex-acp-profiles/`. OpenCodex stores only the selected label in its own home.
+- **Several accounts:** with more than one signed-in account, `accountPoolStrategy` on the provider row, or **Account
+  strategy** under **Accounts**, decides which one serves a turn:
+  - `sticky-cache` (default) starts on the selected account and stays there until its quota runs out, which keeps the
+    prompt cache.
+  - `round-robin` gives each new conversation the next account.
+  - `least-used` gives each new conversation the account with the most quota left.
+  - `pinned` uses the selected account only.
+
+  Accounts without quota for the requested model, signed out or not eligible are skipped. Gemini models and Claude and GPT
+  models have separate quotas. If an account runs out before any output reached you, OpenCodex repeats the turn on the next
+  account. Once output has started, the turn ends with the quota error. The saved selection never changes by itself.
+  Before output starts, a transient transport error or a 503 overload from the CLI can retry on the same
+  account, up to three sends including the first, subject to the request budget. OpenCodex stops
+  retrying if the CLI's credential file changes or its identity cannot be verified. A routine credential
+  refresh preserves the account's quota history.
+- **Default login storage:** The CLI normally chooses its own storage and may use the system keychain.
+  In this mode every request starts fresh, without automatic same-account retry or CLI session reuse.
+  Round-robin and least-used routing still prefer the default account for a matching follow-up while
+  it remains eligible. The new CLI session receives the full conversation history.
+  To use file storage, set `OPENCODEX_AGY_DEFAULT_FILE_STORAGE=1` for both the proxy and
+  `ocx account agy login default`. Restart the proxy and sign in using that setting. A keychain-only
+  login is unavailable in file mode. If sign-in was interrupted while saving the new login, sign in again.
+  A failed default sign-in also clears prior quota history because the CLI may already have changed logins.
+  To keep every turn on one account, choose `pinned`. Use only accounts that belong to you: Google's terms prohibit
+  sharing, pooling or reselling an individual entitlement across users.
+- **Google account use:** Google's terms permit running the unmodified Antigravity CLI through its supported interfaces, including wrapping it in an ACP client, calling it as a tool or subagent from another harness, and headless mode. They prohibit using Antigravity entitlements or credentials outside the official Antigravity runtime, modifying or bypassing that runtime, repurposing the harness as a raw model proxy for an external agent loop or inference backend, and sharing, pooling or reselling an individual entitlement across users. To connect a third-party coding agent directly to Gemini models outside Antigravity, Google's FAQ points to a Gemini API key from Google AI Studio or Gemini Enterprise Agent Platform. [Antigravity terms, section 6](https://antigravity.google/terms/) · [Google FAQ](https://antigravity.google/docs/faq/).
+- **Who can use it:** by default, every request that the proxy's authentication and admission accept can use this
+  provider. That includes Codex subagent and spawned-thread turns, memory turns, automatic compaction, combo members
+  and a combo's `decisionModel`, subagent fallback, the `shadowCallIntercept` target, and requests from a hub link or
+  another remote connection. Authentication, admission and quotas are unchanged.
+  **Warning:** every client the proxy admits, including hub links and holders of a proxy API key, can spend the quota on
+  your Google account. This setting does not change Google's terms. Keep the provider to one person's own clients, and do
+  not use it to share, pool or resell an entitlement across users.
+- **Restrict it to local, interactive turns:** turn on **Allow only local, interactive requests** in the provider settings, or
+  set `restrictToLocalInteractive` on the provider row:
+
+  ```json
+  {
+    "providers": {
+      "antigravity-acp": {
+        "adapter": "agy-acp",
+        "baseUrl": "https://antigravity.google/docs/cli/acp",
+        "restrictToLocalInteractive": true
+      }
+    }
+  }
+  ```
+
+  A restricted provider refuses a subagent turn (`x-codex-parent-thread-id`), a turn Codex labels as a spawned thread,
+  its memory pipeline or automatic compaction, a combo member, a combo's internal decision call and a route chosen by
+  subagent fallback with HTTP 403 `agy_acp_interactive_only`. Manual compaction still runs. It refuses LAN connections,
+  hub links and the hub management listener with HTTP 403 `agy_acp_local_only`. Recognized forwarding headers such as
+  `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `Via`, `CF-Connecting-IP` and `Tailscale-User-Login` also cause refusal,
+  and so do connections to the public listener from addresses in `dashboardTrustedProxy.proxyAddresses`. An undeclared
+  loopback relay or SSH port forward that passes no recognized header can still appear local, so declare the reverse
+  proxy or keep the port out of the relay.
+  Configuration then also refuses the provider as a combo target, a combo's `decisionModel`, a subagent fallback, a
   managed subagent default, an automatic compaction target, a `memoryModels` phase or the `shadowCallIntercept` target.
-  Manual compaction can still use ACP.
-- **Local connections on the proxy host:** OpenCodex uses the observed peer and listener to determine locality.
-  LAN connections, hub links and the hub management listener are refused with HTTP 403 `agy_acp_local_only`.
-  Recognized forwarding headers such as `Forwarded`, `X-Forwarded-For`, `X-Real-IP`, `Via`,
-  `CF-Connecting-IP` and `Tailscale-User-Login` also cause refusal. On the public listener only,
-  OpenCodex also refuses connections from addresses listed in `dashboardTrustedProxy.proxyAddresses`.
-  An undeclared loopback relay or SSH port forward can appear local when it passes no recognized forwarding headers.
-  Declare the reverse proxy for the public listener or keep this port out of the relay. Keep the other local listeners
-  out of relays, since the declared-proxy setting applies only to the public listener.
+  The dashboard refuses to turn the restriction on while one of these still names the provider. If you edit the file by
+  hand instead, the next load ignores those selectors and drops a combo that names the provider, with a warning.
+- **Environment override:** `OCX_AGY_ACP_DELEGATION=0` at proxy startup restricts requests the same way without changing
+  saved configuration, and `OCX_AGY_ACP_DELEGATION=1` allows them even when the row is restricted. Any other value leaves
+  the decision to the row. Set the variable in the environment of the process that starts the proxy. A project `.env` file
+  can restrict the provider, but a `1` there is ignored. The proxy reads the variable once at startup, and `ocx restart`
+  can carry the earlier environment forward, so stop and start the proxy to change it. An OpenCodex version that
+  predates this default set the variable to `0` for itself, so stop and start the proxy once after updating.
+- **Built-in CLI tools:** every new and resumed session disables the built-in `agy` file, command and subagent tools, even
+  when the request carries no client tools. No setting turns them back on for model routing.
+- **Outbound proxy and CA trust:** Offline `agy --version` probes run on the minimal scoped environment allowlist.
+  Networked `agy acp --sandbox` subprocesses (inference turns and live model discovery) always inherit custom CA trust
+  variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `AGY_CA_CERT`, `NODE_EXTRA_CA_CERTS`) while excluding OpenCodex credentials and unrelated host
+  environment variables. When the provider row omits `proxy`, networked subprocesses inherit explicit host proxy
+  variables (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, and lowercase variants, forwarded without
+  provider-egress validation) and merge provider `noProxy` entries plus loopback bypass when a host proxy is set. When
+  the provider row sets `proxy` (`"direct"`, `null`, `http(s)://`, `socks5(h)://`), it takes precedence over host proxy
+  variables: `"direct"` or `null` suppresses inherited host proxy variables, while a proxy URL replaces `HTTP_PROXY`
+  and `HTTPS_PROXY` (and lowercase variants, plus `ALL_PROXY`/`all_proxy` for SOCKS5) and builds `NO_PROXY`/`no_proxy`
+  solely from provider `noProxy` entries and loopback. Per-provider `proxy` and `noProxy` settings (see
+  [provider proxy settings](/reference/configuration/providers/)) are validated before launching the networked ACP
+  subprocess (though the offline `agy --version` probe may already have run): invalid provider proxy settings prevent
+  the networked launch, returning HTTP `400 agy_acp_invalid_proxy` on inference turns without echoing URLs or embedded
+  credentials, while live model discovery reports a provider failure so the catalog records `provider` and falls
+  back to the stale or configured catalog.
 - **Gemini and Claude models only:** the static roster is `gemini-3.8-flash`, `gemini-4-neon`, `gemini-4-carbon`,
   `gemini-4-argon`, `gemini-4-hydrogen`, `gemini-3.7-flash`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator`,
   `gemini-pro-orchestrator-argon`, `claude-opus-5-5` and `claude-sonnet-5-5`. At each turn the model must also be a
   Gemini or Claude model the CLI offers, confirmed before the prompt is sent; other model families are refused. Codex reasoning effort selects the CLI's thinking level (`xhigh` selects Extra). OpenCodex masks
   recognized credentials in answer and reasoning text from the CLI.
-- **Workspace and permissions:** each turn runs in a new empty private directory outside the OpenCodex home. The CLI's
+- **Workspace and permissions:** a new session starts in an empty private directory outside the OpenCodex home.
+  A resumed session reuses its directory, including any tool catalog staged for an earlier turn. The CLI can remain active after `end_turn`. The CLI's
   permission engine asks before every command and before file access outside that directory, and OpenCodex refuses
   every such request. `--sandbox` asks the CLI to run its terminal commands in its OS sandbox; Google documents that it
   has no effect where that sandbox is unavailable (for example Windows 10 or some Linux containers), so it is extra
   hardening, not a guarantee. Allow rules you set in your own agy settings still apply without asking.
-  On Windows, OpenCodex requires a private directory ACL before launching the CLI. The version probe and each
-  turn use separate workspaces under the system temporary directory. After the CLI starts, OpenCodex waits
+  On Windows, OpenCodex requires a private directory ACL before launching the CLI. The version probe uses
+  its own workspace under the system temporary directory. When a session is retired, OpenCodex waits
   for its leader and process group on POSIX, or for tree termination and leader closure on Windows, before
-  removing the workspace. If cleanup cannot be confirmed, OpenCodex logs a warning, retains
-  the workspace and fails any affected turn. Retained workspaces can accumulate after repeated failures.
+  removing the workspace. If OpenCodex cannot confirm that the process has stopped, it logs a warning
+  and keeps the workspace. If a follow-up encounters that failure before choosing its workspace,
+  it tries a fresh session in a new workspace. Once a workspace has been chosen, cleanup failure
+  can end the turn. For example, if a change of CLI profile or proxy requires stopping the previous
+  process and that stop fails, the follow-up returns an error. Repeated failures can leave multiple workspaces.
+- **Quota errors and CLI conversation history:** When Antigravity CLI reports an upstream quota-exhausted error as a
+  standalone `⚠` warning banner on `end_turn`, OpenCodex returns HTTP 429 `agy_acp_quota_exhausted` (`rate_limit_error`)
+  with fixed text rather than streaming the warning as a normal assistant reply. With several accounts it first tries another
+  one, as described above.
+  A follow-up can reuse a CLI session while the same WebSocket connection and conversation remain active, or, over HTTP,
+  when the request carries the same current OpenCodex API key and nonblank `thread-id` header as the earlier turn.
+  When the CLI requests several tools, send all their results together. In a retained session, OpenCodex
+  ignores identical duplicate results in that batch and tries the same login first even if another request
+  has hit its quota. Without a retained session, OpenCodex forwards every result as supplied.
+  A new quota refusal before output can move the complete history, including results, to another account.
+  OpenCodex keeps the child live for up to 150 seconds after a tool handoff. Set
+  `OPENCODEX_AGY_TOOL_WAIT_MS` on the proxy to shorten this wait (whole milliseconds from 1 to 150000).
+  A later result can still resume the session in a new child. Ordinary completed turns retain their 15-minute idle limit.
+  Keyless HTTP requests, reconnects, and explicit branches start a fresh session with the history supplied in the request,
+  subject to the text limit. `agy` stores session databases under its own CLI data
+  directory (`~/.gemini/antigravity-cli/conversations/` for the default login or
+  `~/.gemini/opencodex-acp-profiles/<name>/antigravity-cli/conversations/` for a named profile). OpenCodex does not
+  automatically prune the CLI's conversation databases; preview candidates with
+  `agy conversations clean --older-than 7d --dry-run`, then review the list and rerun
+  `agy conversations clean --older-than 7d` without `--dry-run` and confirm to delete them (prefix
+  `GEMINI_HOME=~/.gemini/opencodex-acp-profiles/<name>` for a named account).
+- **Explicit task delegation:** To delegate whole local tasks from Codex to Antigravity in an authorized workspace (separate from `antigravity-acp` model routing), see [Antigravity Task Delegation](/guides/antigravity-task-delegation/).
+
+## Mistral Vibe (ACP, local)
+
+The `mistral-vibe-acp` preset runs your local Mistral Vibe agent (`vibe-acp`) on the proxy host. It is separate from
+the `mistral` API preset: Vibe owns its sign-in, and OpenCodex never gives the agent a Mistral API key.
+
+```json
+{
+  "providers": {
+    "mistral-vibe-acp": {
+      "adapter": "vibe-acp",
+      "baseUrl": "https://docs.mistral.ai/vibe/code/use-vibe-in-other-ides"
+    }
+  }
+}
+```
+
+- **Prerequisites:** install Mistral Vibe (`uv tool install mistral-vibe`) and sign in once by running `vibe` on the
+  proxy host. OpenCodex looks for `vibe-acp` on `PATH`, then on macOS and Linux in `~/.local/bin`, `/usr/local/bin` and
+  `/opt/homebrew/bin`. Set `OPENCODEX_VIBE_ACP_BIN` to an absolute path to use another location.
+- **No key:** the row refuses an API key, key pool or account setting. `ocx init` asks no key question, and
+  `ocx login mistral-vibe-acp` prints the sign-in instruction. `MISTRAL_API_KEY` in the proxy's environment is never
+  passed to the agent, so a Vibe turn cannot switch to API billing.
+- **Model:** the only model is `vibe`; each turn uses the model configured in Vibe itself.
+- **Delegation is open by default.** After an upgrade, admitted remote and Hub callers, subagents, combos,
+  routing profiles, memory tasks and automatic compaction can use your Vibe sign-in. To allow only local
+  interactive turns, set `restrictToLocalInteractive` to `true` on the provider row or run
+  `ocx account vibe-acp settings --restrict-to-local-interactive on` for all Vibe profiles.
+  Start the proxy with `OCX_VIBE_ACP_DELEGATION=0` to force the restriction or
+  `OCX_VIBE_ACP_DELEGATION=1` to allow delegation. Unset it to use saved settings.
+  Restricted turns receive HTTP 403 with `vibe_acp_interactive_only` or `vibe_acp_local_only`.
+- **Profiles.** On the proxy host, run `ocx account vibe-acp add` and then the sign-in command it prints.
+  An optional `--label` names the profile. Without one the names start at `account-2`.
+  The default `sticky-cache` strategy keeps using the selected profile while available. A rate limit can switch
+  the turn once to another signed-in profile before output or tool activity. A pinned profile stays fixed.
+  OpenCodex never retries the turn on the Mistral API.
+- **Tools.** OpenCodex requests that Vibe disable built-in tools, connectors and MCP servers, declines permission
+  requests and uses a private workspace. Vibe still runs as your OS user without a sandbox.
 
 ## A6API credit quota
 
@@ -1084,7 +1593,7 @@ visible even while live catalogs lag:
 
 | Codex route | Seeded model ids | Codex-visible context |
 | --- | --- | --- |
-| Codex login (Pool or Direct) | `gpt-5.6-*` | 922,000 |
+| Codex login (Pool or Direct) | `gpt-5.6-*` | 272,000 / 872,000 |
 | OpenAI (API key) | `openai-apikey/gpt-5.6-*` plus `*-pro` | 922,000 (922,000 max input) |
 | OpenRouter | `openrouter/openai/gpt-5.6-sol`, `openrouter/openai/gpt-5.6-terra`, `openrouter/openai/gpt-5.6-luna` | 922,000 |
 | Codex | `gpt-6.1-terra` | 500,000 / 872,000 |
@@ -1113,7 +1622,10 @@ not exempt the target. Scheme-specific HTTP(S) proxy variables retain their sepa
 `ALL_PROXY` is not a native HTTP fetch route.
 
 **GitHub Copilot** is an OAuth provider (`ocx login github-copilot`) that exchanges a GitHub
-device-flow login for a short-lived Copilot API token — not a pasted API key. **GitLab Duo** remains
+device-flow login for a short-lived Copilot API token — not a pasted API key. For a GitHub
+Enterprise Cloud data-residency account, set `providers.github-copilot.githubCopilotHost` to its
+`<tenant>.ghe.com` hostname before logging in; sign-in, account lookup, model discovery and
+inference stay on that tenant. **GitLab Duo** remains
 a key/subscription-token gateway on its OpenAI-compatible endpoint. **Cloudflare AI
 Gateway** needs your account + gateway ids filled into the URL.
 
@@ -1146,7 +1658,7 @@ For named selections, Copilot fronts a mixed-wire catalog: the following models 
 `gpt-5.4-mini`, `gpt-5.5`, `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6-astra`, `grok-4.5`, `grok-4.6`, `mai-code-1.1-flash`, `mai-code-1-flash-picker`) reject
 `/chat/completions` for agent traffic, so opencodex routes those models over the
 Responses API by built-in default while every other Copilot model stays on chat
-completions. `gpt-6-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra` also default to Responses as a preemptive built-in default; no rejection was observed for them and the Copilot listing of the GPT-6.2 models is unverified. The precedence is: hard wire pin → your explicit
+completions. `gpt-6-sol`, `gpt-6-luna`, `gpt-6.2-sol`, `gpt-6.2-astra`, `gpt-6.3-astra` also default to Responses as a preemptive built-in default; no rejection was observed for them and the Copilot listing of the GPT-6.2/6.3 models is unverified. The precedence is: hard wire pin → your explicit
 [`modelAdapters`](/reference/configuration/providers/) entry → registry default →
 provider-wide adapter. To opt a model without a built-in default (for example
 `gpt-5.4-nano`) into Responses, set `"modelAdapters": { "gpt-5.4-nano": "openai-responses" }`.

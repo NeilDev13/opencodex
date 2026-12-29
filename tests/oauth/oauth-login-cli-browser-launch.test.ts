@@ -20,7 +20,7 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { saveConfig } from "../../src/config";
+import { loadConfig, saveConfig } from "../../src/config";
 import { handleKeyLogin, handleOAuthLogin, type LoginCliDeps } from "../../src/oauth/login-cli";
 import { KEY_LOGIN_PROVIDERS } from "../../src/oauth/key-providers";
 import { listOAuthProviders } from "../../src/oauth";
@@ -115,8 +115,6 @@ describe("CLI OAuth login reports the browser launch (#5261)", () => {
     const launch = new Promise<OpenUrlResult>(resolve => { settleLaunch = resolve; });
     const login: FakeRunLogin = async (_provider, ctrl) => {
       ctrl.onAuth?.({ url: "https://accounts.example.test/authorize?state=1" });
-      // The launcher answers only after onAuth has returned. That gap is the defect: the old
-      // code had already discarded the promise by this point.
       settleLaunch({ status: "failed", reason: "launcher-exit" });
       expect(await ctrl.onManualCodeInput?.()).toBe("pasted-code");
       return {} as OAuthCredentials;
@@ -198,7 +196,6 @@ describe("CLI OAuth login reports the browser launch (#5261)", () => {
     expect(printed).not.toContain("\u0007");
     expect(printed).toContain("\\x1b[31m");
     expect(printed).toContain("\\x07");
-    // The value is only escaped where a human reads it.
     expect(launched).toEqual([hostileUrl]);
   });
 
@@ -226,10 +223,6 @@ describe("CLI OAuth login reports the browser launch (#5261)", () => {
   });
 
   test("a launcher that throws is reported, not turned into a failed login", async () => {
-    // openUrl documents that it never rejects, but this seam accepts any launcher. A rejection
-    // here used to travel out through settled(), which a polling flow does not await until the
-    // whole login has finished — so it would surface as an unhandled rejection and take down a
-    // login that could still have completed by hand.
     const events: string[] = [];
     const login: FakeRunLogin = async (_provider, ctrl) => {
       ctrl.onAuth?.({ url: "https://accounts.example.test/authorize?state=3" });
@@ -331,6 +324,112 @@ describe("CLI key login reports the dashboard launch (#5261)", () => {
 
     expect(events).toEqual(["warn", "ask"]);
     expect(errors).toContain("No key entered.");
+  });
+});
+
+describe("CLI key login preserves a custom destination under a promoted id", () => {
+  const relay = {
+    adapter: "openai-chat",
+    baseUrl: "https://relay.example.test/v1",
+    apiKey: "sk-relay",
+    authMode: "key",
+  } as const;
+
+  function customSubqConfig(): OcxConfig {
+    return {
+      port: 0,
+      hostname: "127.0.0.1",
+      defaultProvider: "subq",
+      providers: { subq: { ...relay, liveModels: false } },
+    } as OcxConfig;
+  }
+
+  test("refuses before prompting when the saved subq row points at another destination", async () => {
+    saveConfig(customSubqConfig());
+    const errors: string[] = [];
+    const events: string[] = [];
+    const errorSpy = spyOn(console, "error").mockImplementation((...parts: unknown[]) => {
+      errors.push(parts.join(" "));
+    });
+    const exitSpy = spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit:${code}`);
+    }) as never);
+    const fetchSpy = spyOn(globalThis, "fetch");
+    try {
+      await expect(handleKeyLogin("subq", {
+        openUrl: async () => { events.push("open"); return { status: "started" }; },
+        ask: async () => { events.push("ask"); return "sk-new"; },
+      })).rejects.toThrow("process.exit:1");
+      // Assert before mockRestore: restoring clears the recorded call history.
+      expect(fetchSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+      exitSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+    expect(events).toEqual([]);
+    expect(errors.join("\n")).toContain("already configured with a different destination");
+    expect(loadConfig().providers.subq).toMatchObject(relay);
+  });
+
+  test("refuses at commit when a custom subq row appears while the prompt is open", async () => {
+    const errors: string[] = [];
+    const errorSpy = spyOn(console, "error").mockImplementation((...parts: unknown[]) => {
+      errors.push(parts.join(" "));
+    });
+    const exitSpy = spyOn(process, "exit").mockImplementation(((code?: number) => {
+      throw new Error(`process.exit:${code}`);
+    }) as never);
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      await expect(handleKeyLogin("subq", {
+        openUrl: async () => ({ status: "started" }),
+        ask: async () => {
+          saveConfig(customSubqConfig());
+          return "sk-new";
+        },
+      })).rejects.toThrow("process.exit:1");
+    } finally {
+      errorSpy.mockRestore();
+      exitSpy.mockRestore();
+      fetchSpy.mockRestore();
+    }
+    expect(errors.join("\n")).toContain("already configured with a different destination");
+    expect(loadConfig().providers.subq).toMatchObject(relay);
+  });
+
+  test("rotates an alias row key without rewriting its adapter, disabled state, or per-model wire", async () => {
+    saveConfig({
+      port: 0,
+      hostname: "127.0.0.1",
+      defaultProvider: "volcengine-coding-plan",
+      providers: {
+        "volcengine-coding-plan": {
+          adapter: "openai-chat",
+          baseUrl: "https://ark.cn-beijing.volces.com/api/coding/v3/",
+          apiKey: "sk-old",
+          authMode: "key",
+          disabled: true,
+          modelAdapters: { "ark-code-latest": "openai-chat" },
+        },
+      },
+    } as OcxConfig);
+    const fetchSpy = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    try {
+      await handleKeyLogin("volcengine-coding-plan", {
+        openUrl: async () => ({ status: "started" }),
+        ask: async () => "sk-new",
+      });
+    } finally {
+      fetchSpy.mockRestore();
+    }
+    expect(loadConfig().providers["volcengine-coding-plan"]).toMatchObject({
+      adapter: "openai-chat",
+      baseUrl: "https://ark.cn-beijing.volces.com/api/coding/v3/",
+      apiKey: "sk-new",
+      disabled: true,
+      modelAdapters: { "ark-code-latest": "openai-chat" },
+    });
   });
 });
 

@@ -231,7 +231,12 @@ export function isRestoreFile(home: string, path: string, record: {
 }): boolean {
   const allowedDirs: string[] = [];
   for (let dir = dirname(path); relative(home, dir) !== "" && dir !== dirname(dir); dir = dirname(dir)) allowedDirs.push(dir);
-  return (record.originalBytes === null || typeof record.originalBytes === "string")
+  const originalBytes = record.originalBytes;
+  const validBase64 = typeof originalBytes === "string"
+    && /^[A-Za-z0-9+/]*={0,2}$/.test(originalBytes)
+    && originalBytes.length % 4 === 0
+    && Buffer.from(originalBytes, "base64").toString("base64") === originalBytes;
+  return (originalBytes === null || validBase64)
     && (record.resolvedPath === undefined || typeof record.resolvedPath === "string")
     && Array.isArray(record.createdDirs) && record.createdDirs.every(dir => allowedDirs.includes(dir));
 }
@@ -274,5 +279,5 @@ export function envGatewayOverride(ctx: GatewayClientContext, targetUrl?: string
   if (targetUrl && normalizeUrl(raw) === normalizeUrl(targetUrl)) return null;
   let shown = "an unparseable value";
   try { shown = new URL(raw).origin; } catch { /* keep generic */ }
-  return { source: "env", code: "env-gateway", detail: `AGY_LLM_GATEWAY_URL is set to ${shown} in the environment OpenCodex sees (other shells are not checked) and wins over ~/.antigravity/settings.json` };
+  return { source: "env", code: "env-gateway", detail: `AGY_LLM_GATEWAY_URL is set to ${shown} in the environment OpenCodex sees (other shells are not checked) and wins over the user gateway settings files` };
 }

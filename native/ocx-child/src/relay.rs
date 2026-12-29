@@ -1,30 +1,29 @@
-use std::io::{BufRead, BufReader, Read, Write};
+use crate::build_identity::RunningIdentity;
+use crate::journal::validate_existing_journal_paths;
+use crate::parity::LinkChildParityReport;
+#[cfg(test)]
+use crate::platform::random_hex;
+use crate::platform::{FileLock, SecretBytes, format_iso8601_utc, now_epoch_ms};
+use crate::state::{ChildPaths, StateReadOutcome, read_child_state, read_verified_link_key};
+use std::io::{BufRead, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::OCX_PROTOCOL_COMPAT_VERSION;
-use crate::http_wire::{
-    BodyFraming, FramingError, HUB_RELAY_RESPONSE_BODY_MAX_BYTES, HttpRequestHead,
-    HttpResponseHead, LINK_RELAY_BODY_MAX_BYTES, is_sse_headers, read_bounded_body,
-    read_request_head, read_response_head, response_framing, sanitize_response_headers,
-    stream_upstream_to_chunked_client, validate_and_sanitize_request_headers, write_json_response,
+mod capabilities;
+mod ingress;
+mod upstream;
+
+pub(crate) use ingress::write_required_refusal;
+use ingress::{ConnectionMode, handle_client_connection};
+use upstream::post_parity_with;
+pub use upstream::{
+    AuthenticatedUpstream, fetch_home_authenticated, open_authenticated_upstream,
+    post_child_parity_report,
 };
-use crate::journal::validate_existing_journal_paths;
-use crate::parity::LinkChildParityReport;
-use crate::platform::{
-    FileLock, SecretBytes, constant_time_eq, format_iso8601_utc, now_epoch_ms, random_hex,
-};
-use crate::relay_auth::{
-    LINK_RELAY_AUTH_PATH, LINK_RELAY_AUTH_VERSION, LINK_RELAY_CONNECTION_HEADER,
-    LINK_RELAY_CONNECTION_PROOF_HEADER, LINK_RELAY_PROBE_HEADER, LINK_RELAY_PROOF_HEADER,
-    LINK_RELAY_SESSION_HEADER, compute_child_shutdown_proof, compute_connection_proof,
-    create_relay_challenge, is_valid_connection_generation, relay_proof_matches,
-};
-use crate::routes::{RelayAuthKind, RouteDecision, classify_child_ingress};
-use crate::state::{ChildPaths, StateReadOutcome, read_child_state, read_verified_link_key};
+pub(crate) use upstream::{open_link_ws_upstream, token_request_head};
 
 const AUTH_TIMEOUT: Duration = Duration::from_secs(5);
 /// Whole-request bound for one-shot Home calls made by lifecycle commands.
@@ -41,6 +40,8 @@ const CONTROL_DEADLINE: Duration = Duration::from_secs(2);
 /// cancellation only once connected, so this bounds how long shutdown can wait on a connect.
 const CANCELLABLE_CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 const HEADER_AND_SSE_TIMEOUT: Duration = Duration::from_secs(300);
+/// Wait for the answer of a Home that stopped reading the request body.
+const EARLY_ANSWER_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_WORKERS: usize = 32;
 const MAX_CONTROL_CONNECTIONS: usize = 256;
 const PEER_FEATURES: &str = "relay-auth/2,link-management-relay,link-peer-report/1";
@@ -49,6 +50,7 @@ const PEER_FEATURES: &str = "relay-auth/2,link-management-relay,link-peer-report
 pub enum UpstreamError {
     HomeUnreachable(String),
     RelayAuthFailed(String),
+    UnsupportedRequired,
     ResponseHeadersTooLarge,
     ResponseBodyTooLarge,
     BadUpstreamResponse(String),
@@ -59,6 +61,12 @@ pub struct RelayCredentials {
     pub link_id: String,
     pub token_fingerprint: String,
     pub raw_token: SecretBytes,
+}
+
+impl RelayCredentials {
+    pub(crate) fn requirement_refused(&self) -> bool {
+        capabilities::refused(&self.link_id, &self.api_key_id)
+    }
 }
 
 /// Upstream socket reader that enforces an optional whole-request deadline: each read is
@@ -212,353 +220,6 @@ pub(crate) fn write_all_before<W: TimedWrite>(
     w.flush()
 }
 
-pub struct AuthenticatedUpstream {
-    pub reader: BufReader<DeadlineStream>,
-    pub writer: TcpStream,
-    pub nonce: String,
-    pub connection_generation: Option<String>,
-    /// Whether this very answer named the link WebSocket as on (verified; link_ws_advert).
-    pub link_ws_on: bool,
-}
-
-fn url_encode_component(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-/// Opens ONE `TcpStream` to `127.0.0.1:<tunnel_port>`, runs the v2 HMAC challenge/proof,
-/// and returns that exact same `TcpStream` ready to transmit one bound data request.
-pub fn open_authenticated_upstream(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    probe_only: bool,
-) -> Result<AuthenticatedUpstream, UpstreamError> {
-    open_authenticated_upstream_with(
-        tunnel_port,
-        creds,
-        probe_only,
-        RequestLimits {
-            deadline: None,
-            cancel: None,
-        },
-    )
-}
-
-/// The Home leg of a link WebSocket (link_ws.rs): a data preflight on one connection, bounded by one
-/// setup deadline and cancellable by stop.
-pub(crate) fn open_link_ws_upstream(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    limits: RequestLimits<'_>,
-) -> Result<AuthenticatedUpstream, UpstreamError> {
-    open_authenticated_upstream_with(tunnel_port, creds, false, limits)
-}
-
-fn open_authenticated_upstream_with(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    probe_only: bool,
-    limits: RequestLimits<'_>,
-) -> Result<AuthenticatedUpstream, UpstreamError> {
-    let addr = SocketAddr::from(([127, 0, 0, 1], tunnel_port));
-    let connect_cap = if limits.cancel.is_some() {
-        CANCELLABLE_CONNECT_TIMEOUT
-    } else {
-        AUTH_TIMEOUT
-    };
-    let stream = TcpStream::connect_timeout(&addr, limits.remaining(connect_cap)?)
-        .map_err(|e| UpstreamError::HomeUnreachable(format!("tunnel connect failed: {e}")))?;
-    if let Some(cancel) = limits.cancel {
-        cancel.register(&stream)?;
-    }
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(AUTH_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(limits.remaining(AUTH_TIMEOUT)?));
-    let mut writer = stream
-        .try_clone()
-        .map_err(|e| UpstreamError::HomeUnreachable(format!("socket clone failed: {e}")))?;
-    let mut reader = BufReader::new(DeadlineStream::new(stream, limits.deadline, AUTH_TIMEOUT));
-
-    let challenge =
-        create_relay_challenge(&creds.token_fingerprint, &creds.api_key_id, &creds.link_id)
-            .map_err(UpstreamError::RelayAuthFailed)?;
-    // Taken before the preflight is written: it orders this answer's link WebSocket state.
-    let preflight_seq = crate::link_ws_advert::next_preflight();
-
-    let target = format!(
-        "{LINK_RELAY_AUTH_PATH}?version={LINK_RELAY_AUTH_VERSION}&key={}&link={}&nonce={}&proof={}",
-        url_encode_component(&creds.api_key_id),
-        url_encode_component(&creds.link_id),
-        challenge.nonce,
-        challenge.caller_proof,
-    );
-    let conn_hdr = if probe_only { "close" } else { "keep-alive" };
-    let mut preflight = format!(
-        "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{tunnel_port}\r\nAccept-Encoding: identity\r\nConnection: {conn_hdr}\r\nx-opencodex-link-peer-version: {OCX_PROTOCOL_COMPAT_VERSION}\r\nx-opencodex-link-peer-features: {PEER_FEATURES}\r\n"
-    );
-    if probe_only {
-        preflight.push_str(&format!("{LINK_RELAY_PROBE_HEADER}: 1\r\n"));
-    }
-    preflight.push_str("\r\n");
-    // With a whole-request deadline every write call gets only the time left; without one, as before.
-    match limits.deadline {
-        Some(deadline) => write_all_before(
-            &mut writer,
-            preflight.as_bytes(),
-            deadline,
-            AUTH_TIMEOUT,
-            &Instant::now,
-        ),
-        None => writer
-            .write_all(preflight.as_bytes())
-            .and_then(|()| writer.flush()),
-    }
-    .map_err(|e| UpstreamError::HomeUnreachable(format!("preflight write failed: {e}")))?;
-
-    let resp = read_response_head(&mut reader).map_err(|e| match e {
-        FramingError::Eof => {
-            UpstreamError::HomeUnreachable("tunnel closed during preflight".to_owned())
-        }
-        FramingError::HeadersTooLarge => UpstreamError::ResponseHeadersTooLarge,
-        _ => UpstreamError::RelayAuthFailed("malformed preflight response".to_owned()),
-    })?;
-    if resp.status != 204 {
-        return Err(UpstreamError::RelayAuthFailed(format!(
-            "preflight returned status {}",
-            resp.status
-        )));
-    }
-    if let Some(cl) = resp.header("content-length")
-        && cl.trim() != "0"
-    {
-        return Err(UpstreamError::RelayAuthFailed(
-            "preflight 204 carried non-zero content-length".to_owned(),
-        ));
-    }
-    if resp.header("transfer-encoding").is_some() {
-        return Err(UpstreamError::RelayAuthFailed(
-            "preflight 204 carried transfer-encoding".to_owned(),
-        ));
-    }
-    if !relay_proof_matches(
-        resp.header(LINK_RELAY_PROOF_HEADER),
-        Some(&challenge.expected_listener_proof),
-    ) {
-        return Err(UpstreamError::RelayAuthFailed(
-            "listener HMAC proof mismatch".to_owned(),
-        ));
-    }
-
-    let mut verified_gen = None;
-    if let (Some(gen_val), Some(gen_proof)) = (
-        resp.header(LINK_RELAY_CONNECTION_HEADER),
-        resp.header(LINK_RELAY_CONNECTION_PROOF_HEADER),
-    ) && is_valid_connection_generation(gen_val)
-    {
-        let expected_conn = compute_connection_proof(
-            &creds.token_fingerprint,
-            &creds.api_key_id,
-            &creds.link_id,
-            &challenge.nonce,
-            gen_val,
-        );
-        if relay_proof_matches(Some(gen_proof), expected_conn.as_deref()) {
-            verified_gen = Some(gen_val.to_owned());
-        }
-    }
-    let link_ws_on = crate::link_ws_advert::answer_is_on(
-        &resp.headers,
-        &creds.token_fingerprint,
-        &creds.api_key_id,
-        &creds.link_id,
-        &challenge.nonce,
-    );
-    crate::link_ws_advert::apply(&creds.link_id, preflight_seq, link_ws_on);
-
-    Ok(AuthenticatedUpstream {
-        reader,
-        writer,
-        nonce: challenge.nonce,
-        connection_generation: verified_gen,
-        link_ws_on,
-    })
-}
-
-/// Request head carrying the link token, built in one allocation of its final size so no
-/// partial copy is left behind, and wiped on drop.
-pub(crate) fn token_request_head(
-    before: &str,
-    auth_kind: RelayAuthKind,
-    token: &[u8],
-    after: &str,
-) -> SecretBytes {
-    let name: &[u8] = match auth_kind {
-        RelayAuthKind::ApiKeyHeader => b"x-opencodex-api-key: ",
-        RelayAuthKind::Bearer => b"Authorization: Bearer ",
-    };
-    let mut head = Vec::with_capacity(before.len() + name.len() + token.len() + 2 + after.len());
-    head.extend_from_slice(before.as_bytes());
-    head.extend_from_slice(name);
-    head.extend_from_slice(token);
-    head.extend_from_slice(b"\r\n");
-    head.extend_from_slice(after.as_bytes());
-    SecretBytes::new(head)
-}
-
-pub fn fetch_home_authenticated(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    method: &str,
-    target: &str,
-    auth_kind: RelayAuthKind,
-    body: Option<(&str, &[u8])>,
-    max_bytes: u64,
-) -> Result<(HttpResponseHead, Vec<u8>, Option<String>), UpstreamError> {
-    let limits = RequestLimits {
-        deadline: Some(Instant::now() + FETCH_DEADLINE),
-        cancel: None,
-    };
-    fetch_home_with_limits(
-        tunnel_port,
-        creds,
-        method,
-        target,
-        auth_kind,
-        body,
-        max_bytes,
-        limits,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fetch_home_with_limits(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    method: &str,
-    target: &str,
-    auth_kind: RelayAuthKind,
-    body: Option<(&str, &[u8])>,
-    max_bytes: u64,
-    limits: RequestLimits<'_>,
-) -> Result<(HttpResponseHead, Vec<u8>, Option<String>), UpstreamError> {
-    let result = fetch_home_inner(
-        tunnel_port,
-        creds,
-        method,
-        target,
-        auth_kind,
-        body,
-        max_bytes,
-        limits,
-    );
-    if let Some(cancel) = limits.cancel {
-        cancel.clear();
-    }
-    result
-}
-
-#[allow(clippy::too_many_arguments)]
-fn fetch_home_inner(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    method: &str,
-    target: &str,
-    auth_kind: RelayAuthKind,
-    body: Option<(&str, &[u8])>,
-    max_bytes: u64,
-    limits: RequestLimits<'_>,
-) -> Result<(HttpResponseHead, Vec<u8>, Option<String>), UpstreamError> {
-    let mut upstream = open_authenticated_upstream_with(tunnel_port, creds, false, limits)?;
-    upstream.reader.get_mut().per_read = FETCH_READ_TIMEOUT;
-    let _ = upstream
-        .writer
-        .set_write_timeout(Some(limits.remaining(FETCH_READ_TIMEOUT)?));
-    std::str::from_utf8(creds.raw_token.as_slice())
-        .map_err(|_| UpstreamError::RelayAuthFailed("invalid utf8 token".to_owned()))?;
-    let before = format!(
-        "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{tunnel_port}\r\nAccept-Encoding: identity\r\nConnection: close\r\n{LINK_RELAY_SESSION_HEADER}: {}\r\n",
-        upstream.nonce
-    );
-    let mut after = String::new();
-    if let Some((ct, payload)) = body {
-        after.push_str(&format!(
-            "Content-Type: {ct}\r\nContent-Length: {}\r\n",
-            payload.len()
-        ));
-    }
-    after.push_str("\r\n");
-    let head = token_request_head(&before, auth_kind, creds.raw_token.as_slice(), &after);
-    upstream
-        .writer
-        .write_all(head.as_slice())
-        .map_err(|e| UpstreamError::HomeUnreachable(format!("request write failed: {e}")))?;
-    if let Some((_, payload)) = body {
-        upstream
-            .writer
-            .write_all(payload)
-            .map_err(|e| UpstreamError::HomeUnreachable(format!("body write failed: {e}")))?;
-    }
-    upstream
-        .writer
-        .flush()
-        .map_err(|e| UpstreamError::HomeUnreachable(format!("flush failed: {e}")))?;
-
-    let resp_head = read_response_head(&mut upstream.reader).map_err(|e| match e {
-        FramingError::HeadersTooLarge => UpstreamError::ResponseHeadersTooLarge,
-        _ => UpstreamError::HomeUnreachable("failed reading Home response head".to_owned()),
-    })?;
-    let framing = response_framing(resp_head.status, method, &resp_head.headers)
-        .map_err(|_| UpstreamError::BadUpstreamResponse("invalid response framing".to_owned()))?;
-    let resp_body = read_bounded_body(&mut upstream.reader, framing, max_bytes).map_err(|e| {
-        if e.to_string().contains("body_too_large") {
-            UpstreamError::ResponseBodyTooLarge
-        } else {
-            UpstreamError::BadUpstreamResponse(format!("body read failed: {e}"))
-        }
-    })?;
-    Ok((resp_head, resp_body, upstream.connection_generation))
-}
-
-pub fn post_child_parity_report(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    report: &LinkChildParityReport,
-) -> Result<u16, String> {
-    post_parity_with(tunnel_port, creds, report, None)
-}
-
-fn post_parity_with(
-    tunnel_port: u16,
-    creds: &RelayCredentials,
-    report: &LinkChildParityReport,
-    cancel: Option<&CancelSlot>,
-) -> Result<u16, String> {
-    let json_bytes = report.to_bounded_json()?;
-    let limits = RequestLimits {
-        deadline: Some(Instant::now() + PARITY_DEADLINE),
-        cancel,
-    };
-    let (head, _, _) = fetch_home_with_limits(
-        tunnel_port,
-        creds,
-        "POST",
-        "/v1/link-management/child-parity",
-        RelayAuthKind::Bearer,
-        Some(("application/json", &json_bytes)),
-        1024,
-        limits,
-    )
-    .map_err(|e| format!("{e:?}"))?;
-    Ok(head.status)
-}
-
 struct SharedServerState {
     paths: ChildPaths,
     listen_port: u16,
@@ -573,9 +234,50 @@ struct SharedServerState {
     committed: Arc<AtomicBool>,
     /// In-flight parity request, aborted by shutdown so the parity thread ends promptly.
     parity_cancel: CancelSlot,
+    /// The image this relay runs, captured before it served anything.
+    identity: RunningIdentity,
+    /// Relayed data-plane requests and link sockets currently in flight.
+    relay_in_flight: AtomicUsize,
+    /// Set while an idle-only shutdown decides; no relayed request is admitted meanwhile.
+    draining: AtomicBool,
+}
+
+/// One admitted relayed request; returns its count however the handler ends.
+struct RelayTurn<'a>(&'a AtomicUsize);
+
+impl Drop for RelayTurn<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl SharedServerState {
+    /// Admit one relayed request unless an idle-only shutdown is deciding or has decided.
+    /// With `try_begin_idle_drain` this is a store-then-load pair on both sides (SeqCst), so a
+    /// shutdown that saw zero in flight is never followed by an admitted request.
+    fn admit_relay(&self) -> Option<RelayTurn<'_>> {
+        if self.draining.load(Ordering::SeqCst) {
+            return None;
+        }
+        self.relay_in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.draining.load(Ordering::SeqCst) {
+            self.relay_in_flight.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(RelayTurn(&self.relay_in_flight))
+    }
+
+    /// Start draining only when nothing is in flight; Err carries the in-flight count.
+    fn try_begin_idle_drain(&self) -> Result<(), usize> {
+        self.draining.store(true, Ordering::SeqCst);
+        let in_flight = self.relay_in_flight.load(Ordering::SeqCst);
+        if in_flight > 0 {
+            self.draining.store(false, Ordering::SeqCst);
+            return Err(in_flight);
+        }
+        Ok(())
+    }
+
     fn load_live_creds(&self) -> Result<RelayCredentials, &'static str> {
         let state = match read_child_state(&self.paths.state_file) {
             StateReadOutcome::Valid(s) => s,
@@ -622,6 +324,10 @@ pub fn spawn_commit_watcher(generation: String) -> Arc<AtomicBool> {
             flag.store(true, Ordering::SeqCst);
             return;
         }
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Only the watcher can terminate an uncommitted generation on parent EOF"
+        )]
         std::process::exit(3);
     });
     committed
@@ -648,6 +354,7 @@ fn serve_foreground_inner(
     listen_port: u16,
     lifecycle: Option<(&str, Arc<AtomicBool>)>,
 ) -> Result<(), String> {
+    let identity = RunningIdentity::capture();
     let startup_gate = FileLock::acquire_blocking(&paths.child_dir.join("daemon-start.lock"))
         .map_err(|_| "serve refused: daemon startup gate unavailable".to_owned())?;
     let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], listen_port)))
@@ -691,10 +398,14 @@ fn serve_foreground_inner(
         last_generation: Mutex::new(None),
         committed,
         parity_cancel: CancelSlot::default(),
+        identity,
+        relay_in_flight: AtomicUsize::new(0),
+        draining: AtomicBool::new(false),
     });
 
     let parity_shared = Arc::clone(&shared);
     let parity_handle = thread::spawn(move || run_parity_loop(parity_shared));
+    let acp_quota = crate::acp_quota::start_collector(&shared.paths.opencodex_home);
     let sem = Arc::new((Mutex::new(0usize), Condvar::new()));
     let control_active = Arc::new(AtomicUsize::new(0));
 
@@ -752,6 +463,7 @@ fn serve_foreground_inner(
     }
 
     shared.signal_shutdown();
+    acp_quota.stop();
     // Link WebSocket sockets close (1001, best effort) and are shut down within the close bound.
     crate::link_ws::stop_all();
     let _ = parity_handle.join();
@@ -779,6 +491,8 @@ impl Drop for ControlSlot {
     }
 }
 
+mod parity_wait;
+
 fn run_parity_loop(shared: Arc<SharedServerState>) {
     let backoffs_ms: [u64; 5] = [2_000, 5_000, 15_000, 30_000, 60_000];
     let mut failures = 0usize;
@@ -786,15 +500,8 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
     // Immediate initial attempt after short 250ms settle so Home sees parity quickly
     let mut wait_ms = 250u64;
     loop {
-        {
-            let (lock, cv) = &shared.stop_cv;
-            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-            let (guard, _) = cv
-                .wait_timeout(guard, Duration::from_millis(wait_ms))
-                .unwrap_or_else(|e| e.into_inner());
-            if *guard || shared.stop_flag.load(Ordering::SeqCst) {
-                return;
-            }
+        if parity_wait::stopped(&shared.stop_cv, &shared.stop_flag, wait_ms) {
+            return;
         }
         if !shared.committed.load(Ordering::SeqCst) {
             wait_ms = 50;
@@ -814,9 +521,19 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
             None => (None, None),
         };
         let report = LinkChildParityReport {
+            applied_codex_routing_digest: crate::codex_routing::applied_digest(
+                &shared.paths,
+                &st.link_id,
+            ),
             link_id: st.link_id,
             last_apply_at,
-            runtime_started_at: shared.started_at_ms,
+            // The lifecycle parent timestamps the start after readiness. Home sorts
+            // reports by this timestamp before sequence, so use its committed value.
+            runtime_started_at: if st.daemon_pid == Some(std::process::id()) {
+                st.daemon_started_at_ms.unwrap_or(shared.started_at_ms)
+            } else {
+                shared.started_at_ms
+            },
             applied_codex_settings_digest: digest,
             sequence: local_seq,
         };
@@ -824,6 +541,10 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
             Ok(204) => {
                 failures = 0;
                 wait_ms = 60_000;
+                #[cfg(debug_assertions)]
+                if std::env::var_os("OCX_CHILD_TEST_FAST_PARITY").is_some() {
+                    wait_ms = 100;
+                }
             }
             Ok(404) => return, // Home does not support child-parity
             _ => {
@@ -835,557 +556,8 @@ fn run_parity_loop(shared: Arc<SharedServerState>) {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ConnectionMode {
-    Full,
-    /// Accepted while every worker is busy, with short timeouts and a request-head deadline:
-    /// `/healthz` and the authenticated shutdown only.
-    ControlOnly,
-}
-
-fn handle_client_connection(
-    stream: TcpStream,
-    shared: &SharedServerState,
-    mode: ConnectionMode,
-) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
-    let head_deadline = if mode == ConnectionMode::ControlOnly {
-        let _ = stream.set_read_timeout(Some(CONTROL_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(CONTROL_TIMEOUT));
-        // One deadline covers the whole control exchange, including the shutdown proof frame.
-        Some(Instant::now() + CONTROL_DEADLINE)
-    } else {
-        let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
-        let _ = stream.set_write_timeout(Some(HEADER_AND_SSE_TIMEOUT));
-        None
-    };
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(DeadlineStream::new(stream, head_deadline, CONTROL_TIMEOUT));
-
-    let req = match read_request_head(&mut reader) {
-        Ok(r) => r,
-        Err(FramingError::Eof) => return Ok(()),
-        Err(FramingError::HeadersTooLarge) => {
-            return write_json_response(
-                &mut writer,
-                431,
-                "Request Header Fields Too Large",
-                &[],
-                br#"{"error":"link relay request headers too large"}"#,
-            );
-        }
-        Err(_) => {
-            return write_json_response(
-                &mut writer,
-                400,
-                "Bad Request",
-                &[],
-                br#"{"error":"link relay request headers refused"}"#,
-            );
-        }
-    };
-
-    let decision = classify_child_ingress(
-        &req.method,
-        &req.path,
-        &req.query,
-        req.header("host"),
-        req.header("origin"),
-        req.header("upgrade"),
-    );
-    let committed = shared.committed.load(Ordering::SeqCst);
-    if mode == ConnectionMode::ControlOnly
-        && !matches!(
-            decision,
-            RouteDecision::LocalHealthz | RouteDecision::LocalShutdown
-        )
-    {
-        return write_json_response(
-            &mut writer,
-            503,
-            "Service Unavailable",
-            &[("Retry-After", "1"), ("Cache-Control", "no-store")],
-            br#"{"error":"child_busy"}"#,
-        );
-    }
-    if !committed && decision != RouteDecision::LocalHealthz {
-        return write_json_response(
-            &mut writer,
-            503,
-            "Service Unavailable",
-            &[("Retry-After", "1"), ("Cache-Control", "no-store")],
-            br#"{"error":"child_starting"}"#,
-        );
-    }
-
-    match decision {
-        RouteDecision::LocalShutdown => {
-            let valid_frame = |frame: &HttpRequestHead| {
-                frame.method == "POST"
-                    && frame.path == "/__ocx_child/shutdown"
-                    && frame.query.is_empty()
-                    && frame.header("origin").is_none()
-                    && frame.header("upgrade").is_none()
-                    && frame.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case("host")).count() == 1
-                    && frame.header("host") == Some(format!("127.0.0.1:{}", shared.listen_port).as_str())
-                    && validate_and_sanitize_request_headers(&frame.headers)
-                        .is_ok_and(|h| h.framing == BodyFraming::ContentLength(0))
-            };
-            let challenge_count = req.headers.iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("x-ocx-child-shutdown-challenge"))
-                .count();
-            let Some(nonce) = req.header("x-ocx-child-shutdown-challenge") else {
-                return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
-            };
-            let StateReadOutcome::Valid(state) = read_child_state(&shared.paths.state_file) else {
-                return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
-            };
-            if !valid_frame(&req) || challenge_count != 1 || !crate::relay_auth::is_valid_hex64(nonce) {
-                return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
-            }
-            let Ok(server_nonce) = random_hex(32) else {
-                return write_json_response(&mut writer, 503, "Service Unavailable", &[], br#"{"error":"unavailable"}"#);
-            };
-            let binding = format!("{nonce}{server_nonce}");
-            let Some(listener_proof) = compute_child_shutdown_proof(&state.shutdown_secret, "listener", &binding) else {
-                return write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#);
-            };
-            let Some(caller_proof) = compute_child_shutdown_proof(&state.shutdown_secret, "caller", &binding) else {
-                return Ok(());
-            };
-            write!(
-                writer,
-                "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nx-ocx-child-shutdown-nonce: {server_nonce}\r\nx-ocx-child-shutdown-proof: {listener_proof}\r\nConnection: keep-alive\r\n\r\n"
-            )?;
-            writer.flush()?;
-            let Ok(next) = read_request_head(&mut reader) else { return Ok(()) };
-            let proof_count = next.headers.iter()
-                .filter(|(k, _)| k.eq_ignore_ascii_case("x-ocx-child-shutdown-proof"))
-                .count();
-            let still_current = match read_child_state(&shared.paths.state_file) {
-                StateReadOutcome::Valid(current) => constant_time_eq(
-                    current.shutdown_secret.as_bytes(),
-                    state.shutdown_secret.as_bytes(),
-                ),
-                _ => false,
-            };
-            if valid_frame(&next)
-                && proof_count == 1
-                && still_current
-                && next.header("x-ocx-child-shutdown-proof")
-                    .is_some_and(|proof| constant_time_eq(proof.as_bytes(), caller_proof.as_bytes()))
-            {
-                let _ = write_json_response(&mut writer, 200, "OK", &[], br#"{"ok":true}"#);
-                shared.signal_shutdown();
-                return Ok(());
-            }
-            write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#)
-        }
-        RouteDecision::LocalHealthz => {
-            let body = serde_json::to_vec(&serde_json::json!({
-                "service": "opencodex",
-                "version": OCX_PROTOCOL_COMPAT_VERSION,
-                "role": "client",
-                "ephemeralChild": true,
-                "uptime": shared.started_instant.elapsed().as_secs_f64(),
-                "pid": std::process::id(),
-                "port": shared.listen_port,
-                "startedAt": shared.started_at_iso,
-                "generationCommitted": committed,
-            }))
-            .unwrap_or_default();
-            write_json_response(&mut writer, 200, "OK", &[], &body)
-        }
-        RouteDecision::LocalReadyz => handle_local_readyz(&mut writer, shared),
-        RouteDecision::Reject403Origin => write_json_response(
-            &mut writer,
-            403,
-            "Forbidden",
-            &[],
-            br#"{"error":{"message":"cross-origin data-plane request blocked","type":"invalid_request_error","code":"origin_rejected"}}"#,
-        ),
-        RouteDecision::Reject426Websocket => {
-            // The link WebSocket is tried only with ocx-child's gate open and the Home's "on" applied for
-            // the current link; otherwise today's 426, with no network I/O.
-            if crate::link_ws_advert::gate_open()
-                && let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file)
-                && let Ok(creds) = shared.load_live_creds()
-                && crate::link_ws_advert::advertised(&creds.link_id)
-            {
-                return crate::link_ws::serve(&mut reader, &mut writer, &req, st.tunnel_port, creds);
-            }
-            crate::link_ws::write_upgrade_required(&mut writer)
-        }
-        RouteDecision::Reject404 => {
-            write_json_response(&mut writer, 404, "Not Found", &[], br#"{"error":"not_found"}"#)
-        }
-        RouteDecision::RelayData { auth } => {
-            relay_request(&mut reader, &mut writer, &req, shared, auth, LINK_RELAY_BODY_MAX_BYTES)
-        }
-        RouteDecision::RelayManagement => relay_request(
-            &mut reader,
-            &mut writer,
-            &req,
-            shared,
-            RelayAuthKind::Bearer,
-            HUB_RELAY_RESPONSE_BODY_MAX_BYTES,
-        ),
-    }
-}
-
-fn handle_local_readyz<W: Write>(
-    writer: &mut W,
-    shared: &SharedServerState,
-) -> std::io::Result<()> {
-    let uptime = shared.started_instant.elapsed().as_secs_f64();
-    let pid = std::process::id();
-    let port = shared.listen_port;
-    let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file) else {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "service": "opencodex",
-            "version": OCX_PROTOCOL_COMPAT_VERSION,
-            "role": "client",
-            "status": "pending",
-            "uptime": uptime,
-            "pid": pid,
-            "port": port,
-            "protocolVersion": 1,
-            "link": { "state": "unavailable", "reason": "link_credential_unavailable" }
-        }))
-        .unwrap_or_default();
-        return write_json_response(
-            writer,
-            503,
-            "Service Unavailable",
-            &[("Retry-After", "1"), ("Cache-Control", "no-store")],
-            &body,
-        );
-    };
-    let Ok(creds) = shared.load_live_creds() else {
-        let body = serde_json::to_vec(&serde_json::json!({
-            "service": "opencodex",
-            "version": OCX_PROTOCOL_COMPAT_VERSION,
-            "role": "client",
-            "status": "pending",
-            "uptime": uptime,
-            "pid": pid,
-            "port": port,
-            "protocolVersion": 1,
-            "link": { "state": "unavailable", "reason": "link_credential_unavailable" }
-        }))
-        .unwrap_or_default();
-        return write_json_response(
-            writer,
-            503,
-            "Service Unavailable",
-            &[("Retry-After", "1"), ("Cache-Control", "no-store")],
-            &body,
-        );
-    };
-    match open_authenticated_upstream(st.tunnel_port, &creds, true) {
-        Ok(up) => {
-            if let Some(gen_val) = &up.connection_generation
-                && let Ok(mut g) = shared.last_generation.lock()
-            {
-                *g = Some(gen_val.clone());
-            }
-            let link_obj = match up.connection_generation {
-                Some(g) => serde_json::json!({ "state": "available", "connectionGeneration": g }),
-                None => serde_json::json!({ "state": "available" }),
-            };
-            let body = serde_json::to_vec(&serde_json::json!({
-                "service": "opencodex",
-                "version": OCX_PROTOCOL_COMPAT_VERSION,
-                "role": "client",
-                "status": "ready",
-                "uptime": uptime,
-                "pid": pid,
-                "port": port,
-                "protocolVersion": 1,
-                "link": link_obj,
-            }))
-            .unwrap_or_default();
-            write_json_response(writer, 200, "OK", &[], &body)
-        }
-        Err(err) => {
-            let reason = match err {
-                UpstreamError::RelayAuthFailed(_) => "link_auth_failed",
-                _ => "home_unreachable",
-            };
-            let body = serde_json::to_vec(&serde_json::json!({
-                "service": "opencodex",
-                "version": OCX_PROTOCOL_COMPAT_VERSION,
-                "role": "client",
-                "status": "pending",
-                "uptime": uptime,
-                "pid": pid,
-                "port": port,
-                "protocolVersion": 1,
-                "link": { "state": "unavailable", "reason": reason }
-            }))
-            .unwrap_or_default();
-            write_json_response(
-                writer,
-                503,
-                "Service Unavailable",
-                &[("Retry-After", "1"), ("Cache-Control", "no-store")],
-                &body,
-            )
-        }
-    }
-}
-
-fn relay_request(
-    client_reader: &mut BufReader<DeadlineStream>,
-    client_writer: &mut TcpStream,
-    req: &HttpRequestHead,
-    shared: &SharedServerState,
-    auth_kind: RelayAuthKind,
-    response_cap_bytes: u64,
-) -> std::io::Result<()> {
-    let validated = match validate_and_sanitize_request_headers(&req.headers) {
-        Ok(v) => v,
-        Err(FramingError::HeadersTooLarge) => {
-            return write_json_response(
-                client_writer,
-                431,
-                "Request Header Fields Too Large",
-                &[],
-                br#"{"error":"link relay request headers too large"}"#,
-            );
-        }
-        Err(_) => {
-            return write_json_response(
-                client_writer,
-                400,
-                "Bad Request",
-                &[],
-                br#"{"error":"link relay request headers refused"}"#,
-            );
-        }
-    };
-
-    let req_body = if req.method == "GET" || req.method == "HEAD" {
-        Vec::new()
-    } else {
-        let _ = client_reader
-            .get_ref()
-            .get_ref()
-            .set_read_timeout(Some(HEADER_AND_SSE_TIMEOUT));
-        match read_bounded_body(client_reader, validated.framing, LINK_RELAY_BODY_MAX_BYTES) {
-            Ok(b) => b,
-            Err(e) if e.to_string().contains("body_too_large") => {
-                return write_json_response(
-                    client_writer,
-                    413,
-                    "Payload Too Large",
-                    &[],
-                    br#"{"error":"link relay request body too large"}"#,
-                );
-            }
-            Err(_) => {
-                return write_json_response(
-                    client_writer,
-                    400,
-                    "Bad Request",
-                    &[],
-                    br#"{"error":"invalid request body"}"#,
-                );
-            }
-        }
-    };
-
-    let StateReadOutcome::Valid(st) = read_child_state(&shared.paths.state_file) else {
-        return write_json_response(
-            client_writer,
-            503,
-            "Service Unavailable",
-            &[],
-            br#"{"error":"link_credential_unavailable"}"#,
-        );
-    };
-    let Ok(creds) = shared.load_live_creds() else {
-        return write_json_response(
-            client_writer,
-            503,
-            "Service Unavailable",
-            &[],
-            br#"{"error":"link_credential_unavailable"}"#,
-        );
-    };
-
-    let req_id = random_hex(16).unwrap_or_else(|_| "00000000000000000000000000000000".to_owned());
-    let mut upstream = match open_authenticated_upstream(st.tunnel_port, &creds, false) {
-        Ok(u) => u,
-        Err(UpstreamError::RelayAuthFailed(_)) => {
-            return write_json_response(
-                client_writer,
-                503,
-                "Service Unavailable",
-                &[
-                    ("Retry-After", "1"),
-                    ("x-opencodex-link-request-id", &req_id),
-                ],
-                br#"{"error":"link relay authentication failed","code":"link_relay_auth_failed"}"#,
-            );
-        }
-        Err(_) => {
-            return write_json_response(
-                client_writer,
-                503,
-                "Service Unavailable",
-                &[
-                    ("Retry-After", "1"),
-                    ("x-opencodex-link-request-id", &req_id),
-                ],
-                br#"{"error":"Home is unreachable over Remote Link","code":"home_unreachable","message":"Home is unreachable over Remote Link"}"#,
-            );
-        }
-    };
-
-    if let Some(gen_val) = &upstream.connection_generation
-        && let Ok(mut g) = shared.last_generation.lock()
-    {
-        *g = Some(gen_val.clone());
-    }
-
-    let _ = upstream
-        .writer
-        .set_read_timeout(Some(HEADER_AND_SSE_TIMEOUT));
-    let _ = upstream
-        .writer
-        .set_write_timeout(Some(HEADER_AND_SSE_TIMEOUT));
-
-    if std::str::from_utf8(creds.raw_token.as_slice()).is_err() {
-        return write_json_response(
-            client_writer,
-            503,
-            "Service Unavailable",
-            &[],
-            br#"{"error":"link_credential_unavailable"}"#,
-        );
-    }
-
-    let before = format!(
-        "{} {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: identity\r\nConnection: close\r\n{LINK_RELAY_SESSION_HEADER}: {}\r\n",
-        req.method, req.target, st.tunnel_port, upstream.nonce
-    );
-    let mut after = String::new();
-    for (k, v) in &validated.sanitized {
-        if k.eq_ignore_ascii_case("accept-encoding") {
-            continue;
-        }
-        after.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if req.method != "GET" && req.method != "HEAD" {
-        after.push_str(&format!("Content-Length: {}\r\n", req_body.len()));
-    }
-    after.push_str("\r\n");
-    let out_head = token_request_head(&before, auth_kind, creds.raw_token.as_slice(), &after);
-
-    if upstream.writer.write_all(out_head.as_slice()).is_err()
-        || (!req_body.is_empty() && upstream.writer.write_all(&req_body).is_err())
-        || upstream.writer.flush().is_err()
-    {
-        return write_json_response(
-            client_writer,
-            503,
-            "Service Unavailable",
-            &[
-                ("Retry-After", "1"),
-                ("x-opencodex-link-request-id", &req_id),
-            ],
-            br#"{"error":"Home is unreachable over Remote Link","code":"home_unreachable","message":"Home is unreachable over Remote Link"}"#,
-        );
-    }
-
-    let resp_head = match read_response_head(&mut upstream.reader) {
-        Ok(h) => h,
-        Err(FramingError::HeadersTooLarge) => {
-            return write_json_response(
-                client_writer,
-                502,
-                "Bad Gateway",
-                &[],
-                br#"{"error":"link relay response headers too large"}"#,
-            );
-        }
-        Err(_) => {
-            return write_json_response(
-                client_writer,
-                503,
-                "Service Unavailable",
-                &[
-                    ("Retry-After", "1"),
-                    ("x-opencodex-link-request-id", &req_id),
-                ],
-                br#"{"error":"Home is unreachable over Remote Link","code":"home_unreachable","message":"Home is unreachable over Remote Link"}"#,
-            );
-        }
-    };
-
-    let Ok(up_framing) = response_framing(resp_head.status, &req.method, &resp_head.headers) else {
-        return write_json_response(
-            client_writer,
-            502,
-            "Bad Gateway",
-            &[],
-            br#"{"error":"invalid upstream framing"}"#,
-        );
-    };
-
-    let is_sse = is_sse_headers(&resp_head.headers);
-    if !is_sse
-        && let BodyFraming::ContentLength(len) = up_framing
-        && len > response_cap_bytes
-    {
-        return write_json_response(
-            client_writer,
-            502,
-            "Bad Gateway",
-            &[],
-            br#"{"error":"link relay response body too large"}"#,
-        );
-    }
-
-    let sanitized_resp = sanitize_response_headers(&resp_head.headers);
-    let reason = if resp_head.reason.is_empty() {
-        "OK"
-    } else {
-        resp_head.reason.as_str()
-    };
-
-    if req.method == "HEAD"
-        || (100..200).contains(&resp_head.status)
-        || resp_head.status == 204
-        || resp_head.status == 304
-    {
-        write!(client_writer, "HTTP/1.1 {} {reason}\r\n", resp_head.status)?;
-        for (k, v) in &sanitized_resp {
-            write!(client_writer, "{k}: {v}\r\n")?;
-        }
-        write!(client_writer, "Connection: close\r\n\r\n")?;
-        return client_writer.flush();
-    }
-
-    write!(client_writer, "HTTP/1.1 {} {reason}\r\n", resp_head.status)?;
-    for (k, v) in &sanitized_resp {
-        write!(client_writer, "{k}: {v}\r\n")?;
-    }
-    write!(
-        client_writer,
-        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-    )?;
-    client_writer.flush()?;
-
-    let cap = if is_sse {
-        None
-    } else {
-        Some(response_cap_bytes)
-    };
-    let _ = stream_upstream_to_chunked_client(&mut upstream.reader, client_writer, up_framing, cap);
-    Ok(())
-}
+#[cfg(test)]
+mod listener_tests;
 
 #[cfg(test)]
 mod worker_permit_tests {

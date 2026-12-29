@@ -1,23 +1,15 @@
-/**
- * Core-owned slot for JEV advisory quota evidence.
- *
- * Credential stores and quota producers sit on every install's core path, while advisory quota
- * evidence is an opt-in JEV feature (`decisionQuotaSignals: true` on a JEV combo). Producers call
- * these helpers, never the decision snapshot. With no registered sink every helper returns
- * immediately: nothing is projected, hashed, retained or published. The JEV activation owner
- * (`src/combos/jev-quota-activation.ts`) registers a sink only while a live config enables
- * signals, so the snapshot is imported by that owner alone.
- *
- * Calls are synchronous and never throw: advisory evidence must not alter a store load, a persist
- * or a quota update. Same pattern as `src/lib/optional-shutdown-hooks.ts`.
- */
-import type { DecisionQuotaWindow } from "../providers/quota-decision-snapshot";
+import type { DecisionQuotaAccount, DecisionQuotaWindow } from "../providers/quota-decision-snapshot";
 import type { OcxProviderConfig } from "../types";
 import type { AuthStore } from "../oauth/store";
 import type { CodexAccountCredentialRecord } from "../types";
 
 export type DecisionPoolRead = readonly { id: string; usable: boolean; windows?: readonly DecisionQuotaWindow[] }[];
-export interface MainDecisionRow { generation: number; usable: boolean }
+export interface MainDecisionRow {
+  generation: number;
+  usable: boolean;
+  /** One-way digest naming the observed main account; stable across credential refresh. Pacing history is bound to it. */
+  lineage?: string;
+}
 /** Opaque, process-local producer receipt; only the active snapshot can validate it. */
 export interface AntigravityQuotaReceipt { readonly kind: "antigravity" }
 export interface AntigravityQuotaObservation { name: string; provider: OcxProviderConfig; receipt: AntigravityQuotaReceipt; windows: readonly DecisionQuotaWindow[] }
@@ -36,6 +28,7 @@ export interface DecisionQuotaSink {
   mainRosterChanged(row: MainDecisionRow | undefined): void;
   readKeyQuota(name: string, provider: OcxProviderConfig): readonly DecisionQuotaWindow[] | undefined;
   readPool(provider: string): DecisionPoolRead | undefined;
+  readPoolRoster(provider: string): readonly DecisionQuotaAccount[] | undefined;
   captureAntigravityReceipt(name: string, provider: OcxProviderConfig, id: string, generation: string): AntigravityQuotaReceipt | undefined;
   replaceCollectedQuotas(keys: readonly DecisionKeyObservation[], oauth: readonly AntigravityQuotaObservation[]): void;
 }
@@ -48,7 +41,6 @@ export function registerDecisionQuotaSink(next: DecisionQuotaSink): () => void {
   return () => { if (sink === next) sink = undefined; };
 }
 
-/** Whether any sink is registered; producers may use it to skip building evidence. */
 export function decisionQuotaSinkActive(): boolean { return sink !== undefined; }
 
 function forward(call: (active: DecisionQuotaSink) => void): void {
@@ -77,6 +69,7 @@ export function notifyCodexStoreLoaded(store: Readonly<Record<string, CodexAccou
 export function notifyMainRosterChanged(row: () => MainDecisionRow | undefined): void { forward(s => s.mainRosterChanged(row())); }
 export function readLoadedDecisionKeyQuota(name: string, provider: OcxProviderConfig): readonly DecisionQuotaWindow[] | undefined { return read(s => s.readKeyQuota(name, provider)); }
 export function readLoadedDecisionQuotaPool(provider: string): DecisionPoolRead | undefined { return read(s => s.readPool(provider)); }
+export function readLoadedDecisionQuotaRoster(provider: string): readonly DecisionQuotaAccount[] | undefined { return read(s => s.readPoolRoster(provider)); }
 /** Capture from the producer's already-loaded credential, never from a decision read. */
 export function captureAntigravityQuotaReceipt(name: string, provider: OcxProviderConfig, id: string, generation: string): AntigravityQuotaReceipt | undefined { return read(s => s.captureAntigravityReceipt(name, provider, id, generation)); }
 /** Accepted collector atomically replaces its key/instance evidence set. */

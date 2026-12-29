@@ -9,12 +9,14 @@
  * Design of record: devlog/_fin/260802_client_toggle_api/021 §1.
  */
 import { agentConfigPath, agentHomeDir } from "../clients/config-export/agent-clients";
+import { githubCopilotAppConfigPath } from "../clients/config-export/github-copilot-app";
 import { homedir } from "node:os";
 import { gentleShellPaths } from "../clients/gentle-shell-path";
 import { assertDroidSettingsUnambiguous } from "./droid-settings";
 import { readPath } from "./merge";
 import type { OwnershipRecord } from "./ownership";
 import type { IntegrationIO } from "./config-io";
+import type { TargetFormat } from "./serialize";
 import { dirname, join } from "node:path";
 import { ClientPathError } from "../clients/client-path";
 import {
@@ -23,6 +25,8 @@ import {
   qoderHomeDir,
   t3codeConfigPath,
   t3codeHomeDir,
+  githubCopilotConfigPath,
+  githubCopilotHomeDir,
   clineConfigPath,
   clineSettingsDir,
   droidConfigPath,
@@ -76,6 +80,7 @@ import {
   type ExportClientId,
   type DroidModelEntry,
   type ExportContext,
+  geminiCliEnvPath,
 } from "../clients/config-export";
 
 /**
@@ -146,10 +151,12 @@ export interface IntegrationClientSpec {
   };
   /** Patch only this block-map YAML leaf; never re-render the shared file. */
   sourcePreservingYaml?: { path: readonly string[] };
-  /** Replace only the owned TOML tables; never re-render the shared file (#9152). */
-  sourcePreservingToml?: true;
-  /** Coordinate the complete mutation through a sibling config lock. */
-  writerLock?: { suffix: ".lock" };
+  /** Change only the owned entries in the text of the file; never re-render it (source-patch.ts, #9152). */
+  sourcePreserving?: true;
+  /** What the config file holds, where that is not the format of the export. */
+  targetFormat?: TargetFormat;
+  /** Undo never creates this client's home: a restore into a missing one is refused. */
+  restoreRequiresHome?: true;
   /**
    * Derive the config path AND the detect directory from one resolution, for a
    * client whose paths depend on mutable state rather than only env and home.
@@ -304,6 +311,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     // file lives and wrong for a writer that a test must be able to redirect.
     configPath: (env = process.env, home = homedir()) => opencodeGlobalConfigPath(env, home),
     detectDir: (env = process.env, home = homedir()) => join(xdgConfigHome(env, home), "opencode"),
+    sourcePreserving: true,
   },
   pi: {
     id: "pi",
@@ -336,6 +344,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     id: "openclaw",
     configPath: (env = process.env, home = homedir()) => openclawConfigPath(env, home),
     detectDir: (env = process.env, home = homedir()) => openclawHomeDir(env, home),
+    sourcePreserving: true,
   },
   kimi: {
     id: "kimi",
@@ -344,7 +353,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     // Kimi reads credentials only from config.toml — it never consults the
     // environment — so there is no way to point it at a remote bind without
     // serializing the user's key.
-    sourcePreservingToml: true,
+    sourcePreserving: true,
   },
   gajae: {
     id: "gajae",
@@ -356,7 +365,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     configPath: (env = process.env, home = homedir()) => dshConfigPath(env, home),
     detectDir: (env = process.env, home = homedir()) => dshHomeDir(env, home),
     sourcePreservingYaml: { path: ["llm-pi-ai", "providers", "opencodex"] },
-    writerLock: { suffix: ".lock" },
+    restoreRequiresHome: true,
     /*
      * DSH 0.1.7+ imports `settings.yaml` once into the first profile that boots
      * and renames it; what it reads afterwards is the Desktop profile's patch.
@@ -384,7 +393,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     id: "mcode",
     configPath: (env = process.env, home = homedir()) => mcodeConfigPath(env, home),
     detectDir: (env = process.env, home = homedir()) => mcodeHomeDir(env, home),
-    writerLock: { suffix: ".lock" },
+    restoreRequiresHome: true,
   },
   zcode: {
     id: "zcode",
@@ -422,7 +431,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     id: "commandcode",
     configPath: (env = process.env, home = homedir()) => commandCodeConfigPath(env, home),
     detectDir: (env = process.env, home = homedir()) => commandCodeHomeDir(env, home),
-    writerLock: { suffix: ".lock" },
+    restoreRequiresHome: true,
   },
   prime: {
     id: "prime",
@@ -487,7 +496,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
      * that will never read it. Prime's agent directory and Aside's account
      * directory are the same shape; Pi's parent-directory check is the odd one.
      *
-     * No `sourcePreservingYaml` (JSON), no `writerLock` (single writer), and no
+     * No `sourcePreservingYaml` (JSON) and no
      * `resolvePaths` -- unlike Aside, both omo paths are a pure function of env
      * and home, so reading them in sequence cannot straddle a state change.
      */
@@ -497,7 +506,7 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     id: "cline",
     configPath: (env = process.env, home = homedir()) => clineConfigPath(env, home),
     detectDir: (env = process.env, home = homedir()) => clineSettingsDir(env, home),
-    writerLock: { suffix: ".lock" },
+    restoreRequiresHome: true,
   },
   kilo: {
     id: "kilo",
@@ -529,6 +538,30 @@ export const INTEGRATION_CLIENTS: Record<IntegrationClientId, IntegrationClientS
     // The state directory, not `~/.t3`: the server creates `userdata` on its first start,
     // while `~/.t3` alone can be left behind by the installer's `bin`.
     detectDir: (env = process.env, home = homedir()) => join(t3codeHomeDir(env, home), "userdata"),
+  },
+  "github-copilot-app": {
+    id: "github-copilot-app",
+    configPath: (_env, home) => githubCopilotAppConfigPath(home),
+    detectDir: (_env, home) => dirname(githubCopilotAppConfigPath(home)),
+  },
+  "github-copilot": {
+    id: "github-copilot",
+    configPath: (env = process.env, home = homedir()) => githubCopilotConfigPath(env, home),
+    /*
+     * The config directory, not the providers file: the CLI creates `~/.copilot`
+     * on its first run, which is the install signal. `COPILOT_PROVIDERS_CONFIG`
+     * relocates only the file, so detection stays on the directory.
+     */
+    detectDir: (env = process.env, home = homedir()) => githubCopilotHomeDir(env, home),
+  },
+  "gemini-cli": {
+    id: "gemini-cli",
+    // The file with the endpoint. The sign-in mode is in settings.json beside it (gemini-cli-io.ts).
+    configPath: (env = process.env, home = homedir()) => geminiCliEnvPath(env, home),
+    // Gemini CLI creates "tmp" on its first run. Antigravity keeps its own files in ~/.gemini, so that says nothing.
+    detectDir: (env = process.env, home = homedir()) => join(dirname(geminiCliEnvPath(env, home)), "tmp"),
+    sourcePreserving: true,
+    targetFormat: "dotenv+json",
   },
 };
 

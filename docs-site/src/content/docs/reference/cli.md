@@ -92,6 +92,8 @@ the tested runtime and `not_sent`/`queued`/`unknown` receipts. Without `--host`,
 
 ### `ocx provider`
 
+Run `ocx provider daybreak-models` to list concrete models confirmed for Daybreak Blue on eligible Codex login accounts. Add `--json` to read the model IDs from the running proxy as `{"models":[...]}`.
+
 `ocx provider`, `ocx help provider`, `ocx provider help`, `ocx provider --help`, and
 `ocx provider -h` show the same provider help, with command syntax, examples, preset/custom
 guidance, and declared topic pointers. Successful help prints to standard output and exits 0.
@@ -237,7 +239,7 @@ Many management commands share these mappings; other CLI families retain their o
 | Code | Cause |
 |---|---|
 | 0 | success |
-| 2 | local usage refusal in management handlers; also unsupported `doctor --json` |
+| 2 | local usage refusal in management handlers and in every `ocx account` subcommand; also unsupported `doctor --json` |
 | 64 | invalid arguments to `capabilities`, `ready`, or `resolve`, before their discovery/request work |
 | 4 | HTTP 404 — the named account, provider, key, or route does not exist |
 | 5 | HTTP 409 — conflict; a lock is held or state changed underneath |
@@ -269,8 +271,18 @@ identifies whether it inspects local settings or the running service. A read-onl
 command can still check a connection. Live catalogue reads can fetch upstream and
 reconcile discovery state; use the local view or recorded arrivals for passive inspection.
 
-Read the corresponding chapter in the repository's `skills/ocx/references/01_management_surface.md`
-or one of the public command-family pages above. Full `ocx help --all` is an
+Read the official operating skill directly from the installed CLI, without a checkout or running proxy:
+
+```bash
+ocx skills list
+ocx skills get ocx
+ocx skills get ocx --references
+ocx skills get ocx --reference 03_recipes
+```
+
+Add `--json` for structured output. These commands read the guide and references bundled with the
+CLI version that handles the command (including Desktop when it owns the terminal command).
+They do not register a skill in an agent harness. Full `ocx help --all` is an
 escape to the top-level reference. A broad machine inventory is optional:
 
 ```bash
@@ -367,3 +379,5 @@ Local `ocx provider add` validates the full candidate config before saving. A va
 `ocx logs --model` accepts either a bare model ID or the full `provider/model` label printed in human rows, including models whose bare IDs contain slashes. Failover attempts are matched as complete destinations. Filtering occurs before `--limit`, and `--follow` uses the same server filter. An empty filtered human result says no log entry matched; `--json` and `--jsonl` keep their machine-readable output.
 
 `ocx hub disable [--revoke-clients --client-key <id> ...] [--json]` returns a hub to standalone in one validated config write. Client key revocation requires explicit IDs because key names do not prove origin. See [Return a hub to standalone](/guides/remote-hub/#return-a-hub-to-standalone).
+
+For Windows update permissions, unattended service repair and PATH warnings, see [update troubleshooting](/troubleshooting/update-failed/).

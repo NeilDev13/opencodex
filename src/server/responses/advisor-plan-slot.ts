@@ -7,6 +7,9 @@ export interface AdvisorPlanInput {
   config: OcxConfig;
   workerIdentity: string;
   workerModelId: string;
+  /** Route provider name; lets the Advisor recognize a "provider/model" reference to the worker. */
+  workerProviderName?: string;
+  callerPrincipal?: string;
   /** Immutable scope captured from the request that is paying for this sidecar. */
   admissionScope?: AdmissionModelScope;
   admissionPolicy?: import("../../types/admission-policy").CapturedAdmissionPolicy;
@@ -19,8 +22,9 @@ export interface RegisteredAdvisorPlan {
   formatUnavailable?: AdvisorPlan["formatUnavailable"];
   injectWorkerNotice?(parsed: OcxParsedRequest, toolName?: string): boolean;
   hasExternalMcpTool?(parsed: OcxParsedRequest): boolean;
+  coolingDown?(parsed: OcxParsedRequest): boolean;
   preflightInject(parsed: OcxParsedRequest): Promise<boolean>;
-  attachGuard(parsed: OcxParsedRequest): void;
+  attachGuard(parsed: OcxParsedRequest, syntheticAvailable?: boolean): void;
 }
 
 type AdvisorPlanFactory = (input: AdvisorPlanInput) => Promise<RegisteredAdvisorPlan | null>;
@@ -61,7 +65,6 @@ export function advisorPlanRootConfig<T extends AdvisorLinkedConfig>(config: T):
   return views.get(config) ?? config;
 }
 
-/** Create the plan from the factory registered for this config, or for the live config it was linked to. */
 export function createRegisteredAdvisorPlan(input: AdvisorPlanInput): Promise<RegisteredAdvisorPlan | null> | null {
   const live = views.get(input.config);
   return (factories.get(input.config) ?? (live && factories.get(live)))?.(input) ?? null;

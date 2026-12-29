@@ -1,11 +1,12 @@
 import { describe, expect, test } from "bun:test";
+import { calculateCacheHitRate as extractedCacheHitRate } from "../../src/usage/entry-cost";
 import {
   classifyCacheTelemetryProvenance,
   normalizeRequestSpend,
   normalizeUsageEntryForTest,
   type PersistedUsageEntry,
 } from "../../src/usage/log";
-import { cacheObservationFromUsage, summarizeUsage } from "../../src/usage/summary";
+import { cacheObservationFromUsage, calculateCacheHitRate, summarizeUsage } from "../../src/usage/summary";
 
 const NOW = Date.UTC(2026, 8, 14, 12, 0, 0);
 
@@ -29,7 +30,6 @@ describe("cache telemetry provenance", () => {
     // A positive reading is a measurement whatever carried it.
     expect(classifyCacheTelemetryProvenance({ ...zeroDetail, cacheReadInputTokens: 5 }, { wireParsed: true }))
       .toBe("observed");
-    // No detail at all is not a zero.
     expect(classifyCacheTelemetryProvenance({ inputTokens: 1000, outputTokens: 10 })).toBe("unknown");
     expect(classifyCacheTelemetryProvenance(undefined)).toBe("unknown");
   });
@@ -39,7 +39,6 @@ describe("cache telemetry provenance", () => {
       .toBe("observed");
     expect(cacheObservationFromUsage({ inputTokens: 10, outputTokens: 1 }, undefined).provenance).toBe("unknown");
     expect(cacheObservationFromUsage(undefined, undefined).provenance).toBe("unknown");
-    // A stored label cannot invent a denominator the row has no fields for.
     expect(cacheObservationFromUsage({ inputTokens: 10, outputTokens: 1 }, "observed").provenance).toBe("unknown");
   });
 });
@@ -189,4 +188,14 @@ describe("usage summary spend and cache provenance", () => {
     expect(opus?.cacheHitRate).toBeNull();
     expect(opus?.cacheObservedInputTokens).toBe(0);
   });
+});
+
+test("the summary cache rate uses the extracted calculator without inventing data", () => {
+  expect(calculateCacheHitRate).toBe(extractedCacheHitRate);
+  expect(calculateCacheHitRate(false, 100, 30)).toBeNull();
+  expect(calculateCacheHitRate(true, 0, 30)).toBeNull();
+  expect(calculateCacheHitRate(true, 100, 0)).toBe(0);
+  expect(calculateCacheHitRate(true, 100, 30)).toBeCloseTo(0.3);
+  expect(calculateCacheHitRate(true, 100, 120)).toBe(1);
+  expect(calculateCacheHitRate(true, 100, -1)).toBe(0);
 });

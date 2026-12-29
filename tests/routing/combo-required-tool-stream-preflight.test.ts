@@ -39,7 +39,6 @@ describe("mandatory-tool reasoning hold deadline", () => {
       expect(result).toBeUndefined();
       jest.advanceTimersByTime(1);
       await flush();
-      // One second from the first held reasoning frame, never reset by trickling frames.
       expect(result?.kind).toBe("accepted");
       const reader = result!.response.body!.getReader();
       for (let i = 0; i < copies; i++) expect((await reader.read()).value).toEqual(reasoning);
@@ -131,6 +130,42 @@ describe("mandatory native tool preflight commitment", () => {
     const result = await preflight([reasoning, frame({ type: "response.reasoning_text.delta", delta: "x".repeat(MAX_CLIENT_SSE_FRAME_BYTES) }), frame(requiredFailure)]);
     expect(result.kind).toBe("accepted");
     expect(await result.response.text()).toContain("required_tool_contract_unsatisfied");
+  });
+  test("minimal JSON keepalive exempts required-tool replayUnsafe only when SSE event name is absent or keepalive (#9927)", () => {
+    const rawBody = {
+      tools: [{ type: "function", name: "bash", parameters: { type: "object" } }],
+      tool_choice: "required",
+    };
+    const emptyCompleted = `event: response.completed\ndata: ${JSON.stringify({
+      type: "response.completed",
+      response: { status: "completed", output: [] },
+    })}`;
+    const cases = [
+      { label: "named keepalive", block: `event: keepalive\ndata: ${JSON.stringify({ type: "keepalive" })}`, expectNonRetryable: false },
+      { label: "unnamed keepalive", block: `data: ${JSON.stringify({ type: "keepalive" })}`, expectNonRetryable: false },
+      { label: "mismatched SSE event name", block: `event: other\ndata: ${JSON.stringify({ type: "keepalive" })}`, expectNonRetryable: true },
+      { label: "extra payload field", block: `event: keepalive\ndata: ${JSON.stringify({ type: "keepalive", extra: true })}`, expectNonRetryable: true },
+    ] as const;
+
+    for (const { block, expectNonRetryable } of cases) {
+      // 1. blockRewrite path
+      const rewriteGuard = createComboRequiredToolStreamGuard(rawBody, new Set())!;
+      rewriteGuard.blockRewrite(block);
+      const [rewritten] = rewriteGuard.blockRewrite(emptyCompleted);
+      expect(rewritten).toContain("required_tool_contract_unsatisfied");
+      if (expectNonRetryable) expect(rewritten).toContain('"retryable":false');
+      else expect(rewritten).not.toContain('"retryable":false');
+
+      // 2. inspectorFactory path
+      const seen: unknown[] = [];
+      const inspectGuard = createComboRequiredToolStreamGuard(rawBody, new Set())!;
+      const inspector = inspectGuard.inspectorFactory({ onParsedPayload: payload => seen.push(payload) });
+      inspector.feed(new TextEncoder().encode(`${block}\n\n${emptyCompleted}\n\n`));
+      inspector.finish();
+      const terminal = seen[seen.length - 1] as { response?: { error?: { code?: string; retryable?: boolean } } };
+      expect(terminal?.response?.error?.code).toBe("required_tool_contract_unsatisfied");
+      expect(terminal?.response?.error?.retryable).toBe(expectNonRetryable ? false : undefined);
+    }
   });
   test("cancelling a pending read settles without a replacement verdict", async () => {
     let cancelled = 0;

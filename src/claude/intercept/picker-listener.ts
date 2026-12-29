@@ -21,7 +21,7 @@ import type { Duplex } from "node:stream";
 import { clientHelloOffersH2 } from "./client-hello";
 import type { PemKeyPair } from "./local-ca";
 import {
-  BOOTSTRAP_MAX_ENCODED_BYTES, isPickerBootstrapRequest, narrowBootstrapAcceptEncoding,
+  BOOTSTRAP_MAX_ENCODED_BYTES, narrowBootstrapAcceptEncoding, pickerCatalogRequestKind,
   rewriteBootstrapBody, rewrittenHeaders,
 } from "./picker-bootstrap";
 import type { PickerModelEntry } from "./picker-bootstrap";
@@ -78,10 +78,6 @@ type RelayResponse = ServerResponse | Http2ServerResponse;
 const METHOD_TOKEN = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+$/;
 const ORIGIN_FORM_TARGET = /^\/[\x21-\x7e]*$/;
 
-/**
- * HTTP/2 carries method and path as header values, which Bun accepts more loosely than an
- * HTTP/1.1 request line can express. Only a method token and an origin-form target relay.
- */
 export function isRelayableH2Target(method: string | undefined, path: string | undefined): boolean {
   return method !== undefined && path !== undefined && METHOD_TOKEN.test(method) && ORIGIN_FORM_TARGET.test(path);
 }
@@ -228,10 +224,6 @@ export async function startPickerListener(options: PickerListenerOptions): Promi
         }
       }
     };
-    // An HTTP/1.1 reply sent while the upload is unfinished advertises Connection: close. Bun 1.4.3
-    // ends such a response with socket.destroySoon() before our finish listeners run, which resets
-    // the splice before the reply reaches the client; keep it a graceful FIN that discards input.
-    // Only that closing socket is changed, and destroy() stays available for errors and shutdown.
     const closesUnfinishedUpload = () => !h2 && uploading && !req.complete;
     const keepClosingReplyIntact = () => {
       const socket = req.socket;
@@ -255,8 +247,9 @@ export async function startPickerListener(options: PickerListenerOptions): Promi
     let pathname: string;
     // A target like "//[" reads as an authority and throws; refuse it like any unrelayable target.
     try { pathname = new URL(req.url ?? "/", "https://claude.ai").pathname; } catch { refuse(400); return; }
-    const bootstrap = isPickerBootstrapRequest(method, pathname);
-    const category = bootstrap ? "bootstrap" : "other";
+    const catalogKind = pickerCatalogRequestKind(method, pathname);
+    const rewritable = catalogKind !== null;
+    const category = catalogKind ?? "other";
     let logged = false;
     const log = (status: number) => {
       if (!logged) options.log?.(`picker ${method} ${category} ${status}`);
@@ -274,9 +267,9 @@ export async function startPickerListener(options: PickerListenerOptions): Promi
         res.end(); log(502);
       }
     };
-    const omit = bootstrap ? new Set(["accept-encoding"]) : new Set<string>();
+    const omit = rewritable ? new Set(["accept-encoding"]) : new Set<string>();
     const headers = upstreamRequestHeaders(req, omit);
-    if (bootstrap) headers.push("Accept-Encoding", narrowBootstrapAcceptEncoding());
+    if (rewritable) headers.push("Accept-Encoding", narrowBootstrapAcceptEncoding());
     let upReq: ReturnType<typeof httpsRequest>;
     let upstreamResponded = false;
     try {
@@ -303,7 +296,7 @@ export async function startPickerListener(options: PickerListenerOptions): Promi
           log(status);
         };
         upRes.on("error", fail);
-        if (!bootstrap || status !== 200 || !hasJsonContentType(upRes.rawHeaders)) {
+        if (!rewritable || status !== 200 || !hasJsonContentType(upRes.rawHeaders)) {
           sendHead(originalHeaders);
           upRes.pipe(res);
           return;
@@ -334,7 +327,7 @@ export async function startPickerListener(options: PickerListenerOptions): Promi
             outcome = result.kind === "rewritten" ? `rewritten(+${result.added})` : `unchanged:${result.reason}`;
           });
           sendHead(rewritten === null ? originalHeaders : rewrittenHeaders(originalHeaders, rewritten.length));
-          options.log?.(`picker ${method} bootstrap ${outcome}`);
+          options.log?.(`picker ${method} ${category} ${outcome}`);
           res.end(rewritten ?? original);
         });
       });
@@ -533,7 +526,6 @@ export async function startPickerListener(options: PickerListenerOptions): Promi
       inner.once("connect", () => {
         inner.setNoDelay(true);
         client.setNoDelay(true);
-        // Every byte read during the peek (ClientHello and anything coalesced after it), once.
         inner.write(head);
         client.pipe(inner);
         inner.pipe(client);

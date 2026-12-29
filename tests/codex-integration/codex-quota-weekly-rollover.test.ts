@@ -3,7 +3,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { captureMainQuotaWriter, clearMainAccountInfoCache, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
-import { isMainAccountHardLocked } from "../../src/codex/main-account-hard-lock";
+import { getMainAccountHardLockStatus, isMainAccountHardLocked } from "../../src/codex/main-account-hard-lock";
 import { clearAccountQuota, flushQuotaObservationsForTests, getAccountQuota, getMainPolicyQuota, setAccountQuotaFromParsed, updateAccountQuota, type StoredAccountQuota } from "../../src/codex/quota";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 
@@ -24,8 +24,8 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
  * The fix is deliberately asymmetric, and these tests pin both halves:
  * - Display path: a reading whose window is over is dropped, so the bar and the routing decision
  *   return to "unknown" — the state that invites a fresh measurement.
- * - Policy path: untouched. Releasing a hard lock must remain an explicit observation, never a
- *   side effect of a clock advancing (see `main-account-hard-lock-policy`).
+ * - Policy path: evidence remains stored, while an elapsed reset makes its judgement unknown
+ *   and requests a fresh measurement.
  */
 
 const ACCOUNT = "__main__";
@@ -69,7 +69,6 @@ afterEach(async () => {
 
 describe("weekly window rollover", () => {
   test("a credits-only observation after the weekly reset drops the stale percentage", () => {
-    // Previous window: 98% used, reset already in the past.
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 98, weeklyResetAt: secondsFromNow(-3600) });
     expect(getAccountQuota(ACCOUNT)?.weeklyPercent).toBe(98);
 
@@ -85,7 +84,6 @@ describe("weekly window rollover", () => {
   test("a still-live weekly window keeps carrying its percentage forward", () => {
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 98, weeklyResetAt: secondsFromNow(3600) });
 
-    // Same window, credits-only refresh: the known reading is still valid evidence.
     setAccountQuotaFromParsed(ACCOUNT, creditsOnly);
 
     expect(getAccountQuota(ACCOUNT)?.weeklyPercent).toBe(98);
@@ -125,27 +123,38 @@ describe("weekly window rollover", () => {
     expect(getAccountQuota(ACCOUNT)?.shortPercent).toBe(12);
   });
 
-  test("the policy snapshot never expires a weekly reading on its own", () => {
+  test("the policy snapshot retains an expired reading while its window requests recheck", () => {
     // Same expired-deadline input, but published as policy evidence for the hard lock.
     observePolicy({ weeklyPercent: 99, weeklyResetAt: secondsFromNow(-3600) });
 
-    // "A predicted reset is not recovery evidence" (#hard-lock contract): the clock passing is
-    // not an observation, so the blocking tuple must survive verbatim...
-    expect(getMainPolicyQuota()?.weeklyPercent).toBe(99);
+    const retained = getMainPolicyQuota();
+    expect(retained?.weeklyPercent).toBe(99);
+    expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true })).toMatchObject({
+      state: "unknown", recheck: true, windows: [{ kind: "long", state: "reset-passed", percent: 99 }],
+    });
+    expect(getMainPolicyQuota()).toEqual(retained);
 
-    // ...and an observation that only moves the deadline is not a recovery either.
+    // A reset-only observation does not replace the stored usage tuple.
     observePolicy({ weeklyResetAt: secondsFromNow(1200) });
-    expect(getMainPolicyQuota()?.weeklyPercent).toBe(99);
+    expect(getMainPolicyQuota()).toEqual({ ...retained, updatedAt: expect.any(Number) });
+    expect(isMainAccountHardLocked({ codexMainAccountHardLock: true })).toBe(false);
+  });
+
+  test("a reset-only observation cannot release a live blocking reading", () => {
+    observePolicy({ weeklyPercent: 99, weeklyResetAt: secondsFromNow(3600) });
+    const retained = getMainPolicyQuota();
+    observePolicy({ weeklyResetAt: secondsFromNow(7200) });
+    expect(getMainPolicyQuota()).toEqual({ ...retained, updatedAt: expect.any(Number) });
     expect(isMainAccountHardLocked({ codexMainAccountHardLock: true })).toBe(true);
   });
 
-  test("a credits-only refresh never expires a blocking policy reading", () => {
-    // Policy evidence for the hard lock must only change through an explicit lower observation:
-    // a credits-only refresh after the weekly deadline has passed is not one.
+  test("a credits-only refresh retains an expired policy reading for recheck", () => {
     observePolicy({ weeklyPercent: 99, weeklyResetAt: secondsFromNow(-3600) });
     observePolicy(creditsOnly);
     expect(getMainPolicyQuota()?.weeklyPercent).toBe(99);
-    expect(isMainAccountHardLocked({ codexMainAccountHardLock: true })).toBe(true);
+    expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true })).toMatchObject({
+      state: "unknown", recheck: true, windows: [{ kind: "long", state: "reset-passed", percent: 99 }],
+    });
   });
 
   test("a redeemed ticket on a credits-only refresh does not release the policy block", () => {
@@ -157,7 +166,7 @@ describe("weekly window rollover", () => {
 
   test("a genuinely lower weekly observation still releases the policy block", () => {
     // The escape hatch has to stay real, otherwise the guard would be a permanent trap.
-    observePolicy({ weeklyPercent: 99, weeklyResetAt: secondsFromNow(-3600) });
+    observePolicy({ weeklyPercent: 99, weeklyResetAt: secondsFromNow(3600) });
     expect(isMainAccountHardLocked({ codexMainAccountHardLock: true })).toBe(true);
 
     observePolicy({ weeklyPercent: 4, weeklyResetAt: secondsFromNow(604_800) });
@@ -175,7 +184,6 @@ describe("weekly window rollover", () => {
  */
 describe("redeemed reset ticket", () => {
   test("a redeemed ticket retires the pre-redemption percentage", () => {
-    // One ticket available, window still live, 98% used.
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 98, weeklyResetAt: secondsFromNow(7200), resetCredits: 1 });
 
     // The user redeems it elsewhere. The next observation may carry only credits plus the new
@@ -188,7 +196,6 @@ describe("redeemed reset ticket", () => {
   });
 
   test("a granted ticket says nothing about usage and keeps the reading", () => {
-    // Upstream periodically tops tickets up. That is not evidence the window emptied.
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 98, weeklyResetAt: secondsFromNow(7200), resetCredits: 0 });
 
     setAccountQuotaFromParsed(ACCOUNT, { ...creditsOnly, resetCredits: 1 });
@@ -204,7 +211,6 @@ describe("redeemed reset ticket", () => {
   });
 
   test("a missing ticket count is not a redemption", () => {
-    // Absent evidence must never be read as "spent" — that would erase live readings.
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 98, weeklyResetAt: secondsFromNow(7200), resetCredits: 1 });
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 97, weeklyResetAt: secondsFromNow(7200) });
 
@@ -212,12 +218,6 @@ describe("redeemed reset ticket", () => {
   });
 });
 
-/**
- * The WHAM (`/backend-api/wham/usage`) write path pre-seeds from the existing snapshot and only
- * overwrites when the caller supplies a value. It has the same hazard as the header path, and had
- * the same missing guard, so an expired weekly reading could survive there even after the merge
- * path was fixed.
- */
 describe("wham usage path", () => {
   test("a credits-only WHAM update cannot resurrect an expired weekly reading", () => {
     setAccountQuotaFromParsed(ACCOUNT, { weeklyPercent: 98, weeklyResetAt: secondsFromNow(-3600) });
@@ -236,6 +236,40 @@ describe("wham usage path", () => {
     updateAccountQuota(ACCOUNT, undefined, undefined, undefined, undefined, 1);
 
     expect(getAccountQuota(ACCOUNT)?.weeklyPercent).toBe(98);
+  });
+
+  test("measured updates retain omitted reset times and replace valid ones", () => {
+    const weeklyReset = secondsFromNow(3600);
+    const monthlyReset = secondsFromNow(7200);
+    updateAccountQuota(ACCOUNT, 47, weeklyReset, 51, monthlyReset);
+
+    updateAccountQuota(ACCOUNT, 54, undefined, 58);
+    expect(getAccountQuota(ACCOUNT)).toMatchObject({
+      weeklyPercent: 54, weeklyResetAt: weeklyReset,
+      monthlyPercent: 58, monthlyResetAt: monthlyReset,
+    });
+
+    updateAccountQuota(ACCOUNT, 62, weeklyReset + 60, 66, monthlyReset + 60);
+    expect(getAccountQuota(ACCOUNT)).toMatchObject({
+      weeklyPercent: 62, weeklyResetAt: weeklyReset + 60,
+      monthlyPercent: 66, monthlyResetAt: monthlyReset + 60,
+    });
+  });
+
+  test("an invalid reset clears only the explicitly measured window's deadline", () => {
+    const weeklyReset = secondsFromNow(3600);
+    const monthlyReset = secondsFromNow(7200);
+    updateAccountQuota(ACCOUNT, 47, weeklyReset, 51, monthlyReset);
+
+    updateAccountQuota(ACCOUNT, 54, -1, undefined, -1);
+    const afterWeekly = getAccountQuota(ACCOUNT);
+    expect(afterWeekly).toMatchObject({ weeklyPercent: 54, monthlyPercent: 51, monthlyResetAt: monthlyReset });
+    expect(afterWeekly?.weeklyResetAt).toBeUndefined();
+
+    updateAccountQuota(ACCOUNT, 62, weeklyReset, 66, -1);
+    const afterMonthly = getAccountQuota(ACCOUNT);
+    expect(afterMonthly).toMatchObject({ weeklyPercent: 62, weeklyResetAt: weeklyReset, monthlyPercent: 66 });
+    expect(afterMonthly?.monthlyResetAt).toBeUndefined();
   });
 
   test("a real WHAM weekly value always wins over the carry", () => {

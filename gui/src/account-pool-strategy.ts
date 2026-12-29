@@ -4,6 +4,7 @@ export const ACCOUNT_POOL_STRATEGIES = [
   "fill-first",
   "reset-first",
   "reset-near-weighted",
+  "preserve-long-quota",
 ] as const;
 
 export type AccountPoolStrategy = typeof ACCOUNT_POOL_STRATEGIES[number];
@@ -20,8 +21,8 @@ export const ACCOUNT_POOL_QUOTA_WINDOWS: readonly AccountPoolQuotaWindow[] = [
 export const DEFAULT_ACCOUNT_POOL_STRATEGY: AccountPoolStrategy = "quota";
 export const DEFAULT_ACCOUNT_POOL_QUOTA_WINDOW: AccountPoolQuotaWindow = "five-hour";
 export const DEFAULT_ACCOUNT_POOL_STICKY_LIMIT = 1;
-export const MIN_ACCOUNT_POOL_STICKY_LIMIT = 1;
-export const MAX_ACCOUNT_POOL_STICKY_LIMIT = 100;
+const MIN_ACCOUNT_POOL_STICKY_LIMIT = 1;
+const MAX_ACCOUNT_POOL_STICKY_LIMIT = 100;
 
 const STRATEGY_SET = new Set<string>(ACCOUNT_POOL_STRATEGIES);
 const QUOTA_WINDOW_SET = new Set<string>(ACCOUNT_POOL_QUOTA_WINDOWS);

@@ -7,6 +7,8 @@ import {
   terminalRefusalFallbackMessage,
   upstreamErrorMessageFromPayload,
 } from "../lib/errors";
+import { replayRefusalVerdict } from "../lib/upstream-retry";
+import { projectNativeTerminalReplayVeto } from "./responses/native-terminal-replay";
 import { redactSecretString } from "../lib/redact";
 import { outboundCredentials } from "../lib/outbound-credential-registry";
 import { codexWsWrapperStatus } from "./responses/codex-ws-wire";
@@ -52,6 +54,8 @@ export function isUntypedBareUpstreamError(payload: unknown): boolean {
 }
 
 export interface BareUpstreamError {
+  /** A protocol-level veto ends the stream on this frame with a fixed diagnostic. */
+  replayProjection?: NonNullable<ReturnType<typeof projectNativeTerminalReplayVeto>>;
   message: string;
   refusalCode: string | undefined;
   /** The wire identity and status the client tail carries, derived once for every reader. */
@@ -94,11 +98,15 @@ export function bareUpstreamError(payload: unknown, mask?: BareCopyMask): BareUp
   // The envelope's own `type` is `error` or the terminal event name, never the error class.
   const errorType = (untyped ? candidates.slice(0, -1) : candidates.slice(1))
     .map(candidate => classField(candidate, "type")).find(value => value !== undefined);
-  // The message follows the same precedence as the class: a typed frame's own envelope copy is
-  // the provider's verdict, while an untyped envelope's copy lives inside its error object.
+  const recognized = recognizedUpstreamError({ type: errorType, code });
+  const wrapped = wrappedServerErrorStatus(payload);
+  const replay = replayRefusalVerdict(root);
   const rawMessage = untyped
     ? upstreamErrorMessageFromPayload(payload)
     : field(root, "message") ?? upstreamErrorMessageFromPayload(payload);
+  const configured = configuredCredentials();
+  const rowCopyAllowed = configured.complete
+    && ![rawMessage, code, errorType].some(text => text !== undefined && (configured.matches(text) || containsConfiguredCredentialExcerpt(text)));
   const message = rawMessage
     ? redactSecretString(guardBareCopy(rawMessage, mask)).slice(0, MAX_BARE_ERROR_MESSAGE_CHARS) : undefined;
   // The verdict is read from the provider's own words, not from the copy the guard may have
@@ -111,11 +119,15 @@ export function bareUpstreamError(payload: unknown, mask?: BareCopyMask): BareUp
   // delivery failure rather than the provider's verdict, so copy quoted inside its diagnostic
   // text is not evidence of a refusal.
   const refusalCode = isTerminalRefusalCode(code) ? code
-    : evidenceCopy === undefined || recognizedUpstreamError({ type: errorType, code }) !== undefined
+    : evidenceCopy === undefined || recognized !== undefined
       || (code !== undefined && isTransportFailureCode(code)) ? undefined
       : isCyberPolicyMessage(evidenceCopy) ? CYBER_POLICY_ERROR_CODE : safetyRefusalCodeFromMessage(evidenceCopy);
-  if (message === undefined && refusalCode === undefined && code === undefined && errorType === undefined && !untyped) return undefined;
-  const recognized = recognizedUpstreamError({ type: errorType, code });
+  // A veto stops another send while preserving the provider's independently established refusal class.
+  const policyCode = replay.explicitVeto && isBarePolicyTerminal(root, code) ? CYBER_POLICY_ERROR_CODE : refusalCode;
+  const projection = projectNativeTerminalReplayVeto(replay, "buffered",
+    policyCode ? { type: "invalid_request_error", code: policyCode } : { type: errorType, code }, {},
+    policyCode ? 400 : recognized?.httpStatus ?? wrapped ?? 502, value => redactSecretString(guardBareCopy(value, mask)));
+  if (!projection && message === undefined && refusalCode === undefined && code === undefined && errorType === undefined && !untyped) return undefined;
   const fallback = code ?? errorType;
   // A recognized class outranks an unknown code in the same verdict: the row records the class's
   // status, so the client must carry the class identity rather than a generic retryable code.
@@ -125,13 +137,10 @@ export function bareUpstreamError(payload: unknown, mask?: BareCopyMask): BareUp
   const terminalType = refusalCode !== undefined
     ? "invalid_request_error" : recognized?.type ?? "upstream_error";
   const terminalCode = refusalCode ?? recognized?.code ?? "upstream_server_error";
-  const wrapped = wrappedServerErrorStatus(payload);
   const httpStatus = refusalCode !== undefined ? 400 : recognized?.httpStatus ?? wrapped;
   const terminalStatus = httpStatus ?? 502;
-  const configured = configuredCredentials();
-  const rowCopyAllowed = configured.complete
-    && ![rawMessage, code, errorType].some(text => text !== undefined && (configured.matches(text) || containsConfiguredCredentialExcerpt(text)));
   return {
+    ...(projection && { replayProjection: projection }),
     message: message ?? (refusalCode ? terminalRefusalFallbackMessage(refusalCode)
       : fallback ? `Upstream error without a message (${redactSecretString(guardBareCopy(fallback, mask))})` : "The upstream reported an error."),
     refusalCode,
@@ -145,12 +154,6 @@ export function bareUpstreamError(payload: unknown, mask?: BareCopyMask): BareUp
   };
 }
 
-/**
- * The server status a Codex WebSocket `error` frame states on its wrapper ({@link codexWsWrapperStatus}),
- * or undefined. Only 5xx is returned. Every 5xx is the same transient class for account health, so
- * this changes what a row says, not where the next turn goes; a wrapper 4xx would move quota and
- * credential routing and is left to its own review (#6740).
- */
 export function wrappedServerErrorStatus(payload: unknown): number | undefined {
   const status = codexWsWrapperStatus(payload as Record<string, unknown>);
   return status !== undefined && status >= 500 ? status : undefined;
@@ -163,13 +166,8 @@ export interface BareUpstreamEvidence {
   terminal?: boolean;
 }
 
-/**
- * A bare frame the relay treats as an immediate policy terminal, by the same rule as its
- * client rewrite: a typed `error` with a `cyber_policy` code or policy copy in any error
- * record, or an untyped envelope whose structured code is `cyber_policy`.
- */
-function isBarePolicyTerminal(payload: unknown, verdict: BareUpstreamError): boolean {
-  if (isUntypedBareUpstreamError(payload)) return verdict.errorCode === CYBER_POLICY_ERROR_CODE;
+function isBarePolicyTerminal(payload: unknown, code: string | undefined): boolean {
+  if (isUntypedBareUpstreamError(payload)) return code === CYBER_POLICY_ERROR_CODE;
   const root = record(payload);
   const response = record(root?.response);
   const candidates = [record(root?.error), record(root?.last_error), record(response?.error),
@@ -178,16 +176,7 @@ function isBarePolicyTerminal(payload: unknown, verdict: BareUpstreamError): boo
     || candidates.some(candidate => { const message = field(candidate, "message"); return !!message && isCyberPolicyMessage(message); });
 }
 
-/**
- * One precedence rule for every reader of bare upstream errors.
- *
- * A typed bare `error` is the provider's structured verdict, so the newest typed
- * frame wins. An untyped envelope is weaker evidence: it may replace an earlier
- * untyped frame, but it never replaces a typed verdict. A genuine terminal is not
- * bare evidence and supersedes both, which is why the reducer only ever sees
- * bare frames. A winning policy terminal ends the client stream on that frame, so
- * nothing after it can replace it.
- */
+/** One precedence rule for every reader of bare upstream errors. */
 export function reduceBareUpstreamEvidence(
   previous: BareUpstreamEvidence | undefined,
   payload: unknown,
@@ -197,23 +186,14 @@ export function reduceBareUpstreamEvidence(
   if (verdict === undefined) return previous;
   if (previous?.terminal === true) return previous;
   const typed = !isUntypedBareUpstreamError(payload);
-  // The stored verdict decides: an untyped frame may replace untyped evidence, never typed.
-  if (!typed && previous?.typed === true) return previous;
-  if (!isBarePolicyTerminal(payload, verdict)) return { typed, verdict };
-  // The client receives this frame rewritten as the policy terminal, so every reader records
-  // that refusal, even when the frame also names an unrelated class beside the policy copy.
+  if (!typed && previous?.typed === true && !verdict.replayProjection) return previous;
+  if (!isBarePolicyTerminal(payload, verdict.errorCode)) return { typed, ...(verdict.replayProjection && { terminal: true }), verdict };
   return { typed, terminal: true, verdict: { ...verdict, refusalCode: CYBER_POLICY_ERROR_CODE,
     terminalType: "invalid_request_error", terminalCode: CYBER_POLICY_ERROR_CODE, terminalStatus: 400, httpStatus: 400 } };
 }
 
-/**
- * Whether a payload is bare evidence at all, independent of whether it wins.
- *
- * The reducer returns the previous evidence for a frame that is not bare, so a caller
- * that must distinguish "no new evidence" from "a weaker frame lost" asks this first.
- * A genuine Responses terminal is not bare evidence and is handled by the terminal
- * classifier, never by the provisional reducer.
- */
+// The reducer returns the previous evidence for a frame that is not bare, so a caller that must
+// distinguish "no new evidence" from "a weaker frame lost" asks this first.
 export function isBareUpstreamErrorPayload(payload: unknown): boolean {
   const root = record(payload);
   return !!root && (root.type === "error" || isUntypedBareUpstreamError(payload));

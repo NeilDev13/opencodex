@@ -1,14 +1,3 @@
-/**
- * GPT-6 Sol, Luna and Astra Minor native rows.
- *
- * Held in its own file because tests/codex-integration/codex-catalog.test.ts sits at its
- * file-size ratchet cap (see AGENTS.md, "The file-size ratchet has almost no headroom").
- *
- * Evidence: the authenticated roster probe of 2026-09-23
- * (`chatgpt.com/backend-api/codex/models?client_version=0.155.0`, main account), pinned verbatim
- * in src/codex/data/roster-pinned-models.json, and
- * https://openai.com/index/introducing-gpt-6-sol-and-luna/ (announced 2026-09-22).
- */
 import { afterEach, describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import {
@@ -89,7 +78,6 @@ describe("GPT-6 Sol and Luna are self-described flagship natives", () => {
       expect(SELF_DESCRIBED_NATIVE_OPENAI_MODELS.has(slug)).toBe(true);
       expect(isNativeOpenAiCapabilityAliasModel(slug)).toBe(false);
       expect(hasNativeOpenAiCapabilityMetadata(slug)).toBe(true);
-      // Self-described: resolves to itself, never to a borrowed source.
       expect(nativeOpenAiCapabilitySourceSlug(slug)).toBe(slug);
       expect(nativeOpenAiCapabilityDisplayName(slug)).toBe(displayName);
 
@@ -106,7 +94,6 @@ describe("GPT-6 Sol and Luna are self-described flagship natives", () => {
       expect(nativeInputModalities(slug)).toEqual(["text", "image"]);
       expect(isGpt56NativeSlug(slug)).toBe(true);
     }
-    // The ultra rung follows the row: Sol ships it, Luna does not.
     expect(nativeLadderIncludesUltra(NATIVE_GPT6_SOL_MODEL)).toBe(true);
     expect(nativeLadderIncludesUltra(NATIVE_GPT6_LUNA_MODEL)).toBe(false);
   });
@@ -181,18 +168,16 @@ describe("gpt-6-astra-minor is an account-gated capability alias of gpt-6-astra"
       max_context_window: 872_000,
     });
     expect(efforts(entry)).toEqual(efforts(upstreamNativeEntry(NATIVE_GPT6_ASTRA_MODEL)));
-    // The alias must never replay Astra's own label or its "now available" NUX.
     expect(entry?.display_name).not.toBe(upstreamNativeEntry(NATIVE_GPT6_ASTRA_MODEL)?.display_name);
     expect(entry?.availability_nux).toBeUndefined();
-    // Astra ships only model_messages; the alias row must still carry the native row shape.
     expect(typeof entry?.base_instructions).toBe("string");
   });
 });
 
 describe("roster-pinned-models.json", () => {
-  test("holds the GPT-6, GPT-6.1 and GPT-6.2 roster pins", () => {
+  test("holds the GPT-6, GPT-6.1, GPT-6.2 and GPT-6.3 roster pins", () => {
     const roster = readRows("src/codex/data/roster-pinned-models.json");
-    expect(roster.map(row => row.slug)).toEqual([NATIVE_GPT6_SOL_MODEL, NATIVE_GPT6_LUNA_MODEL, NATIVE_GPT61_SOL_MODEL, NATIVE_GPT61_TERRA_MODEL, "gpt-6.2-sol", "gpt-6.2-astra"]);
+    expect(roster.map(row => row.slug)).toEqual([NATIVE_GPT6_SOL_MODEL, NATIVE_GPT6_LUNA_MODEL, NATIVE_GPT61_SOL_MODEL, NATIVE_GPT61_TERRA_MODEL, "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]);
     expect(efforts(roster[0])).toEqual(SOL_LADDER);
     expect(efforts(roster[1])).toEqual(LUNA_LADDER);
     expect(efforts(roster[2])).toEqual(SOL_LADDER);
@@ -203,13 +188,11 @@ describe("roster-pinned-models.json", () => {
     const upstream = readRows("src/codex/data/upstream-models.json");
     const roster = readRows("src/codex/data/roster-pinned-models.json");
     const upstreamSlugs = new Set(upstream.map(row => row.slug));
-    // The files are disjoint today; a codex-rs re-pin that bundles Sol or Luna must win.
     expect(roster.filter(row => upstreamSlugs.has(row.slug))).toEqual([]);
 
     const merged = pinnedNativeModelRows();
     const slugs = merged.map(row => row.slug);
     expect(new Set(slugs).size).toBe(slugs.length);
-    // Snapshot rows come first and are the snapshot's own objects, in order.
     expect(slugs.slice(0, upstream.length)).toEqual(upstream.map(row => row.slug));
     for (const row of merged.slice(upstream.length)) {
       expect(upstreamSlugs.has(row.slug)).toBe(false);

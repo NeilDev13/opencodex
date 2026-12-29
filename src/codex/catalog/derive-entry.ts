@@ -30,6 +30,7 @@ import { OCX_NATIVE_SOURCE_PRIORITY_FIELD } from "./native-priority";
 import { applyRoutedDescription } from "./ownership";
 import { applyRoutedCatalogDefaults } from "./routed-defaults";
 import type { RoutedCatalogDefaults } from "../../config/schema/routed-catalog-defaults";
+import { applyRoutedPersistentLevel } from "./persistent-reasoning";
 
 export function finishUpstreamNativeEntry(clone: RawEntry, priority: number, contextCap?: NativeContextLimitsInput): RawEntry {
   if (priority !== 9) clone.priority = priority;
@@ -57,19 +58,7 @@ export function isExactComboCatalogEntry(
     && exactComboSlugs.has(entry.slug);
 }
 
-/**
- * Friendly Codex-picker label for a routed `provider/model` slug. Command Code's two config
- * ids differ by a single dash (`command-code` vs `commandcode`), so relabel them to the
- * lowercase-dash style the opencode presets use: `commandcode-auth/x` and `commandcode-api/x`.
- * The model-id portion also carries a redundant `<vendor>-` prefix (`deepseek-deepseek-v4-flash`)
- * that is dropped for display. Google Antigravity is relabeled to the compact `agy/` prefix for
- * the same reason: `google-antigravity/` alone consumes most of the picker row. That prefix comes
- * from the row's own `providerAlias`, decided once per gather flight; `null` means a cross-provider
- * collision suppressed it and the canonical slug stands. This is the raw-slug path only -- a
- * configured `modelAliases` entry is labeled by the effective-alias path in
- * catalog/provider-fetch.ts (#2960) and keeps the canonical provider name. All other providers
- * keep the raw slug exactly as before.
- */
+/** Friendly Codex-picker label for a routed `provider/model` slug. */
 function routedDisplayName(slug: string, model?: CatalogModel, config?: Pick<OcxConfig, "providers">): string {
   const slash = slug.indexOf("/");
   if (slash <= 0) return slug;
@@ -131,7 +120,7 @@ export function deriveEntry(
   if (template || codexForwardNativeCapabilityAlias) {
     const e = JSON.parse(JSON.stringify(codexForwardNativeCapabilityAlias ?? template)) as RawEntry;
     delete e.opencodex_native_display_name;
-    // A cached template may carry display-order history; each new row owns its natural rank.
+    delete e.opencodex_native_compaction;
     delete e[SPAWN_PRIORITY_FIELD];
     delete e[OCX_NATIVE_SOURCE_PRIORITY_FIELD];
     e.slug = slug;
@@ -177,13 +166,16 @@ export function deriveEntry(
       // This exact provider/model pair is the ChatGPT/Codex forward surface. Keep the pinned
       // native tool/search/responses-lite contract while preserving the routed slug and wire id.
       if (!codexForwardNativeCapabilityAlias) {
-        normalizeRoutedCatalogEntry(e, model?.parallelToolCalls === true, model?.codexToolMode);
+        normalizeRoutedCatalogEntry(e, model?.parallelToolCalls === true, model?.codexToolMode, {
+          webSearchToolType: model?.webSearchToolType,
+        });
         applyRoutedCatalogDefaults(e, routedDefaults);
       } else if (model?.codexToolMode !== undefined) {
         applyRoutedCodexToolMode(e, model.codexToolMode);
       }
       if (model) applyCatalogMetadata(e, model.provider, model.id, model.contextCap);
-      applyCatalogModelMetadata(e, model);
+      applyCatalogModelMetadata(e, model, preserveExact);
+      if (model?.configuredPersistentReasoning && model.provider !== COMBO_NAMESPACE && !codexForwardNativeCapabilityAlias) applyRoutedPersistentLevel(e, model.id);
       if (model?.catalogKind) e.opencodex_catalog_kind = model.catalogKind;
       // Additive only. `visibility` is untouched: an inactive row must still be OFFERED, which is
       // the whole point of #1711 — operator disable is what removes rows, and it stays a separate
@@ -218,7 +210,7 @@ export function deriveEntry(
     ...(isRouted
       ? isCursorFallback
         ? { supports_search_tool: true }
-        : { web_search_tool_type: "text_and_image", supports_search_tool: true }
+        : { web_search_tool_type: model?.webSearchToolType ?? "text_and_image", supports_search_tool: true }
       : {}),
   };
   applyRoutedDescription(entry, desc, model);
@@ -238,7 +230,8 @@ export function deriveEntry(
     if (isGpt56NativeSlug(slug)) ensureGpt56ReasoningLevels(entry);
   }
   if (model && isRouted) applyCatalogMetadata(entry, model.provider, model.id, model.contextCap);
-  applyCatalogModelMetadata(entry, model);
+  applyCatalogModelMetadata(entry, model, preserveExact);
+  if (model?.configuredPersistentReasoning && model.provider !== COMBO_NAMESPACE && !model.codexForwardNativeCapabilityAlias) applyRoutedPersistentLevel(entry, model.id);
   if (model?.catalogKind) entry.opencodex_catalog_kind = model.catalogKind;
   // Same additive stamp as the templated path above. A routed row that reaches the no-template
   // fallback is still a served row, so omitting it here would make the field depend on whether a

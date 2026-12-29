@@ -1,8 +1,9 @@
-import { existsSync, rmdirSync } from "node:fs";
+import { existsSync, readdirSync, rmdirSync } from "node:fs";
 import { join } from "node:path";
 import { readConfigDiagnostics, withConfigMutationLockSync } from "../config";
 import { assertClientLifecycleHeld, type ClientLifecycleHeld } from "../client/lifecycle-lock";
 import { readServiceApiTokenState, serviceApiTokenBackupPath, serviceApiTokenFingerprint } from "../lib/service-secrets";
+import { clientWriteRefusal } from "../features/kill-switches";
 import { assertDesktop3pModelsValid } from "./desktop-3p-guard";
 import { profilePath } from "./desktop-3p-library";
 import type { Desktop3pConfigMode, Desktop3pModelEntry } from "./desktop-3p";
@@ -12,8 +13,8 @@ import {
   projection, projectionHash, sameOwner, type DesktopDisconnectReceipt, type DesktopRemoteOwner, type DesktopStoreResult,
 } from "./desktop-remote-store-state";
 import {
-  artifact, cleanBackup, currentConnection, establish, loadBundle, locateLegacy, profileCredential,
-  requireOwner, saveState, selectedFile, serviceGenerations, type Bundle,
+  artifact, cleanBackup, currentConnection, establish, isSealedDesktopApiKey, loadBundle, locateLegacy, profileCredential,
+  projectionMatchesHash, requireOwner, saveState, selectedFile, serviceGenerations, type Bundle,
 } from "./desktop-remote-store-artifact";
 export type { DesktopDisconnectReceipt, DesktopRemoteOwner, DesktopStoreResult } from "./desktop-remote-store-state";
 
@@ -50,17 +51,12 @@ function recordedGenerations(io: StoreIO, owner: DesktopRemoteOwner): string[] {
     ...(bundle.state?.pending ? [bundle.state.pending.tokenFingerprint] : [])];
 }
 
-/**
- * Why an inspection answered conflict or unsafe, and the file or folder it was looking at, so a
- * refusal can name both. The step that failed decides the reason; nothing here changes the verdict.
- */
 export type DesktopStoreInspectReason =
   | "root_without_state" | "store_unreadable" | "store_other_connection" | "library_unreadable"
   | "profile_missing" | "profile_edited" | "profile_ambiguous" | "token_unreadable" | "connection_changed" | "unknown";
 
 export function inspectRemoteDesktopStore(owner: DesktopRemoteOwner): {
   kind: "absent" | "active" | "pending" | "restored" | "legacy_current_connection" | "conflict" | "unsafe";
-  /** Set with conflict and unsafe. */
   reason?: DesktopStoreInspectReason;
   path?: string;
 } {
@@ -89,10 +85,20 @@ export function inspectRemoteDesktopStore(owner: DesktopRemoteOwner): {
       const target = profilePath(bundle.paths.library, bundle.state.targetId);
       site.path = target;
       const file = io.read(target);
-      if (projectionHash(file?.value ?? null) !== bundle.state.lastProjectionHash) return { kind: "conflict", reason: "profile_edited", path: target };
+      const restoredKey =
+        bundle.state.phase === "restored" ? bundle.baseline?.projection.inferenceGatewayApiKey : undefined;
+      if (
+        !projectionMatchesHash(
+          file?.value ?? null,
+          bundle.state.lastProjectionHash,
+          typeof restoredKey === "string" ? [restoredKey] : [],
+        )
+      ) {
+        return { kind: "conflict", reason: "profile_edited", path: target };
+      }
       return { kind: bundle.state.phase === "restored" ? "restored" : "active" };
     }
-    if (existsSync(bundle.paths.root) && !receipt(io)) return { kind: "unsafe", reason: "root_without_state", path: bundle.paths.root };
+    if (existsSync(bundle.paths.root) && !receipt(io) && readdirSync(bundle.paths.root).length !== 0) return { kind: "unsafe", reason: "root_without_state", path: bundle.paths.root };
     site = { reason: "token_unreadable", path: serviceApiTokenBackupPath() };
     const generations = serviceGenerations();
     site = { reason: "profile_ambiguous", path: bundle.paths.library };
@@ -113,7 +119,6 @@ export function applyRemoteDesktopStore(held: ClientLifecycleHeld, options: {
   baseUrl: string; apiKey: string; mode: Desktop3pConfigMode; models: Desktop3pModelEntry[];
   /** Link-only local materialization: exact Child listener and a non-secret placeholder. */
   localListener?: boolean;
-  /** One operation's consent to replace edited fields of this already-owned profile. */
   overwriteConflict?: boolean;
 }): DesktopStoreResult {
   return mutation(held, io => {
@@ -130,6 +135,8 @@ export function applyRemoteDesktopStore(held: ClientLifecycleHeld, options: {
     if (config.clientIntegrations?.["claude-desktop"] === false) throw new DesktopStoreError("desired_disabled");
     if (!options.models.length || !["static", "hybrid", "discovery"].includes(options.mode)) throw new DesktopStoreError("unsafe");
     assertDesktop3pModelsValid(options.models);
+    // Every caller that applies a profile comes through here. Restore and key replacement do not ask.
+    if (clientWriteRefusal() !== null) throw new DesktopStoreError("client_writers_disabled");
     const bundle = establish(io, options.owner, [token.fingerprint, ...serviceGenerations()], false)!;
     const value = {
       inferenceProvider: "gateway", inferenceCredentialKind: "static", inferenceGatewayBaseUrl: local ? options.baseUrl : options.owner.serverUrl,
@@ -171,7 +178,7 @@ export function replaceRemoteDesktopCredential(held: ClientLifecycleHeld, option
       return success(io, bundle, "updated");
     }
     if (!credential || credential.origin !== options.owner.serverUrl
-      || ![options.expectedTokenFingerprint, replacement].includes(credential.fingerprint)) throw new DesktopStoreError("conflict");
+      || (![options.expectedTokenFingerprint, replacement].includes(credential.fingerprint) && !isSealedDesktopApiKey(file.value.inferenceGatewayApiKey))) throw new DesktopStoreError("conflict");
     artifact(io, bundle, { ...projection(file.value), inferenceGatewayApiKey: options.replacementKey }, "rotate", replacement);
     cleanBackup(io, bundle, [options.expectedTokenFingerprint, ...generations]);
     return success(io, bundle, "updated");
@@ -312,7 +319,7 @@ export function inspectRemoteDesktopCleanup():
       return { kind: state.phase === "restored" || state.phase === "cleaned" ? "restored" : "active", owner: state.owner };
     }
     if (r && r.phase !== "complete") return { kind: "pending", owner: r.owner };
-    if (!r && existsSync(bundle.paths.root)) throw new DesktopStoreError("unsafe");
+    if (!r && existsSync(bundle.paths.root) && readdirSync(bundle.paths.root).length !== 0) throw new DesktopStoreError("unsafe");
     return { kind: "absent" };
   } catch { return { kind: "unsafe" }; }
 }
@@ -329,9 +336,17 @@ export function finishRemoteDesktopCleanup(held: ClientLifecycleHeld, owner: Des
     if (!bundle.state) return absent(io);
     if (bundle.state.phase !== "restored" && bundle.state.phase !== "cleaned") throw new DesktopStoreError("conflict");
     const target = io.read(profilePath(bundle.paths.library, bundle.state.targetId));
-    if (projectionHash(target?.value ?? null) !== bundle.state.lastProjectionHash) throw new DesktopStoreError("conflict");
+    const restoredKey = bundle.baseline?.projection.inferenceGatewayApiKey;
+    if (
+      !projectionMatchesHash(
+        target?.value ?? null,
+        bundle.state.lastProjectionHash,
+        typeof restoredKey === "string" ? [restoredKey] : [],
+      )
+    ) {
+      throw new DesktopStoreError("conflict");
+    }
     cleanBackup(io, bundle, [r.tokenFingerprint, bundle.state.tokenFingerprint]);
-    // Mark cleanup before unlink so a crash between the two remains recoverable.
     if (bundle.state.phase !== "cleaned") saveState(io, bundle, { ...bundle.state, phase: "cleaned" });
     if (bundle.baselineFile) io.remove(bundle.paths.baseline, bundle.baselineFile);
     return success(io, bundle, "restored", { restartRequired: false });

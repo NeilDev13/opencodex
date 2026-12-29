@@ -1,8 +1,3 @@
-/**
- * The managed native Messages builder for an Anthropic OAuth account (PF-10): the adapter's
- * OAuth header placement, the Claude Code identity block, the OAuth tool-name prefix with its
- * reverse map, and the rule that an OAuth token is sent to `api.anthropic.com` only.
- */
 import { describe, expect, test } from "bun:test";
 import { createAnthropicAdapter } from "../../../src/adapters/anthropic";
 import { captureAnthropicClientIdentity } from "../../../src/adapters/anthropic/client-identity";
@@ -150,6 +145,21 @@ describe("buildAnthropicMessagesPassthroughRequest with OAuth", () => {
     expect(SOURCE.system).toBe("fixture system");
   });
 
+  test("an unset provider header reference falls back to the captured client identity", () => {
+    const name = "OCX_TEST_UNSET_X_APP_REFERENCE";
+    delete process.env[name];
+    const clientIdentity = captureAnthropicClientIdentity(new Headers({
+      "User-Agent": "claude-cli/2.1.288 (external, sdk-cli)",
+      "X-App": "cli",
+      "X-Claude-Code-Session-Id": "11111111-1111-4111-8111-111111111111",
+      "X-Stainless-Lang": "js",
+      "X-Stainless-Runtime": "node",
+    }));
+    const built = buildAnthropicMessagesPassthroughRequest(oauthProvider({ headers: { "User-Agent": `$${name}` } }),
+      "claude-wire", { ...DEFERRED_SOURCE }, undefined, { clientIdentity });
+    expect(built.headers["User-Agent"]).toBe("claude-cli/2.1.288 (external, sdk-cli)");
+  });
+
   test("an identity block already present is not repeated", () => {
     const system = [{ type: "text", text: CLAUDE_CODE_SYSTEM_INSTRUCTION }, { type: "text", text: "more" }];
     expect(anthropicOAuthWireBody({ system, messages: [] }).body.system).toBe(system);
@@ -178,7 +188,6 @@ describe("buildAnthropicMessagesPassthroughRequest with OAuth", () => {
     expect(counted.wireBody.system).toBe(system);
     expect(built.wireBody.system).toBe(system);
     expect(counted.wireBody).toEqual(built.wireBody);
-    // The observed client keeps its own tool names: nothing is renamed, nothing to map back.
     expect(counted.oauthToolNames?.size ?? 0).toBe(0);
     expect(shaped.toolNames.size).toBe(0);
     expect(built.wireBody.messages).toBe(source.messages);
@@ -205,7 +214,6 @@ describe("buildAnthropicMessagesPassthroughRequest with OAuth", () => {
     expect(() => anthropicOAuthWireBody(body)).toThrow("collide");
   });
 
-  // Inline-name regressions from #6534/#6547 (e3eefbaedf).
   test("renames inline tool additions before references and removals without mutating source or cache metadata", () => {
     const body = {
       tools: [{ name: "lookup", input_schema: { type: "object", properties: {} } }],
@@ -452,7 +460,6 @@ describe("native OAuth typed tool-name preservation", () => {
   });
 });
 
-// Complete root builder contract, independent of the later native-client compatibility layer.
 describe("inline tool feature beta at the native builder boundary", () => {
   const beta = "inline-tools-2026-09-15";
   const definition = { type: "tool_addition", tool: { type: "tool_definition", definition: {

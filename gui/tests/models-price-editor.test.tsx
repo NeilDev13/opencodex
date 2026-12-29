@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { clearClientResourceStoresForTests } from "../src/client-resource";
@@ -22,11 +23,7 @@ function deferred() {
 }
 
 describe("Models manual price editor", () => {
-  const globals = [
-    "document", "window", "navigator", "localStorage", "sessionStorage",
-    "IS_REACT_ACT_ENVIRONMENT", "fetch", "setInterval", "clearInterval",
-  ] as const;
-  let previousGlobals: Record<(typeof globals)[number], PropertyDescriptor | undefined>;
+  let dom: DomHarness;
   let testWindow: Window;
   let container: HTMLElement;
   let root: Root | null;
@@ -40,23 +37,21 @@ describe("Models manual price editor", () => {
   let getGate: ReturnType<typeof deferred> | null;
   let putGate: ReturnType<typeof deferred> | null;
   let catalogGate: ReturnType<typeof deferred> | null;
+  let storedMultiplier: number | null;
+  let multiplierPuts: Array<{ multiplier: number | null }>;
+  let multiplierReceiptLost: boolean;
+  let pricingRefreshes: number;
+  let pricingRefreshResponse: (() => Response) | null;
   let getResponse: (() => Response) | null;
   let putResponse: ((body: Mutation) => Response) | null;
 
   beforeEach(() => {
     clearClientResourceStoresForTests();
-    previousGlobals = Object.fromEntries(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)])) as typeof previousGlobals;
-    testWindow = new Window({ url: "http://localhost/#models" });
-    Object.defineProperties(globalThis, {
-      document: { configurable: true, value: testWindow.document },
-      window: { configurable: true, value: testWindow },
-      navigator: { configurable: true, value: testWindow.navigator },
-      localStorage: { configurable: true, value: testWindow.localStorage },
-      sessionStorage: { configurable: true, value: testWindow.sessionStorage },
-      IS_REACT_ACT_ENVIRONMENT: { configurable: true, value: true },
-      setInterval: { configurable: true, value: () => 1 },
-      clearInterval: { configurable: true, value: () => {} },
-    });
+    dom = installDom({ url: "http://localhost/#models", lang: "en", windowGlobals: ["sessionStorage"], saveGlobals: ["fetch", "setInterval", "clearInterval"], createHost: true });
+    testWindow = dom.window;
+    container = dom.host;
+    dom.setGlobal("setInterval", () => 1);
+    dom.setGlobal("clearInterval", () => {});
     rows = [
       { provider: "xai-demo", id: "grok-4.6", namespaced: "xai-demo/grok-4.6", disabled: false, manualPricing: true },
       { provider: "xai-demo", id: "vendor/custom", namespaced: "xai-demo/vendor/custom", disabled: false, custom: true, customId: "custom-1" },
@@ -78,60 +73,82 @@ describe("Models manual price editor", () => {
     catalogGate = null;
     getResponse = null;
     putResponse = null;
-    testWindow.localStorage.setItem("ocx-lang", "en");
+    storedMultiplier = null;
+    multiplierPuts = [];
+    multiplierReceiptLost = false;
+    pricingRefreshes = 0;
+    pricingRefreshResponse = null;
     testWindow.localStorage.setItem("ocx-models-collapsed:v2", JSON.stringify([]));
     testWindow.sessionStorage.setItem("ocx.models.catalog.v1:http://localhost", JSON.stringify({
       models: rows, providers, selectedModels: {}, disabled: [], contextCaps: {}, contextCapValue: 350_000,
     }));
-    globalThis.fetch = (async (input, init) => {
-      const url = String(input);
-      if (url.endsWith("/api/providers/xai-demo/model-costs")) {
-        if (init?.method === "PUT") {
-          const body = JSON.parse(String(init.body)) as Mutation;
-          mutations.push(body);
-          if (putGate) await putGate.promise;
-          if (body.cost === null) delete modelCosts[body.modelId];
-          else modelCosts[body.modelId] = body.cost;
-          rows = rows.map(row => row.provider === "xai-demo" && row.id === body.modelId
-            ? { ...row, manualPricing: body.cost !== null } : row);
-          return putResponse ? putResponse(body) : Response.json({ ok: true, provider: "xai-demo", ...body });
-        }
-        reads.push({ url, init });
-        if (getGate) await getGate.promise;
-        if (getFailure) return Response.json({ error: "unavailable" }, { status: 503 });
-        return getResponse ? getResponse() : Response.json({ provider: "xai-demo", modelCosts });
-      }
-      if (url.endsWith("/api/models")) {
-        catalogReads++;
-        if (catalogGate) await catalogGate.promise;
-        if (catalogFailure) return Response.json({ error: "unavailable" }, { status: 503 });
-        return Response.json(rows);
-      }
-      if (url.endsWith("/api/providers")) return Response.json(providers);
-      if (url.endsWith("/api/selected-models")) return Response.json({ selected: {} });
-      if (url.endsWith("/api/provider-context-caps")) return Response.json({ caps: {} });
-      if (url.endsWith("/api/aliases")) return Response.json({ providers: {}, models: {}, defaults: { global: false, providers: {} } });
-      if (url.endsWith("/api/combos")) return Response.json({ combos: [] });
-      if (url.endsWith("/api/shadow-call-settings")) return Response.json({ enabled: false, model: "" });
-      if (url.endsWith("/api/v2")) return Response.json({ enabled: false, agentsMaxThreadsConflict: false, multiAgentMode: "default" });
-      return new Response(null, { status: 404 });
-    }) as typeof fetch;
-    container = testWindow.document.createElement("div");
-    testWindow.document.body.appendChild(container as never);
+    dom.setFetch((async (input, init) => {
+          const url = String(input);
+          if (url.endsWith("/api/providers/xai-demo/model-costs")) {
+            if (init?.method === "PUT") {
+              const body = JSON.parse(String(init.body)) as Mutation;
+              mutations.push(body);
+              if (putGate) await putGate.promise;
+              if (body.cost === null) delete modelCosts[body.modelId];
+              else modelCosts[body.modelId] = body.cost;
+              rows = rows.map(row => row.provider === "xai-demo" && row.id === body.modelId
+                ? { ...row, manualPricing: body.cost !== null } : row);
+              return putResponse ? putResponse(body) : Response.json({ ok: true, provider: "xai-demo", ...body });
+            }
+            reads.push({ url, init });
+            if (getGate) await getGate.promise;
+            if (getFailure) return Response.json({ error: "unavailable" }, { status: 503 });
+            return getResponse ? getResponse() : Response.json({
+              provider: "xai-demo", modelCosts, ...(storedMultiplier === null ? {} : { priceMultiplier: storedMultiplier }),
+            });
+          }
+          if (url.endsWith("/api/providers/xai-demo/price-multiplier")) {
+            const body = JSON.parse(String(init!.body)) as { multiplier: number | null };
+            multiplierPuts.push(body);
+            storedMultiplier = body.multiplier;
+            if (multiplierReceiptLost) throw new TypeError("connection dropped after persisting");
+            return Response.json({ ok: true, provider: "xai-demo", multiplier: body.multiplier });
+          }
+          if (url.endsWith("/api/pricing/refresh")) {
+            pricingRefreshes++;
+            return pricingRefreshResponse ? pricingRefreshResponse() : Response.json({
+              ok: true, sources: { "models-dev": { ok: true, count: 3 }, openrouter: { ok: true, count: 2 } },
+            });
+          }
+          if (url.endsWith("/api/models")) {
+            catalogReads++;
+            if (catalogGate) await catalogGate.promise;
+            if (catalogFailure) return Response.json({ error: "unavailable" }, { status: 503 });
+            return Response.json(rows);
+          }
+          if (url.endsWith("/api/providers")) return Response.json(providers);
+          if (url.endsWith("/api/selected-models")) return Response.json({ selected: {} });
+          if (url.endsWith("/api/provider-context-caps")) return Response.json({ caps: {} });
+          if (url.endsWith("/api/aliases")) return Response.json({ providers: {}, models: {}, defaults: { global: false, providers: {} } });
+          if (url.endsWith("/api/combos")) return Response.json({ combos: [] });
+          if (url.endsWith("/api/shadow-call-settings")) return Response.json({ enabled: false, model: "" });
+          if (url.endsWith("/api/v2")) return Response.json({ enabled: false, agentsMaxThreadsConflict: false, multiAgentMode: "default" });
+          return new Response(null, { status: 404 });
+        }) as typeof fetch);
     root = null;
   });
 
   afterEach(async () => {
-    clearClientResourceStoresForTests();
-    if (root) await act(async () => root!.unmount());
-    getGate?.resolve();
-    putGate?.resolve();
-    catalogGate?.resolve();
-    testWindow.close();
-    for (const key of globals) {
-      const descriptor = previousGlobals[key];
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
+    try {
+      clearClientResourceStoresForTests();
+      await dom.unmount(root);
+    } finally {
+      try {
+        getGate?.resolve();
+        putGate?.resolve();
+        catalogGate?.resolve();
+      } finally {
+        try {
+          clearClientResourceStoresForTests();
+        } finally {
+          await dom.teardown();
+        }
+      }
     }
   });
 
@@ -153,7 +170,7 @@ describe("Models manual price editor", () => {
   }
 
   function inputs(): HTMLInputElement[] {
-    return [...container.querySelectorAll<HTMLInputElement>('dialog input[type="number"]')];
+    return [...container.querySelectorAll<HTMLInputElement>('dialog input[type="number"]:not([id$="-multiplier"])')];
   }
 
   function button(label: string): HTMLButtonElement {
@@ -626,5 +643,178 @@ describe("Models manual price editor", () => {
     await act(async () => putGate!.resolve());
     await flush();
     expect(container.querySelector("dialog")).toBeNull();
+  });
+  describe("price source, adoption, refresh and relay multiplier", () => {
+    const AUTO = { source: "models-dev" as const, input: 0.3, output: 1.2, cacheRead: 0.03, cacheWrite: 0,
+      fetchedAt: "2026-11-13T00:00:00.000Z" };
+
+    function chip(model: string): HTMLElement {
+      return trigger(model).closest(".models-model-row")!.querySelector<HTMLElement>("[data-price-source]")!;
+    }
+
+    function setRows(price: ModelRow["price"]) {
+      rows = rows.map(row => row.id === "vendor/custom" ? { ...row, price } : row);
+    }
+
+    test("non-official routed rows show their price source chip with rates in the tooltip", async () => {
+      rows = rows.map(row => row.id === "vendor/custom"
+        ? { ...row, price: { ...AUTO, multiplier: 1.5, apiEquivalent: true as const } } : row);
+      await mount();
+      expect(chip("xai-demo/grok-4.6").dataset.priceSource).toBe("manual");
+      const automatic = chip("xai-demo/vendor/custom");
+      expect(automatic.dataset.priceSource).toBe("models-dev");
+      expect(automatic.textContent).toBe("models.dev price");
+      expect(automatic.title).toContain("input 0.3, output 1.2, cache read 0.03, cache write 0");
+      expect(automatic.title).toContain("×1.5");
+      expect(automatic.title).toContain("API-equivalent estimate");
+      expect(container.querySelector("[aria-label='Edit price for combo/balanced']")).toBeNull();
+    });
+
+    test("Automatic price block explains a manual price in effect and offers no adoption", async () => {
+      rows = rows.map(row => row.id === "grok-4.6" ? { ...row, price: { source: "manual" as const, ...SAVED } } : row);
+      await mount();
+      await open();
+      expect(container.querySelector("dialog")!.textContent).toContain("A manual price is in effect for this model");
+      expect(button("Adopt as manual")).toBeUndefined();
+    });
+
+    test("Adopt as manual saves the shown automatic rates through the model-costs PUT and closes", async () => {
+      setRows(AUTO);
+      await mount();
+      await open("xai-demo/vendor/custom");
+      expect(container.querySelector("dialog")!.textContent).toContain("models.dev price");
+      await click("Adopt as manual");
+      expect(mutations).toEqual([{ modelId: "vendor/custom", cost: { input: 0.3, output: 1.2, cacheRead: 0.03, cacheWrite: 0 } }]);
+      expect(container.querySelector("dialog")).toBeNull();
+    });
+
+    test("Refresh prices posts, reloads the list, and keeps the dialog open showing the new price", async () => {
+      await mount();
+      await open("xai-demo/vendor/custom");
+      expect(container.querySelector("dialog")!.textContent).toContain("No automatic price is known");
+      expect(chip("xai-demo/vendor/custom").dataset.priceSource).toBe("unknown");
+      setRows(AUTO);
+      const before = catalogReads;
+      await click("Refresh prices");
+      expect(pricingRefreshes).toBe(1);
+      expect(catalogReads).toBeGreaterThan(before);
+      expect(container.querySelector("dialog")).not.toBeNull();
+      expect(container.querySelector("dialog")!.textContent).toContain("models.dev price");
+      expect(button("Adopt as manual").disabled).toBe(false);
+      expect(chip("xai-demo/vendor/custom").dataset.priceSource).toBe("models-dev");
+    });
+
+    test("Refresh prices reports failure when every source failed and unlocks editing", async () => {
+      pricingRefreshResponse = () => Response.json({ ok: true, sources: { "models-dev": { ok: false }, openrouter: { ok: false } } });
+      await mount();
+      await open("xai-demo/vendor/custom");
+      await click("Refresh prices");
+      expect(container.querySelector('dialog [role="alert"]')!.textContent).toContain("Could not refresh the online price catalogs");
+      expect(button("Save").disabled).toBe(false);
+    });
+
+    test("a refresh-list retry after a failed Refresh prices keeps the dialog open with the unsaved rate draft", async () => {
+      await mount();
+      await open();
+      await fill(["4", "5"]);
+      catalogFailure = true;
+      await click("Refresh prices");
+      expect(container.querySelector('dialog [role="alert"]')).not.toBeNull();
+      catalogFailure = false;
+      await click("Refresh list");
+      expect(container.querySelector("dialog")).not.toBeNull();
+      expect(inputs().slice(0, 2).map(input => input.value)).toEqual(["4", "5"]);
+      expect(inputs()[0]!.disabled).toBe(false);
+      expect(mutations).toHaveLength(0);
+      await click("Save");
+      expect(mutations).toHaveLength(1);
+      expect(container.querySelector("dialog")).toBeNull();
+    });
+
+    test("a multiplier write with a lost receipt recovers the persisted value before editing", async () => {
+      await mount();
+      await open();
+      await fill(["4", "5"]);
+      const field = () => container.querySelector<HTMLInputElement>('dialog input[id$="-multiplier"]')!;
+      const setField = async (value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(testWindow.HTMLInputElement.prototype, "value")!.set!.call(field(), value);
+        field().dispatchEvent(new testWindow.Event("input", { bubbles: true }));
+      });
+      await setField("0.5");
+      multiplierReceiptLost = true;
+      await click("Save multiplier");
+      expect(container.querySelector('dialog [role="alert"]')!.textContent).toContain("may have changed");
+      expect(inputs()[0]!.disabled).toBe(true);
+      multiplierReceiptLost = false;
+      await click("Reload price");
+      expect(field().value).toBe("0.5");
+      expect(inputs().slice(0, 2).map(input => input.value)).toEqual(["4", "5"]);
+      await setField("");
+      expect(button("Save multiplier").disabled).toBe(false);
+      await click("Save multiplier");
+      expect(multiplierPuts.at(-1)).toEqual({ multiplier: null });
+      expect(storedMultiplier).toBeNull();
+    });
+
+    test("multiplier recovery reloads the catalog before enabling adoption and blocks adoption if reload fails", async () => {
+      setRows(AUTO);
+      await mount();
+      await open("xai-demo/vendor/custom");
+      await fill(["4", "5"]);
+      const field = () => container.querySelector<HTMLInputElement>('dialog input[id$="-multiplier"]')!;
+      const setField = async (value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(testWindow.HTMLInputElement.prototype, "value")!.set!.call(field(), value);
+        field().dispatchEvent(new testWindow.Event("input", { bubbles: true }));
+      });
+      await setField("2");
+      multiplierReceiptLost = true;
+      await click("Save multiplier");
+      expect(container.querySelector('dialog [role="alert"]')!.textContent).toContain("may have changed");
+      expect(button("Adopt as manual").disabled).toBe(true);
+      // Server persisted multiplier=2, so the refreshed catalog reports scaled automatic rates.
+      setRows({ ...AUTO, input: 0.6, output: 2.4, cacheRead: 0.06, cacheWrite: 0, multiplier: 2 });
+      multiplierReceiptLost = false;
+      catalogFailure = true;
+      await click("Reload price");
+      expect(button("Adopt as manual").disabled).toBe(true);
+      expect(container.querySelector('dialog [role="alert"]')!.textContent).toContain("Editing stays locked");
+      expect(inputs().slice(0, 2).map(input => input.value)).toEqual(["4", "5"]);
+      catalogFailure = false;
+      const before = catalogReads;
+      await click("Reload price");
+      expect(catalogReads).toBeGreaterThan(before);
+      expect(field().value).toBe("2");
+      expect(inputs().slice(0, 2).map(input => input.value)).toEqual(["4", "5"]);
+      expect(button("Adopt as manual").disabled).toBe(false);
+      await click("Adopt as manual");
+      expect(mutations).toEqual([{ modelId: "vendor/custom", cost: { input: 0.6, output: 2.4, cacheRead: 0.06, cacheWrite: 0 } }]);
+      expect(container.querySelector("dialog")).toBeNull();
+    });
+
+    test("relay multiplier loads from the GET, saves a number, clears with null, and rejects invalid text", async () => {
+      storedMultiplier = 2;
+      await mount();
+      await open();
+      const field = () => container.querySelector<HTMLInputElement>('dialog input[id$="-multiplier"]')!;
+      const setField = async (value: string) => act(async () => {
+        Object.getOwnPropertyDescriptor(testWindow.HTMLInputElement.prototype, "value")!.set!.call(field(), value);
+        field().dispatchEvent(new testWindow.Event("input", { bubbles: true }));
+      });
+      expect(field().value).toBe("2");
+      expect(button("Save multiplier").disabled).toBe(true);
+      await setField("1500");
+      await click("Save multiplier");
+      expect(multiplierPuts).toHaveLength(0);
+      expect(container.querySelector('dialog [role="alert"]')!.textContent).toContain("greater than 0 and at most 1000");
+      await setField("1.25");
+      await click("Save multiplier");
+      expect(multiplierPuts).toEqual([{ multiplier: 1.25 }]);
+      expect(mutations).toHaveLength(0);
+      expect(container.querySelector("dialog")).not.toBeNull();
+      await setField("");
+      await click("Save multiplier");
+      expect(multiplierPuts.at(-1)).toEqual({ multiplier: null });
+      expect(field().value).toBe("");
+    });
   });
 });

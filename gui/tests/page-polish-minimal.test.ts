@@ -36,7 +36,7 @@ describe("page polish", () => {
     expect(subagents).not.toContain("swi-featured-hint");
     // The "?" beside the counter is a HelpTip: a focusable Tooltip trigger named by orderHintAria.
     expect(subagents).toContain('<HelpTip label={t("sub.orderHintAria")}><Trans k="sub.orderHint" cmd="spawn_agent" /></HelpTip>');
-    expect(read("../src/components/v2-subagents/frame.tsx")).toContain("<Tooltip content={children}");
+    expect(read("../src/components/shared/HelpDisclosure.tsx")).toContain("<Tooltip content={children}");
     const at = delegation.indexOf('<details className="swi-advanced">');
     expect(at).toBeGreaterThan(-1);
     expect(delegation).not.toMatch(/<details className="swi-advanced"[^>]*\bopen\b/);
@@ -59,6 +59,6 @@ describe("page polish", () => {
     // dry-run form during creation is exactly the dead weight this removes.
     expect(routing).toContain("{selected && (\n      <div className=\"panel\"");
     expect(routing).not.toContain("{draft && (\n      <div className=\"panel\"");
-    expect(routing).toContain("{profiles.length > 0 && (\n      <div className=\"panel\"");
+    expect(routing.match(/.*<RoutingAnalyticsPanel /g)).toEqual(["      {profiles.length > 0 ? <RoutingAnalyticsPanel "]);
   });
 });

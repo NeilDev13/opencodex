@@ -1,3 +1,6 @@
+import type { OcxConfig } from "../../types";
+import { codexAccountNamespaceEntries } from "../account-namespaces";
+import { cachedCodexUltraFastModelsByAccount } from "../model-entitlements";
 import type { RawEntry } from "./parsing";
 import { trustedAccountBoundNativeCatalogSlug } from "./account-models";
 import { NATIVE_GPT6_ASTRA_MODEL, NATIVE_GPT61_SOL_MODEL, NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL } from "./native-models";
@@ -64,16 +67,7 @@ export function nativeUltraFastSlug(entry: RawEntry): string | undefined {
   return slug !== undefined && NATIVE_ULTRAFAST_MODELS.has(slug) ? slug : undefined;
 }
 
-/**
- * Add (enabled) or withdraw (disabled) the documented Ultrafast choice on an eligible native row.
- *
- * Enabling appends the descriptor to `service_tiers` and "ultrafast" to the deprecated
- * `additional_speed_tiers` mirror, after the existing Fast tier and only when absent, and records
- * each field it filled in the provenance marker. A repeated sync is a no-op and an
- * operator-written Ultrafast entry wins. Disabling removes only what the marker names (and only
- * the unedited generated descriptor), then drops the marker; rows without it are left as they
- * are. The catalog default tier is never set.
- */
+/** Add (enabled) or withdraw (disabled) the documented Ultrafast choice on an eligible native row. */
 export function applyNativeUltraFastTier(entry: RawEntry, enabled: boolean): void {
   const owned = generatedFields(entry);
   if (nativeUltraFastSlug(entry) === undefined) {
@@ -105,4 +99,21 @@ export function applyNativeUltraFastTier(entry: RawEntry, enabled: boolean): voi
     if (kept.length > 0) entry.additional_speed_tiers = kept;
     else delete entry.additional_speed_tiers;
   }
+}
+
+/** Capture display-only roster evidence by public selector for a catalog generation. */
+export function observedUltraFastModelsBySelector(config: OcxConfig): ReadonlyMap<string, readonly string[]> {
+  const observed = cachedCodexUltraFastModelsByAccount(config);
+  return new Map(codexAccountNamespaceEntries(config).flatMap(([selector, accountId]) => {
+    const models = observed.get(accountId);
+    return models === undefined ? [] : [[selector, models] as const];
+  }));
+}
+
+/** Unknown evidence retains the switch-driven choice; confirmed absence only withdraws ours. */
+export function nativeUltraFastTierEnabled(entry: RawEntry, enabled: boolean, observed: ReadonlyMap<string, readonly string[]>): boolean {
+  const model = trustedAccountBoundNativeCatalogSlug(entry);
+  if (!enabled || model === undefined || typeof entry.slug !== "string") return enabled;
+  const models = observed.get(entry.slug.slice(0, entry.slug.indexOf("/")));
+  return models === undefined || models.includes(model);
 }

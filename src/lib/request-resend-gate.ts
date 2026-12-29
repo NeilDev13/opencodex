@@ -1,24 +1,4 @@
-/**
- * Whether one leg of a logical request may send it again, asked in the #5266 vocabulary.
- *
- * Two pull requests arrived at this question from opposite sides of the response head. #4942
- * asked it for a connection that died before any head; #4989 asked it for an SSE body that
- * died after the head while carrying only control events. Both are the same row of the stage
- * table: a stage the caller observed nothing at, with a cause that cannot prove the origin did
- * not run the turn. A Codex WebSocket that dies under its create frame before any Responses
- * event (#4191) is that row a third time. `resendPermission` answers `refused-ambiguous` for all
- * of them, and request-failure-model.ts already names the only thing that may override that
- * answer -- a narrowly scoped recovery a maintainer opted into and bounded.
- *
- * One override, not two. The reason this module exists rather than a boolean in each caller is
- * that a request which resets before the head and again after it would otherwise buy a
- * replacement send on each side, and the second one is exactly the duplicated inference the
- * refusal exists to prevent. The allowance is claimed HERE, at the moment of authorisation, so
- * a caller cannot ask without paying.
- *
- * MUST stay a leaf. It imports the vocabulary as values and everything else as types, so it
- * reaches no request path that did not already have it.
- */
+import { sealTurnReplay } from "./turn-replay-gate";
 import {
   causeForRecoveryKind,
   permitsResend,
@@ -89,16 +69,8 @@ export type ResendDecision =
   }
   | ResendDecisionBase & { readonly allowed: false; readonly refusal: ResendRefusal };
 
-/**
- * Decide whether this proxy may send the request again after a failure at `stage` caused by
- * `cause`, spending `allowance` when the table refuses only because the upstream state is
- * unknown.
- *
- * The allowance is touched on exactly one path: a decision the table would otherwise refuse as
- * ambiguous, for a request whose body the caller has judged replayable. A committed or futile
- * failure never reaches it, so a turn that already produced output cannot quietly drain the
- * replacement a later ambiguous reset would have been entitled to.
- */
+// Decide whether this proxy may send the request again after a failure at `stage` caused by `cause`,
+// spending `allowance` when the table refuses only because the upstream state is unknown.
 export function authorizeResend(
   stage: RequestFailureStage,
   cause: RequestFailureCause,
@@ -112,24 +84,23 @@ export function authorizeResend(
   }
   if (permission === "refused-committed") return { ...base, allowed: false, refusal: "committed" };
   if (permission === "refused-futile") return { ...base, allowed: false, refusal: "futile" };
-  if (!allowance) return { ...base, allowed: false, refusal: "ambiguous-no-policy" };
+  // From here the send's outcome is unknown and it is not being replaced: the turn is sealed
+  // unless the operator allowance grants this one replacement (src/lib/turn-replay-gate.ts).
+  const stands = (refusal: "ambiguous-no-policy" | "ambiguous-request-not-replayable" | "ambiguous-allowance-spent"): ResendDecision => {
+    sealTurnReplay("non-replayable");
+    return { ...base, allowed: false, refusal };
+  };
+  if (!allowance) return stands("ambiguous-no-policy");
   if (!allowance.selfContained) {
-    return { ...base, allowed: false, refusal: "ambiguous-request-not-replayable" };
+    return stands("ambiguous-request-not-replayable");
   }
   // Claimed last, and only here. Asking earlier would spend the request's one replacement on a
   // question whose answer was already no.
-  if (!allowance.claim()) return { ...base, allowed: false, refusal: "ambiguous-allowance-spent" };
+  if (!allowance.claim()) return stands("ambiguous-allowance-spent");
   return { ...base, allowed: true, sendClass: resendSendClass(cause), spentOperatorAllowance: true };
 }
 
-/**
- * The same decision, asked in terms of the recovery this proxy will RECORD for the send.
- *
- * Deriving the cause from the recorded kind is what keeps the log honest: the reason an
- * operator reads beside a send count is the reason the gate weighed, because it is the same
- * value. A call site that recorded one kind and reasoned about another is how a send count
- * stops meaning anything.
- */
+/** The same decision, asked in terms of the recovery this proxy will RECORD for the send. */
 export function authorizeResendForRecovery(
   stage: RequestFailureStage,
   kind: AttemptRecoveryKind,

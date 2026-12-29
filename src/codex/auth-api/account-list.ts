@@ -1,9 +1,13 @@
+import { assertPersistedConfigNotNewer } from "../../config/persisted-mutation";
+import { isConfigWriteRefusal } from "../../config/write-refusal";
+import { codexAccountCircuitState, type PoolCircuitState } from "../../providers/account-pool/circuit-state";
+import { cachedCodexUltraFastModelsByAccount } from "../model-entitlements";
 import { getMainAccountExternalUsageWarning, type MainAccountExternalUsageWarning } from "../main-account-external-usage";
 import { codexCreditsDtoField, hasCodexCreditsObservation, pruneCodexCredits } from "../credits";
 import type { CodexCredits } from "../credits";
 import { codexAccountLogLabel } from "../account-label";
 import { codexAccountRecordFromSnapshot, loadCodexAccountRecordSnapshot, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf, getCodexAccountCredential, getValidCodexToken, isCodexAccountGenerationLive, readCodexAccountRecord } from "../account-store";
-import { getAccountQuota, getAccountWeeklyQuotaConflicts, isCodexQuotaExhausted, setAccountQuotaFromParsed, withoutRetiredCodexQuota } from "../quota";
+import { getAccountQuota, getAccountWeeklyQuotaConflicts, hasCurrentMainShortWindowAbsence, hasCurrentPoolShortWindowAbsence, isCodexQuotaExhausted, setAccountQuotaFromParsed, withoutRetiredCodexQuota } from "../quota";
 import type { StoredAccountQuota } from "../quota";
 import { ConfigMutationLockError, mutatePersistedConfig } from "../../config";
 import { reconcileMainCodexAccountRuntimeState } from "../account-lifecycle";
@@ -13,6 +17,7 @@ import { codexAccountUsesRemainingQuota } from "../account-use-remaining";
 import { getCodexAccountPriority } from "../account-priority";
 import { getCodexAccountAutoSwitchThresholdOverride } from "../account-auto-switch";
 import { clearThreadAccountMapForAccount, isCodexAccountPlanExcluded, reconcileCodexActiveAfterExclusion } from "../routing";
+import { persistRoutingSelection } from "../routing/active-account";
 import { codexPlanValue, isThirtyDayOnlyCodexPlan } from "../plan";
 import { isAccountNeedsReauth, markAccountNeedsReauth } from "../account-runtime-state";
 import { getValidMainAccountToken, isMainAccountRefreshGrantRejected, MAIN_CODEX_ACCOUNT_ID } from "../main-account";
@@ -31,15 +36,13 @@ import type { AdmissionLease } from "../../lib/admission";
 import { tryAcquireNativeMainProfileClaim } from "../native-main-admission";
 import { withNativeMainCredentialClaim, isNativeMainClaimUnavailable, isNativeMainObservationUnavailable } from "./http";
 import { fetchMainAccountInfoAttempt, EMPTY_MAIN_ACCOUNT_INFO, mainResetCreditsForCurrentIdentity } from "./main-account-probe";
-import { fetchPoolAccountQuota, PoolQuotaProbeBusyError, POOL_QUOTA_REFRESH_CONCURRENCY } from "./pool-quota-probe";
+import { cachedPoolAccountQuota, fetchPoolAccountQuota, PoolQuotaProbeBusyError, POOL_QUOTA_REFRESH_CONCURRENCY } from "./pool-quota-probe";
 import type { PoolQuotaResult } from "./pool-quota-probe";
 import { getRuntimeConfig, configuredPoolAccount, mapWithConcurrency } from "./runtime-config";
 import { isPassiveRead } from "../../lib/passive-read";
 import { configuredAdminToken } from "../../lib/admin-secrets";
-import { nativeUserIdClaims } from "../reserve-availability";
-import { extractAccountIdClaims } from "../../oauth/chatgpt";
-import { codexUpstreamAccountKey } from "./account-identity";
-import { CODEX_MAIN_DUPLICATE_ACTION, configuredCodexMainDuplicate, getObservedMainCodexCollisionIdentity } from "../collision-identity";
+import { codexBearerAccountKey, codexUpstreamAccountKey } from "./account-identity";
+import { CODEX_MAIN_DUPLICATE_ACTION, configuredCodexMainDuplicate, getObservedMainCodexCollisionIdentity, getObservedMainCodexMember } from "../collision-identity";
 
 export function quotaForPlan<T extends Omit<StoredAccountQuota, "updatedAt"> | StoredAccountQuota | null>(
   quota: T,
@@ -56,39 +59,30 @@ export function quotaForPlan<T extends Omit<StoredAccountQuota, "updatedAt"> | S
     ...(quotaWindows.shortPercent !== undefined ? { shortPercent: quotaWindows.shortPercent } : {}),
     ...(quotaWindows.shortResetAt !== undefined ? { shortResetAt: quotaWindows.shortResetAt } : {}),
     ...(quotaWindows.shortWindowSeconds !== undefined ? { shortWindowSeconds: quotaWindows.shortWindowSeconds } : {}),
+    ...(quotaWindows.shortWindowAbsent === true ? { shortWindowAbsent: true } : {}),
     ...(quotaWindows.customWindows !== undefined ? { customWindows: quotaWindows.customWindows } : {}),
     ...(quotaWindows.resetCredits !== undefined ? { resetCredits: quotaWindows.resetCredits } : {}),
     ...("updatedAt" in quotaWindows ? { updatedAt: quotaWindows.updatedAt } : {}),
   } as T;
 }
 
-/**
- * The main account is the only account whose DTO quota comes from the raw WHAM parse
- * result instead of the merged store: `poolAccountDto` serializes what
- * `commitPoolQuotaResponse` read back out of `getAccountQuota()`, while the main DTO
- * spreads `mainInfo.quota` directly. `/wham/usage` carries `rate_limit_reset_credits`
- * only intermittently, and the store exists to bridge that gap
- * (`setAccountQuotaFromParsed` carries an existing `resetCredits` forward when the new
- * snapshot omits it), so the main card lost its ticket badge on every response that
- * happened to omit the summary while pool cards kept theirs.
- *
- * Only `resetCredits` is carried, deliberately, and only from an identity-tagged
- * in-process observation rather than the alias-keyed store. The window fields have
- * *clearing* semantics — a monthly-only snapshot must drop a stale weekly value (#382) —
- * so reinstating the whole stored object would resurrect a window the parse meant to
- * clear whenever the store write was refused by generation gating. A freshly parsed value
- * always wins, including `0`: zero is defined, so it never takes the fill branch.
- */
+// The main account is the only account whose DTO quota comes from the raw WHAM parse result instead
+// of the merged store: `poolAccountDto` serializes what `commitPoolQuotaResponse` read back out of
+// `getAccountQuota()`, while the main DTO spreads `mainInfo.quota` directly.
 export function mainQuotaWithCarriedResetCredits(
   parsed: Omit<StoredAccountQuota, "updatedAt">,
 ): StoredAccountQuota {
   const carried = parsed.resetCredits === undefined
     ? mainResetCreditsForCurrentIdentity()
     : undefined;
+  const stored = getAccountQuota(MAIN_CODEX_ACCOUNT_ID);
+  const { shortWindowAbsent, ...display } = parsed;
   return {
-    ...parsed,
+    ...display,
+    // A newer accepted quota observation can retract the proof before the next Main WHAM read.
+    ...(shortWindowAbsent === true && hasCurrentMainShortWindowAbsence() ? { shortWindowAbsent: true } : {}),
     ...(carried !== undefined ? { resetCredits: carried } : {}),
-    updatedAt: getAccountQuota(MAIN_CODEX_ACCOUNT_ID)?.updatedAt ?? Date.now(),
+    updatedAt: stored?.updatedAt ?? Date.now(),
   };
 }
 
@@ -124,10 +118,6 @@ export function poolAccountDto(
   priority: number,
   maskEmails: boolean,
   upstreamAccountKey?: string,
-  /**
-   * This account's credential record from the caller's one store snapshot. A roster listing
-   * passes it so the row costs no store read; a lone caller omits it and the row reads once.
-   */
   storeRecord?: CodexAccountCredentialRecord | null,
 ): CodexAuthAccountDto {
   const plan = codexPlanValue(account.plan);
@@ -146,6 +136,7 @@ export function poolAccountDto(
     : rawReauthReason;
   const health = projectCodexAccountHealth({
     accountId: account.id,
+    storeRecord,
     needsReauth,
     reauthReason: needsReauth ? healthReason : undefined,
   });
@@ -156,6 +147,11 @@ export function poolAccountDto(
   const duplicateMain = configuredCodexMainDuplicate(config, account.id);
   const record = storeRecord !== undefined ? storeRecord : readPoolRecordOnce(account.id);
   const weeklyQuotaConflicts = getAccountWeeklyQuotaConflicts(account.id, record);
+  const displayQuota = quota ? { ...quota } : null;
+  const currentQuota = displayQuota?.shortWindowAbsent === true ? getAccountQuota(account.id) : null;
+  if (displayQuota?.shortWindowAbsent === true && (!quotaResult.quota || !currentQuota
+    || !hasCurrentPoolShortWindowAbsence(quotaResult.quota, record)
+    || !hasCurrentPoolShortWindowAbsence(currentQuota, record))) delete displayQuota.shortWindowAbsent;
   return {
     id: account.id,
     slotId: account.id,
@@ -172,7 +168,7 @@ export function poolAccountDto(
     autoSwitchThresholdOverride: getCodexAccountAutoSwitchThresholdOverride(config, account.id),
     creditsAfterLimit: codexAccountUsesCreditsAfterLimit(config, account.id),
     useRemainingQuota: codexAccountUsesRemainingQuota(config, account.id),
-    quota: quota ? { ...quota } : null,
+    quota: displayQuota,
     ...(weeklyQuotaConflicts.length > 0 ? { weeklyQuotaConflicts } : {}),
     ...codexCreditsDtoField(config, account.id, poolQuotaHistoryIdentityOf(record) ?? null),
     needsReauth: needsReauth || health.status === "reauth_required",
@@ -186,13 +182,13 @@ export function poolAccountDto(
     } : {}),
     hasCredential,
     ...(quotaResult.quotaProbeSkipped ? { quotaProbeSkipped: true as const } : {}),
+    circuitState: codexAccountCircuitState(account.id),
     ...oauthAccountHealthFields("codex", account.id, health),
   };
 }
 
 export interface CodexAuthAccountDto {
   id: string;
-  /** Registered slot identity; equal to id, including __main__ for native Codex. */
   slotId: string;
   slotKind: "native-main" | "pool";
   /** Opaque local join key, present only with account and user claims. */
@@ -204,7 +200,6 @@ export interface CodexAuthAccountDto {
   isMain: boolean;
   paused: boolean;
   pauseDetails?: import("../../types/account-auto-pause").AccountPauseDetails;
-  /** Selection order; higher is used earlier. Always present, 0 when unset. */
   priority: number;
   /** Null inherits the global usage-switch threshold; 0 disables it for this account. */
   autoSwitchThresholdOverride: number | null;
@@ -215,17 +210,16 @@ export interface CodexAuthAccountDto {
   /** Live weekly windows this account reported in contradiction (#8574); display only. */
   weeklyQuotaConflicts?: import("../quota-window-conflict").WeeklyWindowConflict[];
   credits?: CodexCredits;
+  /** Cached observed evidence for display, not a dispatch promise. */
+  ultraFast?: { allowed: boolean; models?: string[] };
   needsReauth?: boolean;
-  /**
-   * Which of the independent causes behind `needsReauth` fired. Present only when the account
-   * needs the operator; `/api/oauth/accounts` already carries the same field name.
-   */
   reauthReason?: CodexAccountReauthReason;
   /** Plan policy is automatic-only; duplicate-main exclusions also apply to explicit routes. */
   selectionExcludedReason?: "plan_excluded" | "duplicate_main";
   selectionExcludedAction?: string;
   selectionExcludedPlan?: string;
   hasCredential: boolean;
+  circuitState: PoolCircuitState;
   health: OAuthAccountHealth;
   healthLabel: OAuthHealthLabel;
   healthSummary: string;
@@ -308,6 +302,39 @@ export interface CodexAuthAccountsSnapshot {
   mainIdentityGeneration: number;
 }
 
+export function ultraFastAccountDto(config: OcxConfig, accountId: string, observed: ReadonlyMap<string, readonly string[]>): NonNullable<CodexAuthAccountDto["ultraFast"]> {
+  const models = observed.get(accountId);
+  return { allowed: config.ultraFastAccountIds === undefined || config.ultraFastAccountIds.includes(accountId),
+    ...(models !== undefined ? { models: [...models] } : {}) };
+}
+
+// A fully cached listing can finish synchronously. On a miss, let the probe workers
+// read live credentials at dispatch and reload the store after they all settle.
+function cachedPoolListing(accounts: CodexAccount[], passive: boolean, showCredits: boolean) {
+  const records = loadCodexAccountRecordSnapshot();
+  const rows: { accountId: string; quotaResult: PoolQuotaResult }[] = [];
+  for (const { id } of accounts) {
+    const record = codexAccountRecordFromSnapshot(records, id);
+    if (!record?.credential || record.deletedAt != null) {
+      rows.push({ accountId: id, quotaResult: { quota: null, needsReauth: true } });
+      continue;
+    }
+    const quota = getAccountQuota(id);
+    if (passive) {
+      rows.push({ accountId: id, quotaResult: {
+        quota, needsReauth: false, credentialGeneration: record.generation, quotaProbeSkipped: true,
+      } });
+      continue;
+    }
+    const identity = showCredits ? poolQuotaHistoryIdentityOf(record) : undefined;
+    if (identity && !hasCodexCreditsObservation(id, identity)) return null;
+    const quotaResult = cachedPoolAccountQuota(quota, record);
+    if (!quotaResult) return null;
+    rows.push({ accountId: id, quotaResult });
+  }
+  return { records, rows };
+}
+
 export async function listCodexAuthAccountsSnapshot(
   config: OcxConfig,
   forceRefresh = false,
@@ -326,19 +353,13 @@ export async function listCodexAuthAccountsSnapshot(
     ? { info: getMainAccountInfoCache() ?? EMPTY_MAIN_ACCOUNT_INFO, credentialChecked: false, hasCredential: false,
       identityGeneration: captureMainAccountIdentityGeneration() }
     : await fetchMainAccountInfoAttempt(forceRefresh, 1, undefined, false, forceRefresh, false, runtimeConfig);
-  const observedMainIdentity = getObservedMainCodexCollisionIdentity();
-  const refreshedPool = await mapWithConcurrency(poolAccounts, POOL_QUOTA_REFRESH_CONCURRENCY, async account => {
+  const observedMainMember = getObservedMainCodexMember();
+  const cached = passive || !forceRefresh ? cachedPoolListing(poolAccounts, passive, runtimeConfig.showCodexCredits === true) : null;
+  const refreshedPool = cached?.rows ?? await mapWithConcurrency(poolAccounts, POOL_QUOTA_REFRESH_CONCURRENCY, async account => {
     const cred = getCodexAccountCredential(account.id);
     let quotaResult: PoolQuotaResult;
     if (!cred) {
       quotaResult = { quota: null, needsReauth: true };
-    } else if (passive) {
-      quotaResult = {
-        quota: getAccountQuota(account.id),
-        needsReauth: false,
-        credentialGeneration: readCodexAccountRecord(account.id)?.generation,
-        quotaProbeSkipped: true,
-      };
     } else {
       try {
         // Credits are process-local while pool quota is hydrated from disk, so right after a
@@ -372,13 +393,12 @@ export async function listCodexAuthAccountsSnapshot(
   });
   reconcileFreshPoolAccountPlans(runtimeConfig, planUpdates);
 
-  // One store snapshot for every row's history identity and credential generation, read after
-  // the probes settle so a refresh during them is already visible.
-  const storeRecords = loadCodexAccountRecordSnapshot();
+  const storeRecords = cached?.records ?? loadCodexAccountRecordSnapshot();
   const withQuota = refreshedPool.flatMap(({ accountId, quotaResult }) => {
     const currentAccount = configuredPoolAccount(runtimeConfig, accountId);
     if (!currentAccount) return [];
-    const currentCredential = getCodexAccountCredential(accountId);
+    const record = codexAccountRecordFromSnapshot(storeRecords, accountId);
+    const currentCredential = record?.deletedAt == null ? record?.credential : null;
     if (!currentCredential) {
       return [poolAccountDto(
         runtimeConfig,
@@ -389,12 +409,12 @@ export async function listCodexAuthAccountsSnapshot(
         getCodexAccountPriority(runtimeConfig, accountId),
         maskEmails,
         undefined,
-        codexAccountRecordFromSnapshot(storeRecords, accountId),
+        record,
       )];
     }
     const resultGeneration = quotaResult.credentialGeneration ?? quotaResult.freshCredentialGeneration;
     const generationLive = resultGeneration === undefined
-      || isCodexAccountGenerationLive(accountId, resultGeneration);
+      || record?.generation === resultGeneration;
     const effectiveQuotaResult = !generationLive
       ? { quota: null, needsReauth: false }
       : quotaResult;
@@ -403,10 +423,6 @@ export async function listCodexAuthAccountsSnapshot(
     const dtoAccount = generationLive && quotaResult.freshPlan
       ? { ...currentAccount, plan: quotaResult.freshPlan }
       : currentAccount;
-    const user = nativeUserIdClaims(currentCredential.accessToken);
-    const accountClaim = extractAccountIdClaims(currentCredential.accessToken);
-    const verifiedAccountId = !accountClaim.conflict && accountClaim.accountId === currentCredential.chatgptAccountId
-      ? accountClaim.accountId : undefined;
     return [poolAccountDto(
       runtimeConfig,
       dtoAccount,
@@ -415,9 +431,8 @@ export async function listCodexAuthAccountsSnapshot(
       isCodexAccountPaused(runtimeConfig, accountId),
       getCodexAccountPriority(runtimeConfig, accountId),
       maskEmails,
-      codexUpstreamAccountKey(identitySecret, verifiedAccountId,
-        user.conflict ? undefined : user.userId),
-      codexAccountRecordFromSnapshot(storeRecords, accountId),
+      codexBearerAccountKey(identitySecret, currentCredential.chatgptAccountId, currentCredential.accessToken),
+      record,
     )];
   });
   const projectSnapshot = (mainRefreshRefused = false): CodexAuthAccountsSnapshot => {
@@ -449,9 +464,8 @@ export async function listCodexAuthAccountsSnapshot(
         ? mainResult.terminalAuthFailure === true && liveQuotaRefresh?.status === "http_error"
           ? "unauthorized" : "refresh_failed"
         : mainHealth.status === "reauth_required" ? mainHealth.reason : undefined;
-    const mainIdentity = mainSnapshotLive && getObservedMainCodexCollisionIdentity() === observedMainIdentity
-      ? observedMainIdentity : undefined;
-    const mainAccountKey = codexUpstreamAccountKey(identitySecret, mainIdentity?.accountId, mainIdentity?.userId);
+    const mainAccountKey = mainSnapshotLive && observedMainMember && getObservedMainCodexMember() === observedMainMember
+      ? codexUpstreamAccountKey(identitySecret, observedMainMember.accountId, observedMainMember.userId) : undefined;
     const main: CodexAuthAccountDto = {
       id: MAIN_CODEX_ACCOUNT_ID,
       slotId: MAIN_CODEX_ACCOUNT_ID,
@@ -477,10 +491,12 @@ export async function listCodexAuthAccountsSnapshot(
         ? quotaForPlan(mainQuotaWithCarriedResetCredits(mainInfo.quota), mainInfo.plan)
         : null,
       ...codexCreditsDtoField(runtimeConfig, MAIN_CODEX_ACCOUNT_ID, getObservedMainCodexCollisionIdentity()?.accountId ?? null),
+      circuitState: codexAccountCircuitState(MAIN_CODEX_ACCOUNT_ID),
       ...oauthAccountHealthFields("codex", MAIN_CODEX_ACCOUNT_ID, mainHealth),
     };
+    const observedUltraFast = cachedCodexUltraFastModelsByAccount(runtimeConfig);
     return {
-      accounts: [main, ...withQuota],
+      accounts: [main, ...withQuota].map(account => ({ ...account, ultraFast: ultraFastAccountDto(runtimeConfig, account.id, observedUltraFast) })),
       mainIdentityGeneration: mainSnapshotLive
         ? fetchedMainGeneration
         : captureMainAccountIdentityGeneration(),
@@ -502,7 +518,6 @@ export async function listCodexAuthAccountsSnapshot(
   }
 }
 
-/** One opted-in account's metadata; reuse the bounded WHAM 401 recovery and generation fence. */
 export async function refreshCodexQuotaForActivation(config: OcxConfig, accountId: string): Promise<void> {
   if (accountId === MAIN_CODEX_ACCOUNT_ID) {
     const lease = tryAcquireNativeMainProfileClaim();
@@ -527,7 +542,9 @@ export async function refreshCodexQuotaForActivation(config: OcxConfig, accountI
   if (!account) return;
   const writerGeneration = captureConfigGeneration();
   const result = await fetchPoolAccountQuota(accountId, true, account.plan);
-  if (result.needsReauth && result.credentialGeneration !== undefined) {
+  // The probe has marked the account already. Repeat it only while the store says the same: another
+  // request may have proved the token good since.
+  if (result.needsReauth && result.credentialGeneration !== undefined && readCodexAccountRecord(accountId)?.lastCodexValidationTerminal === true) {
     markAccountNeedsReauth(accountId, writerGeneration, result.credentialGeneration);
   }
 }
@@ -546,8 +563,24 @@ export interface PauseExhaustedResult {
   failedAccountCount: number;
 }
 
-export function selectFallbackAfterPause(config: OcxConfig, pausedActiveId: string): void {
-  reconcileCodexActiveAfterExclusion(config, pausedActiveId);
+export function commitAccountPause(config: OcxConfig, accountIds: readonly string[], save: () => void): void {
+  let failure: { error: unknown } | undefined;
+  try {
+    save();
+  } catch (error) {
+    if (isConfigWriteRefusal(error)) throw error;
+    failure = { error };
+  }
+  for (const id of accountIds) clearThreadAccountMapForAccount(id);
+  const selection = () => JSON.stringify([config.activeCodexAccountId, config.activeCodexAccountPinned]);
+  const saved = selection();
+  try {
+    for (const id of accountIds) reconcileCodexActiveAfterExclusion(config, id);
+    if (!failure && selection() !== saved) persistRoutingSelection(config);
+  } catch (error) {
+    failure ??= { error };
+  }
+  if (failure) throw failure.error;
 }
 
 export async function pauseExhaustedCodexAccounts(
@@ -614,11 +647,9 @@ export async function pauseExhaustedCodexAccounts(
         }
       }
 
-      for (const id of exhaustedIds) {
-        setCodexAccountPaused(config, id, true);
-        clearThreadAccountMapForAccount(id);
-      }
-      for (const id of exhaustedIds) selectFallbackAfterPause(config, id);
+      // Before the pause, which ends a retained main login at once.
+      if (exhaustedIds.length > 0) assertPersistedConfigNotNewer();
+      for (const id of exhaustedIds) setCodexAccountPaused(config, id, true);
       const result = {
         pausedAccountIds: exhaustedIds,
         checkedAccountCount,
@@ -626,7 +657,7 @@ export async function pauseExhaustedCodexAccounts(
       };
       // Persist while both the in-process admission and cross-process shared
       // claim still own the physical-main identity used for the decision.
-      if (result.pausedAccountIds.length > 0) persistPausedAccounts();
+      if (result.pausedAccountIds.length > 0) commitAccountPause(config, result.pausedAccountIds, persistPausedAccounts);
       return result;
     };
 

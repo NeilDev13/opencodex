@@ -10,6 +10,7 @@ import { HelpButton, HelpRegion } from "./v2-accounts/surface";
 import { useHelp } from "./v2-accounts/use-help";
 
 const STRATEGY_LABEL_KEYS = {
+  "preserve-long-quota": "accountPool.strategyPreserveLongQuota",
   "reset-first": "accountPool.strategyResetFirst",
   "reset-near-weighted": "accountPool.strategyResetNearWeighted",
   quota: "accountPool.strategyQuota",
@@ -18,6 +19,7 @@ const STRATEGY_LABEL_KEYS = {
 } as const;
 
 const STRATEGY_HINT_KEYS = {
+  "preserve-long-quota": "accountPool.strategyHintPreserveLongQuota",
   "reset-first": "accountPool.strategyHintResetFirst",
   "reset-near-weighted": "accountPool.strategyHintResetNearWeighted",
   quota: "accountPool.strategyHintQuota",
@@ -25,7 +27,7 @@ const STRATEGY_HINT_KEYS = {
   "fill-first": "accountPool.strategyHintFillFirst",
 } as const;
 
-export interface AccountPoolStrategyControlsProps {
+interface AccountPoolStrategyControlsProps {
   strategy: AccountPoolStrategy;
   codex?: boolean;
   threshold?: number;
@@ -33,20 +35,12 @@ export interface AccountPoolStrategyControlsProps {
   disabled?: boolean;
   strategySelectId?: string;
   stickyInputId?: string;
-  /**
-   * Hide the visual strategy label when the surrounding card title already reads
-   * "Rotation strategy". The select keeps its aria-label, so the accessible name
-   * survives while the duplicated on-screen text disappears.
-   */
   onStrategyChange(strategy: AccountPoolStrategy): void;
   onStickyDraftChange(value: string): void;
   /** Optional draft overrides React state when steppers commit in the same tick as a draft change. */
   onStickyCommit(nextDraft?: string): void;
 }
 
-/**
- * Shared strategy select + round-robin sticky limit for Codex / Anthropic account pools.
- */
 export default function AccountPoolStrategyControls({
   strategy,
   codex = false,
@@ -61,7 +55,7 @@ export default function AccountPoolStrategyControls({
 }: AccountPoolStrategyControlsProps) {
   const t = useT();
   const help = useHelp();
-  const strategyOptions = ACCOUNT_POOL_STRATEGIES.filter(value => codex || value !== "reset-first").map((value) => ({
+  const strategyOptions = ACCOUNT_POOL_STRATEGIES.filter(value => codex || (value !== "reset-first" && value !== "preserve-long-quota")).map((value) => ({
     value,
     label: t(STRATEGY_LABEL_KEYS[value]),
   }));
@@ -74,6 +68,9 @@ export default function AccountPoolStrategyControls({
     if (threshold > 0) {
       if (strategy === "fill-first") {
         return t("accountPool.drainAtThreshold", { threshold: String(threshold) });
+      }
+      if (strategy === "preserve-long-quota") {
+        return t("accountPool.preserveBelowThreshold", { threshold: String(threshold) });
       }
       if (strategy === "reset-first") {
         return t("accountPool.resetBelowThreshold", { threshold: String(threshold) });

@@ -3,13 +3,13 @@ import { isLinkConnection } from "../client/state";
 import { markSiblingStart } from "../codex/sibling-start";
 import { isMissingPathError } from "../config/atomic-write";
 import { getPidPath, getRuntimePortPath } from "../config/process-state";
-import { acquireOwnershipMutationLease } from "../service/ownership-mutation-lease.mjs";
+import { acquireHomeMutationLease } from "../service/home-mutation-lease";
 import { serviceChildOwnershipDecisionForClassifiedChild, type ServiceChildOwnershipDecision } from "../service/service-child-ownership";
-import { serviceStatePaths } from "../service/state";
 import { serviceStayOutExitCode } from "../service/windows-wrapper-exit";
 import { observeProxyLiveness, START_OWNERSHIP_LIVENESS } from "../server/proxy-liveness";
 import type { OcxClientConnectionConfig } from "../types";
 import { findCrossHomeOwner, markCrossHomeSibling } from "./cross-home-owner";
+import { settleInterruptedIntegrations } from "./start-interrupted-integrations";
 
 function ownershipRecordIsAbsent(path: string): boolean {
   try { lstatSync(path); return false; }
@@ -87,12 +87,13 @@ export async function startConnectedClientWithOwnershipFence({
 }): Promise<void> {
   const { startClientRuntime } = await import("../client/runtime");
   await startClientRuntimeUnderOwnershipLease({
-    acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+    acquireLease: acquireHomeMutationLease,
     decide: () => serviceChildOwnershipDecisionForClassifiedChild(supervisedServiceChild),
     stayOut: refusal => { console.error("❌ " + refusal); process.exit(serviceStayOutExitCode()); },
     start: async afterPublish => {
       const refusal = await recheckClientStartOwnership(siblingStart, isLinkConnection(connection) ? undefined : requestedPort);
       if (refusal !== null) { process.exitCode = refusal; return; }
+      await settleInterruptedIntegrations(); // the runtime below blocks for the life of this process
       await startClientRuntime({ port: requestedPort, block, afterPublish });
     },
   });

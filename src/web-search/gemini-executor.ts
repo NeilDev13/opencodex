@@ -1,3 +1,4 @@
+import { runOutsideTurnReplay } from "../lib/turn-replay-gate";
 /**
  * Execute ONE web search via Gemini google_search grounding on the Antigravity
  * Cloud Code Assist transport (#2188 L8). Live-probed 2026-08-20/21 (devlog 002):
@@ -27,7 +28,7 @@ function isRec(v: unknown): v is Record<string, unknown> {
   return !!v && typeof v === "object" && !Array.isArray(v);
 }
 
-export async function runGeminiWebSearch(
+async function runGeminiWebSearchInHelperScope(
   query: string,
   providerName: string,
   _provider: OcxProviderConfig,
@@ -94,7 +95,8 @@ export async function runGeminiWebSearch(
       }
       const text = new TextDecoder("utf-8", { fatal: true }).decode(bounded.bytes);
       if (!res.ok) {
-        return { text: "", sources: [], error: `gemini sidecar HTTP ${res.status}: ${redactSecretString(text.slice(0, 200))}` };
+        // Redact before truncating: a token cut at the limit can be too short to be recognized.
+        return { text: "", sources: [], error: `gemini sidecar HTTP ${res.status}: ${redactSecretString(text).slice(0, 200)}` };
       }
       let payload: unknown = null;
       try {
@@ -138,4 +140,9 @@ export function mapCcaGroundedResponse(payload: unknown): SidecarOutcome {
   }
   if (text.length === 0) return { text: "", sources, error: "gemini sidecar returned no text" };
   return { text, sources };
+}
+
+/** A search sidecar is a separate request: its refusals never seal the caller's turn (src/lib/turn-replay-gate.ts). */
+export function runGeminiWebSearch(...args: Parameters<typeof runGeminiWebSearchInHelperScope>): ReturnType<typeof runGeminiWebSearchInHelperScope> {
+  return runOutsideTurnReplay(() => runGeminiWebSearchInHelperScope(...args));
 }

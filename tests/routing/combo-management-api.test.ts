@@ -315,7 +315,6 @@ describe("combo management API", () => {
       const listed = await responseJson(await comboApi(config, "GET", "/api/combos"));
       expect((listed.combos as Array<{ id: string }>).map(row => row.id)).toEqual(["alpha", "zeta"]);
       expect(listComboIds(config)).toEqual(["alpha", "zeta"]);
-      // Default imageInput is not written to disk — only explicit "disabled" is.
       expect(config.combos?.zeta).not.toHaveProperty("imageInput");
     });
   });
@@ -833,8 +832,6 @@ describe("combo management API", () => {
         ],
       });
 
-      // The flag belongs to the target identity (provider+model), so a swapped-in target does
-      // not inherit it from whatever used to occupy that position.
       const swapped = await comboApi(config, "PUT", "/api/combos", {
         id: "deferred-next",
         combo: {
@@ -884,9 +881,6 @@ describe("combo management API", () => {
     });
   });
 
-  // Review finding on #5736: the per-target carry-over inspected every entry before
-  // comboConfigError validated the list, so a malformed entry threw a TypeError out of the
-  // handler instead of producing the structured 400 the rest of the API returns.
   test("PUT validates a non-record target instead of throwing in the lastResort carry-over", async () => {
     await withTempHome(async () => {
       const config = baseConfig({ combos: undefined });
@@ -1175,7 +1169,8 @@ describe("combo management API", () => {
       });
       saveConfig(config);
       injectClaudeAgentDefs(config, {});
-      expect(readdirSync(join(process.env.CLAUDE_CONFIG_DIR!, "agents"))).toContain("ocx-old-public.md");
+      // Both spellings of the combo keep the agent names they generated before aliases resolved.
+      expect(readdirSync(join(process.env.CLAUDE_CONFIG_DIR!, "agents"))).toEqual(expect.arrayContaining(["ocx-old.md", "ocx-old-public.md"]));
       const oldCombo = getCombo(config, "old")!;
       const oldPick = pickComboTarget(config, "old")!;
       noteComboSuccess("old", oldCombo, oldPick.target);
@@ -1221,6 +1216,7 @@ describe("combo management API", () => {
       expect(agentBodies).toContain("new-public");
       expect(agentBodies).not.toContain("old-public");
       expect(agentBodies).not.toContain("combo/old");
+      expect(agentBodies).not.toContain("ocx-claude-combo--old");
       expect(isComboTargetInCooldown("old", { provider: "a", model: "m1" })).toBe(false);
       expect(isComboTargetInCooldown("new", { provider: "b", model: "m2" })).toBe(false);
       expect(pickComboTarget(config, "new")?.target.provider).toBe("b");

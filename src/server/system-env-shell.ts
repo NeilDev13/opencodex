@@ -5,21 +5,12 @@ import { claudeTierDisplayName, claudeToolSearchEnv, isClaudeTierLabelSlot, reso
 import { PROXY_MARKER, defaultAuthDetectDeps, detectClaudeAuth, ownAdmissionTokens, resolveClaudeKeychainPresence, type AuthDetectDeps } from "../claude/auth-detect";
 import { resolveClaudeAuthMode } from "../claude/auth-mode";
 import { ANTHROPIC_PARENT_ENV_SLOTS, trustedNodeLauncherContext, type AnthropicParentEnvSlot } from "../cli/launcher-context";
+import { olderClaudeCodeTierLines, type OlderClaudeCodeTier } from "../claude/shell-tier-fallback";
 import type { OcxConfig } from "../types";
 import { recordOwnedConfigPath } from "../lib/config-ownership";
 import { localAdmissionToken, localInferenceDestination } from "../lib/local-destinations";
+import { clientWriteRefusal } from "../features/kill-switches";
 
-/**
- * Does the opencodex dummy marker belong in the system environment?
- *
- * Keyed on the SAME resolver `ocx claude` uses, so an auto config with no Claude auth
- * also reaches plain `claude` launches — before this, auto-absent users got nothing
- * from auto-connect and the feature looked broken for exactly the people it helps
- * (devlog 260726_claude_auth_auto/035).
- *
- * NOTE this is a SNAPSHOT: the file only changes when this runs (proxy start, `ocx
- * ensure`, or a settings save). `ocx claude` re-resolves live on every launch.
- */
 export type SystemEnvDeps = {
   /** Test seam; production uses the authenticated Node-launcher context. */
   preBunAnthropicSlots?: readonly AnthropicParentEnvSlot[] | null;
@@ -90,6 +81,7 @@ export function writeShellEnvFile(
   modelEnv: Record<string, string> = {},
   auto?: AutoContextMode,
   deps: SystemEnvDeps = {},
+  olderTiers: readonly OlderClaudeCodeTier[] = [],
 ): void {
   // Same local destination the launchd domain gets, resolved through the same resolver rather
   // than re-derived: the unauthenticated loopback listener when one is enabled, otherwise the
@@ -133,6 +125,9 @@ export function writeShellEnvFile(
       ? conditional(name, value)
       : `${conditional(name, value)} && [ -z "\${${name}_NAME+x}" ] && export ${name}_NAME=${shellValue(label)}`);
   }
+  // The shared values follow the CLI the proxy found; this shell may run an older one (#10025).
+  // Placed after the exports so it also covers a value the shell inherited from launchd.
+  lines.push(...olderClaudeCodeTierLines(olderTiers, shellValue));
   const maxCtx = config.claudeCode?.maxContextTokens;
   if (typeof maxCtx === "number" && Number.isFinite(maxCtx) && maxCtx > 0) {
     lines.push(conditional("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(Math.floor(maxCtx))));
@@ -210,7 +205,6 @@ export function uninstallShellHook(): { removed: boolean; reason?: string } {
   }
 }
 
-/** Whether a real `claude` executable is discoverable from this process's PATH. */
 export function claudeCodeCliInstalled(pathValue = process.env.PATH): boolean {
   if (!pathValue) return false;
   for (const directory of pathValue.split(delimiter)) {
@@ -242,12 +236,15 @@ export function claudeCodeCliInstalled(pathValue = process.env.PATH): boolean {
  * uninstalled CLI is the stale state this reconciliation exists to clear. Only the block
  * carrying our own marker is ever touched; user lines are preserved.
  */
-export function reconcileShellHook(systemEnvInjected: boolean): {
+export function reconcileShellHook(systemEnvInjected: boolean, integrationOff = false): {
   changed: boolean;
   state: "installed" | "absent" | "failed";
   reason?: string;
 } {
   if (process.platform !== "darwin") return { changed: false, state: "absent", reason: "not macOS" };
+  // The kill switch also reports "not injected". That is no reason to take an installed hook away, unless the
+  // user's own setting is off: removing is always allowed.
+  if (clientWriteRefusal() !== null && !integrationOff) return { changed: false, state: "absent", reason: "client writers disabled" };
   if (systemEnvInjected && claudeCodeCliInstalled()) {
     const result = installShellHook();
     if (result.installed) return { changed: true, state: "installed" };

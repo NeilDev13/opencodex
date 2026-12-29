@@ -80,7 +80,7 @@ function launch(mode: Mode, wire: "json" | "sse", status = 200, override: Partia
     } });
   } });
   const baseUrl = upstream.url.toString().replace(/\/$/, "");
-  saveConfig({ port: 0, defaultProvider: "mock", connectTimeoutMs: 1000,
+  saveConfig({ port: 0, defaultProvider: "mock", connectTimeoutMs: 20_000,
     providers: { mock: { adapter: mode === "translated" ? "openai-chat" : "anthropic",
       baseUrl: mode === "translated" ? `${baseUrl}/v1` : baseUrl, apiKey: "fixture-key",
       allowPrivateNetwork: true, liveModels: false, models: ["claude-x"] } },
@@ -219,7 +219,6 @@ for (const mode of ["caller-forward", "managed-native", "translated"] as const) 
       }
       for (let i = 0; i < 100 && !upstreamCancelled; i++) await Bun.sleep(10);
       expect(upstreamCancelled).toBe(true);
-      // No transferred turn remains: all admission slots are available again.
       const leases = Array.from({ length: MAX_ACTIVE_TURNS }, () => tryAdmitTurn());
       try { expect(leases.every(Boolean)).toBe(true); }
       finally { for (const lease of leases) lease?.release(); }

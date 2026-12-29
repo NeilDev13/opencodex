@@ -5,6 +5,7 @@ import {
   agentAssertionUnsupportedResponse,
   authorizationCredential,
   carryAgentAssertionForCallerBearer,
+  carryAccountRoutingForCallerBearer,
   hasAgentAssertionAuthorization,
   parseAuthorizationScheme,
 } from "../../src/lib/authorization-scheme";
@@ -29,7 +30,6 @@ describe("Authorization scheme parsing", () => {
     expect(authorizationCredential(new Headers({ authorization: "bearer   spaced " }))).toBe("spaced");
     expect(authorizationCredential(new Headers({ authorization: "ocx_data_bare" }))).toBe("ocx_data_bare");
     expect(authorizationCredential(new Headers())).toBeUndefined();
-    // A longer scheme that merely starts with the name is not an agent assertion.
     expect(parseAuthorizationScheme("AgentAssertionX token")).toEqual({ kind: "other", credential: "AgentAssertionX token" });
     expect(hasAgentAssertionAuthorization(new Headers({ authorization: `Bearer ${ASSERTION}` }))).toBe(false);
   });
@@ -52,6 +52,17 @@ describe("Authorization scheme parsing", () => {
     const target = new Headers({ authorization: `AgentAssertion ${ASSERTION}` });
     carryAgentAssertionForCallerBearer(target, assertionOnly);
     expect(target.has(AGENT_ASSERTION_HEADER)).toBe(false);
+  });
+
+  test("the routing override follows only the caller Bearer", () => {
+    const name = "x-openai-account-routing-override";
+    const caller = new Headers({ authorization: "Bearer caller", [name]: "workspace" });
+    for (const [authorization, expected] of [["Bearer caller", "workspace"], ["Bearer pool", null], ["AgentAssertion caller", null], ["", null]] as const) {
+      const target = new Headers({ [name]: "untrusted-default" });
+      if (authorization) target.set("authorization", authorization);
+      carryAccountRoutingForCallerBearer(target, caller);
+      expect(target.get(name)).toBe(expected);
+    }
   });
 
   test("the typed refusal is stable and does not echo the assertion", async () => {

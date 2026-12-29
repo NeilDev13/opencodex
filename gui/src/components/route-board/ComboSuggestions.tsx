@@ -20,7 +20,7 @@ function moveChannel<T>(list: readonly T[], from: number, to: number): T[] {
   if (moved !== undefined) next.splice(to, 0, moved);
   return next;
 }
-import { ProviderIcon } from "../provider-workspace/ProviderRail";
+import { ProviderBadge, ProviderMark } from "../shared/ProviderBadge";
 import { SuggestionExcludeProviders } from "./SuggestionExcludeProviders";
 
 type SaveResult = { ok: boolean; error?: string };
@@ -181,7 +181,7 @@ function SuggestionCard({
       <div className="rb-row-main">
         <span className="rb-icons" aria-hidden="true">
           {providers.slice(0, 4).map((provider) => (
-            <ProviderIcon key={provider} name={provider} cls="provider-icon provider-icon-sm rb-icon" />
+            <ProviderMark key={provider} provider={provider} size={24} tiled className="rb-icon" />
           ))}
         </span>
         <span className="rb-row-body">
@@ -197,13 +197,13 @@ function SuggestionCard({
         </span>
         <span className="rb-suggest-actions">
           {suggestion.kind === "create" ? (
-            <button type="button" className="btn btn-primary btn-sm" aria-expanded={drafting} disabled={busy} onClick={() => onDraft(!drafting)}>
+            <button type="button" className="btn btn-sm" aria-expanded={drafting} disabled={busy} onClick={() => onDraft(!drafting)}>
               {t("comboSuggest.generate")}
             </button>
           ) : (
             <button
               type="button"
-              className="btn btn-primary btn-sm"
+              className="btn btn-sm"
               disabled={busy || target?.allowMeteredTargets !== true || locked}
               title={locked ? t("cws.unsavedTitle") : undefined}
               onClick={() => target && void save(extendedCombo(target, suggestion.members, tierOf), false)}
@@ -261,8 +261,7 @@ function SuggestionDraft({
           const name = `${formatProviderDisplayName(member.provider, t)} ${member.model}`;
           return (
           <li key={`${member.provider}/${member.model}`}>
-            <ProviderIcon name={member.provider} cls="provider-icon provider-icon-sm" />
-            <span className="rb-suggest-member-name">{formatProviderDisplayName(member.provider, t)}</span>
+            <ProviderBadge provider={member.provider} size={16} nameClassName="rb-suggest-member-name" />
             <code>{member.model}</code>
             <span className={`rb-suggest-tier rb-suggest-tier--${member.tier}`}>{t(TIER_LABEL[member.tier])}</span>
             {member.remainingPercent !== undefined && (

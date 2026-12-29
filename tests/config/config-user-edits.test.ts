@@ -19,12 +19,18 @@ import {
   validateConfigCandidate,
 } from "../../src/config";
 import { legacyCustomModelCatalogSlugs } from "../../src/codex/custom-model-catalog-migration";
+import { deleteCodexAccount } from "../../src/codex/account-lifecycle";
+import { adoptPublishedConfigSnapshot } from "../../src/config/live-reconcile";
+import * as persistence from "../../src/config/persist-unlocked";
+import { commitProviderPatch } from "../../src/server/management/provider-patch-transaction";
 import { setCodexAccountAutoSwitchThresholdOverride } from "../../src/codex/account-auto-switch";
 import { rateLimitRetryPolicyFor } from "../../src/providers/key-failover";
 import {
   activeUserCostOverlays,
+  registerPreservedProviderOwner,
   refreshUserCostOverlays,
   resetPreservedDiskOnlyProvidersForTests,
+  unregisterPreservedProviderOwner,
 } from "../../src/usage/user-cost-overlays";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
@@ -221,8 +227,6 @@ test("a hand edit made while the service holds memory survives a guarded save", 
   expect(live.claudeCode?.authMode).toBe("proxy");
 });
 
-// THE case the per-writer design could not cover: the save that clobbers `claudeCode`
-// does not touch `claudeCode` at all.
 test("an unrelated save does not clobber the hand edit", () => {
   const live = loadConfig();
   armClaudeCodeBaseline(live);
@@ -247,7 +251,6 @@ test("an unrelated save does not resurrect an invalid persisted subagent effort"
   expect(diskConfig().claudeCode).toEqual({ authMode: "subscription" });
 });
 
-// R3-2: arming must be eager. A lazy "arm on first save" loses exactly this edit.
 test("an edit made before the first save still survives", () => {
   const live = loadConfig();
   armClaudeCodeBaseline(live);           // startup
@@ -321,7 +324,6 @@ test("an invalid retryOn429 master switch discards the policy instead of enablin
   });
   const live = loadConfig();
   expect(live.providers.test).toBeDefined();
-  // A hand-edit that tried to disable retries must not become default-ENABLED.
   expect(live.providers.test.retryOn429).toBeUndefined();
 });
 
@@ -454,7 +456,6 @@ test("unrecognized retryOn429 field names are redacted before logging", () => {
     const live = loadConfig();
     expect(live.providers.test.retryOn429).toEqual({ intervalMs: 120 });
     const logged = warn.mock.calls.map(call => call.join(" ")).join("\n");
-    // The secret-shaped property NAME must never reach the log; the valid field survives.
     expect(logged).not.toContain("sk-super-secret-9876");
     expect(logged).toContain("[REDACTED]");
   } finally {
@@ -529,7 +530,6 @@ test("provider names with control characters are JSON-escaped before retryOn429 
     });
     loadConfig();
     const logged = warn.mock.calls.map(call => call.join(" ")).join("\n");
-    // The raw newline must never forge a log line; the escaped form still names the provider.
     expect(logged).not.toContain("evil\nprovider");
     expect(logged).toContain('"evil\\nprovider"');
   } finally {
@@ -537,7 +537,6 @@ test("provider names with control characters are JSON-escaped before retryOn429 
   }
 });
 
-// R4-1: the request path. A 429 mid-turn rotates a key and saves, with no user action.
 test("a 429 key rotation does not clobber the hand edit", async () => {
   const { rotateKeyOn429 } = await import("../../src/providers/key-failover");
   const live = loadConfig();
@@ -672,7 +671,6 @@ test("OAuth reconciliation adopts a modelCosts edit and refreshes the overlay re
   });
 });
 
-// Structural compare, not JSON.stringify: key order must not fake an external edit.
 test("a key-order-only difference is not treated as an external edit", () => {
   const live = loadConfig();
   live.claudeCode = { authMode: "subscription", systemEnv: true };
@@ -682,7 +680,6 @@ test("a key-order-only difference is not treated as an external edit", () => {
 
   live.claudeCode = { authMode: "proxy", systemEnv: true };
   saveConfigPreservingClaudeCode(live);
-  // No spurious "their edit wins" branch: our real change lands.
   expect((diskConfig().claudeCode as Record<string, unknown>).authMode).toBe("proxy");
 });
 
@@ -696,6 +693,59 @@ test("an unreadable config file never fails the save", () => {
   expect((diskConfig().claudeCode as Record<string, unknown>).authMode).toBe("proxy");
 });
 
+test("published recovery adopts a newer subtree over historical deletion provenance", () => {
+  const live = loadConfig();
+  live.configRebaseProvenance = { version: 1, deletedTopLevelKeys: ["injectionPrompt"] };
+  armClaudeCodeBaseline(live);
+  const persisted = structuredClone(live);
+  persisted.injectionPrompt = "new value";
+  delete persisted.configRebaseProvenance;
+
+  adoptPublishedConfigSnapshot(live, persisted);
+
+  expect(live.injectionPrompt).toBe("new value");
+  expect(live.configRebaseProvenance).toBeUndefined();
+});
+
+test("published provider deletion removes the row from every active live owner", () => {
+  const ownerA = loadConfig();
+  const ownerB = structuredClone(ownerA);
+  const provider = {
+    adapter: "openai-chat" as const,
+    baseUrl: "https://beta.example.invalid",
+    apiKey: "sk-beta",
+  };
+  ownerA.providers.beta = structuredClone(provider);
+  ownerB.providers.beta = structuredClone(provider);
+  armClaudeCodeBaseline(ownerA);
+  armClaudeCodeBaseline(ownerB);
+  registerPreservedProviderOwner(ownerA);
+  registerPreservedProviderOwner(ownerB);
+  try {
+    const persisted = structuredClone(ownerA);
+    delete persisted.providers.beta;
+    adoptPublishedConfigSnapshot(ownerA, persisted);
+
+    expect(ownerA.providers.beta).toBeUndefined();
+    expect(ownerB.providers.beta).toBeUndefined();
+  } finally {
+    unregisterPreservedProviderOwner(ownerA);
+    unregisterPreservedProviderOwner(ownerB);
+  }
+});
+
+test("published recovery refreshes derived registries from merged live pricing", () => {
+  const live = loadConfig();
+  live.providers.test!.modelCosts = { "model-x": { input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0 } };
+  armClaudeCodeBaseline(live);
+  const persisted = structuredClone(live);
+  live.providers.test!.modelCosts = { "model-x": { input: 9, output: 2, cacheRead: 0.1, cacheWrite: 0 } };
+
+  adoptPublishedConfigSnapshot(live, persisted);
+
+  expect(activeUserCostOverlays().find(row => row.provider === "test" && row.modelId === "model-x")?.cost4.input).toBe(9);
+});
+
 // An UNARMED config (a short-lived CLI load) behaves exactly like the old saveConfig.
 test("an unarmed config saves without reconciliation", () => {
   const live = loadConfig();
@@ -706,13 +756,124 @@ test("an unarmed config saves without reconciliation", () => {
   expect((diskConfig().claudeCode as Record<string, unknown>).authMode).toBe("subscription");
 });
 
+test("unrelated live saves preserve a disk switch between Batch policies without deletion metadata", () => {
+  writeDiskConfig({ openaiBatch: { enabled: true } });
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  expect(live.configRebaseProvenance).toBeUndefined();
+
+  writeDiskConfig({ openaiBatch: undefined, openaiBatchAccess: "read-only" });
+  expect(loadConfig().openaiBatchAccess).toBe("read-only");
+  live.logLevel = "debug";
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig()).toMatchObject({ openaiBatchAccess: "read-only", logLevel: "debug" });
+  expect(diskConfig().openaiBatch).toBeUndefined();
+  expect(live.openaiBatch).toBeUndefined();
+
+  writeDiskConfig({ openaiBatchAccess: undefined, openaiBatch: { enabled: true } });
+  live.logLevel = "warn";
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig()).toMatchObject({ openaiBatch: { enabled: true }, logLevel: "warn" });
+  expect(diskConfig().openaiBatchAccess).toBeUndefined();
+  expect(live.openaiBatchAccess).toBeUndefined();
+});
+
+test.each(["account deletion", "provider patch"])("%s rollback cannot restore paid Batch access on retry", operation => {
+  writeDiskConfig({ openaiBatch: { enabled: true },
+    codexAccounts: [{ id: "batch-rollback", email: "batch@example.test", isMain: false }] });
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  writeDiskConfig({ openaiBatch: undefined, openaiBatchAccess: "read-only" });
+  const before = diskConfig();
+  const failure = spyOn(persistence, "persistConfigUnlocked").mockImplementationOnce(() => {
+    throw new Error("interrupted test write");
+  });
+  try {
+    expect(() => {
+      if (operation === "account deletion") deleteCodexAccount(live, "batch-rollback");
+      else commitProviderPatch(live, () => { live.providers.test!.disabled = true; }, saveConfigPreservingClaudeCode);
+    }).toThrow("interrupted test write");
+  } finally { failure.mockRestore(); }
+  expect(diskConfig()).toEqual(before);
+  expect(live.codexAccounts?.[0]?.id).toBe("batch-rollback");
+  expect(live.providers.test!.disabled).toBeUndefined();
+  live.logLevel = "debug";
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig().openaiBatch).toBeUndefined();
+  expect(diskConfig().openaiBatchAccess).toBe("read-only");
+  expect(live.openaiBatchAccess).toBe("read-only");
+});
+
+test("OAuth and ordinary saves keep an unsaved read-only choice intact as one Batch policy", () => {
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  const beforeLogin = loadConfig();
+  live.openaiBatchAccess = "read-only";
+  writeDiskConfig({ openaiBatch: { enabled: true } });
+  reconcileLiveConfigFromDisk(live, beforeLogin);
+  expect(live.openaiBatch).toBeUndefined();
+  expect(live.openaiBatchAccess).toBe("read-only");
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig().openaiBatch).toBeUndefined();
+  expect(diskConfig().openaiBatchAccess).toBe("read-only");
+});
+
+test("a conflicting live Batch policy cannot replace a valid file on an ordinary save", () => {
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  const before = diskConfig();
+  live.openaiBatch = { enabled: true };
+  live.openaiBatchAccess = "read-only";
+  expect(() => saveConfigPreservingClaudeCode(live)).toThrow("openaiBatch");
+  expect(diskConfig()).toEqual(before);
+});
+
+test("a new disk opt-in supersedes an old Batch deletion but not a pending deletion", () => {
+  const initial = loadConfig();
+  deleteConfigTopLevelKey(initial, "openaiBatchAccess");
+  saveConfig(initial);
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  const edited = loadConfig();
+  edited.openaiBatchAccess = "read-only";
+  saveConfig(edited);
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig().openaiBatchAccess).toBe("read-only");
+  expect(diskConfig().configRebaseProvenance).toBeUndefined();
+
+  const beforeLogin = loadConfig();
+  deleteConfigTopLevelKey(live, "openaiBatchAccess");
+  reconcileLiveConfigFromDisk(live, beforeLogin);
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig().openaiBatchAccess).toBeUndefined();
+});
+
+test("an explicit Batch deletion wins over an opt-in absent at proxy startup", () => {
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  const beforeLogin = loadConfig();
+  writeDiskConfig({ openaiBatchAccess: "read-only" });
+  deleteConfigTopLevelKey(live, "openaiBatchAccess");
+  reconcileLiveConfigFromDisk(live, beforeLogin);
+  expect(live.openaiBatchAccess).toBeUndefined();
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig().openaiBatchAccess).toBeUndefined();
+});
+
+test("a live save respects removal of a disk-only Batch opt-in", () => {
+  const live = loadConfig();
+  armClaudeCodeBaseline(live);
+  writeDiskConfig({ openaiBatchAccess: "read-only" });
+  saveConfigPreservingClaudeCode(live);
+  expect(live.openaiBatchAccess).toBe("read-only");
+  writeDiskConfig({ openaiBatchAccess: undefined });
+  saveConfigPreservingClaudeCode(live);
+  expect(diskConfig().openaiBatchAccess).toBeUndefined();
+  expect(live.openaiBatchAccess).toBeUndefined();
+  expect(diskConfig().openaiBatch).toBeUndefined();
+});
+
 test("a live deletion of a key that only ever existed on disk is not undone by the rebase", () => {
-  // The live baseline is captured once, when the server arms it. A key written to
-  // disk afterwards — by saveConfig(), a hand edit, or another process — is absent
-  // from both the baseline and the live config, so reconciling it read "live never
-  // changed this key" and adopted the disk value. That resurrected a field the live
-  // writer had just deleted, which is how #1462's rebase broke
-  // `PUT /api/grok/selection` with an empty list.
   const live = loadConfig();
   armClaudeCodeBaseline(live);
 

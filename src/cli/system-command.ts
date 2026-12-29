@@ -19,12 +19,25 @@ const USAGE = `Usage:
   ocx system settings [--auto-start <on|off>] [--stream-mode <auto|legacy-tee|eager-relay>]
       [--desktop-authless <on|off>] [--client-compaction <on|off>]
       [--show-codex-credits <on|off>] [--account-picker <on|off>] [--main-account-hard-lock <on|off>]
-      [--ultra-fast-tier <on|off>] [--fast-rows <on|off>] [--reserve <on|off>] [--json]
+      [--main-account-hard-lock-short <80-100>] [--main-account-hard-lock-long <80-100>]
+      [--main-account-hard-lock-unlock <short|long|both> | --main-account-hard-lock-resume <short|long|both>]
+      [--ultra-fast-tier <on|off>] [--ultra-fast-accounts <all|none|id[,id...]>] [--fast-rows <on|off>] [--reserve <on|off>]
+      [--replay-refusal-retryable <on|off>]
+      [--auto-speed <on|off>] [--auto-speed-default <inherit|auto>] [--auto-speed-reserve <0-99>]
+      [--main-account-hard-lock-fallback <on|off|clear>] [--main-account-hard-lock-fallback-model <model>]
+      [--main-account-hard-lock-fallback-effort <effort|->]
+      [--compaction-instructions <text|->]
+      [--compaction-recovery <on|off|clear>] [--compaction-recovery-model <model>]
+      [--compaction-recovery-devin-invalid-argument <on|off>] [--expected-revision <revision>]
+      [--reasoning-retention <on|off|clear>] [--reasoning-retention-max-percent <percent|->]
+      [--reasoning-retention-max-tokens <tokens|->] [--json]
   ocx system startup <health|install-service|install-shim> [--json]
   ocx system diagnostics [--json]
+  ocx system diagnostics windows-replace-retries [--json]
   ocx system sync [--json]
   ocx system codex-app-server [--json]
   ocx system codex-restart --yes [--json]
+    Exit 1 if the macOS SSH app-server restart is unverified or incomplete.
   ocx system codex-cli-update check [--json]
   ocx system codex-cli-update attest [--json]
   ocx system codex-cli-update attest --candidate <absolute-path> --npm-prefix <absolute-path> --npm-cli <absolute-path> --node <absolute-path> [--json]
@@ -73,12 +86,14 @@ async function health(argv: string[], deps: RuntimeApiDeps): Promise<number> {
       || (ledger.ownership !== "held" && ledger.ownership !== "unheld")
       || typeof ledger.initialized !== "boolean" || typeof ledger.configured !== "boolean"
       || typeof ledger.degraded !== "boolean") throw new Error("Invalid system health response");
+    const homeLease = homeLeaseHealth(value.homeLease);
     const result = {
       status: "ok", service: "opencodex", version: value.version, uptime: value.uptime, pid: value.pid,
       spendLedger: {
         ownership: ledger.ownership, initialized: ledger.initialized, configured: ledger.configured,
         degraded: ledger.degraded, persistFailures: counter(ledger.persistFailures), corruptRecords: counter(ledger.corruptRecords),
       },
+      ...(homeLease ? { homeLease } : {}),
     };
     printData(result, wantsJson, [
       `Management endpoint: ${result.status} (${result.service} ${result.version}, PID ${result.pid})`,
@@ -86,10 +101,23 @@ async function health(argv: string[], deps: RuntimeApiDeps): Promise<number> {
       `Spend ledger: ${ledger.degraded ? "degraded" : "no degradation reported"}; ownership ${ledger.ownership}`,
       `Ledger initialized: ${ledger.initialized}; configured: ${ledger.configured}`,
       `Ledger persistence failures: ${result.spendLedger.persistFailures}; corrupt records: ${result.spendLedger.corruptRecords}`,
+      ...(homeLease ? [`Home lease: ${homeLease.state}; writer epoch ${homeLease.writerEpoch ?? "none"}`] : []),
       "This observation does not certify every subsystem healthy.",
       ...(ledger.degraded ? ["Next: inspect the proxy diagnostics and spend-ledger configuration before relying on spend limits."] : []),
+      ...(homeLease?.state === "lost" ? ["Next: restart this proxy. Another process took over its home, so it can no longer save anything."] : []),
+      ...(homeLease?.engineSwitchBlocked ? [`Next: move OPENCODEX_HOME to a local disk. Its filesystem has no file locks (${homeLease.engineSwitchBlocked}).`] : []),
     ]);
   });
+}
+
+/** Absent from proxies older than the home lease. */
+function homeLeaseHealth(value: unknown): { state: string; writerEpoch: number | null; engineSwitchBlocked: string | null } | undefined {
+  if (value === undefined) return undefined;
+  const lease = recordValue(value), epoch = lease?.writerEpoch, blocked = lease?.engineSwitchBlocked;
+  if (!lease || Array.isArray(value) || typeof lease.state !== "string" || !["held", "unheld", "unsupported", "lost"].includes(lease.state)
+    || (epoch !== null && !(Number.isSafeInteger(epoch) && Number(epoch) > 0))
+    || (blocked !== null && blocked !== "home-lock-unsupported")) throw new Error("Invalid system health response");
+  return { state: lease.state, writerEpoch: epoch as number | null, engineSwitchBlocked: blocked };
 }
 
 function recordValue(value: unknown): Record<string, unknown> | undefined {
@@ -123,12 +151,12 @@ function settingsUpdateLines(
     lines.push(`${label}: stored ${state.stored ? "on" : "off"}.`);
     if (refused) return true;
     if (state.effective === null) {
-      // `null` is reported for both withheld cases; the apply reason is the only place
-      // that still distinguishes them, so the line has to read it rather than claim
-      // external control over an ownership the server could not determine.
-      const withheld = recordValue(switches.apply)?.reason === "ownership_undetermined"
-        ? "effective state could not be determined"
-        : "effective state is controlled by the external model provider";
+      const withheld = apply?.reason === "history_version_unverified" || apply?.reason === "native_config_pending"
+        || apply?.reason === "write_lock_busy"
+        ? "waiting for Codex configuration to be applied"
+        : apply?.reason === "ownership_undetermined"
+          ? "effective state could not be determined"
+          : "effective state is controlled by the external model provider";
       lines.push(`${label}: ${withheld}.`);
       return true;
     }
@@ -255,11 +283,16 @@ export async function handleSystemCommand(argv: string[], deps: RuntimeApiDeps =
       return handleSystemSettingsParity(rest, deps);
     }
   }
+  if (sub === "diagnostics" && rest[0] === "windows-replace-retries") {
+    const { handleReplaceRetriesCommand } = await import("./status-replace-retries");
+    return handleReplaceRetriesCommand(rest.slice(1), deps);
+  }
   if (sub === "codex-cli-update") {
     const { handleCodexCliUpdateCommand } = await import("./codex-cli-update");
     return await handleCodexCliUpdateCommand(rest);
   }
-  return runCliAction(async () => {
+  let restartIncomplete = false;
+  const exitCode = await runCliAction(async () => {
     if (sub === "status") await status(rest, deps);
     else if (sub === "settings") await settings(rest, deps);
     else if (sub === "startup") await startup(rest, deps);
@@ -287,9 +320,13 @@ export async function handleSystemCommand(argv: string[], deps: RuntimeApiDeps =
       rejectArgs(args, USAGE);
       const result = await runtimeRequest("/api/system/codex-restart", { method: "POST" }, deps);
       printData(result, wantsJson, codexRestartLines(result));
+      const outcome = recordValue(result);
+      restartIncomplete = outcome?.sshAppServer !== undefined
+        && (outcome.sshAppServer !== "restarted" || outcome.success === false || outcome.code === "enumeration_unavailable");
     } else if (sub === "update") await update(rest, deps);
     else throw new CliUsageError(`unknown system command ${sub}`, USAGE);
   });
+  return exitCode || (restartIncomplete ? 1 : 0);
 }
 
 /**
@@ -305,25 +342,48 @@ export function codexRestartLines(result: unknown): string[] {
   const why = desktop?.pickerState === "stale"
     ? "its model picker predated the current catalog"
     : "its model picker could not be confirmed current";
-  const stopped = Array.isArray(view?.stopped) ? view.stopped.length : 0;
-  const appServers = view?.code === "stopped"
-    ? `Stopped ${stopped} Codex app-server(s); their owners start replacements.`
-    : view?.code === "partially_stopped"
-      ? "Some Codex app-servers did not exit; stop them manually if Codex stays stale."
-      : view?.code === "enumeration_unavailable"
-        ? "Could not list Codex app-servers, so none were stopped."
-        : "No Codex app-server needed stopping.";
-  if (reason === "picker_current") {
-    return [appServers, "The Codex desktop app was left running: its model picker already shows the current catalog, so unsaved drafts and pending approvals were kept."];
+  const stopped = Array.isArray(view?.stopped) ? view.stopped.filter(pid => pid !== view.sshAppServerPid).length : 0;
+  const survivors = Array.isArray(view?.surviving) ? view.surviving.filter(pid => pid !== view.sshAppServerPid).length : 0;
+  const lines: string[] = [];
+  switch (view?.sshAppServer) {
+    case "restarted":
+      lines.push(view.sshAppServerForced
+        ? "Forced the previous SSH Codex app-server to exit and connected to its replacement."
+        : "Reconnected to the replacement SSH Codex app-server.");
+      break;
+    case "busy":
+      lines.push("The SSH Codex app-server changed or another restart is in progress. Check its status before retrying.");
+      break;
+    case "replacement_unverified":
+      lines.push("The previous SSH Codex app-server exited, but replacement readiness could not be verified. Check the SSH workspace connection.");
+      break;
+    case "unverified":
+      lines.push("The SSH Codex app-server restart could not be verified. Check the SSH connection before retrying.");
+      break;
   }
-  if (reason === "no_targets") return [appServers, "The Codex desktop app is not running."];
+  if (stopped > 0 || (lines.length === 0 && view?.code === "stopped")) {
+    lines.push(`Stopped ${stopped} Codex app-server(s); their owners start replacements.`);
+  }
+  if (survivors > 0 || (lines.length === 0 && view?.code === "partially_stopped")) {
+    lines.push("Some Codex app-servers did not exit; stop them manually if Codex stays stale.");
+  }
+  if (view?.stateBefore === "unknown" && view.sshAppServer) {
+    lines.push("Could not verify the status of local Codex app-servers.");
+  }
+  if (lines.length === 0) lines.push(view?.code === "enumeration_unavailable"
+    ? "Could not list Codex app-servers, so none were stopped."
+    : "No Codex app-server needed stopping.");
+  if (reason === "picker_current") {
+    return [...lines, "The Codex desktop app was left running: its model picker already shows the current catalog, so unsaved drafts and pending approvals were kept."];
+  }
+  if (reason === "no_targets") return [...lines, "The Codex desktop app is not running."];
   if (desktop?.relaunch === "started") {
-    return [appServers, `The Codex desktop app was quit and relaunched because ${why}. Unsaved composer drafts, model-picker selections, and pending approval prompts may have been lost.`];
+    return [...lines, `The Codex desktop app was quit and relaunched because ${why}. Unsaved composer drafts, model-picker selections, and pending approval prompts may have been lost.`];
   }
   if (desktop?.attempted === true) {
-    return [appServers, `The Codex desktop app restart did not complete (${reason ?? "no outcome reported"}). Unsaved composer drafts, model-picker selections, and pending approval prompts may have been lost.`];
+    return [...lines, `The Codex desktop app restart did not complete (${reason ?? "no outcome reported"}). Unsaved composer drafts, model-picker selections, and pending approval prompts may have been lost.`];
   }
-  return [appServers, `The Codex desktop app was not restarted (${reason ?? "no outcome reported"}).`];
+  return [...lines, `The Codex desktop app was not restarted (${reason ?? "no outcome reported"}).`];
 }
 
 export const SYSTEM_USAGE = USAGE;

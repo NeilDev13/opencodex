@@ -1,18 +1,24 @@
 import { readBoundedResponseBody } from "../lib/bounded-body";
+import { accountEvidence, gatherRejection, terminal401Code, withEvidence } from "./refresh-grant-state";
 
 export class CodexWarmupError extends Error {
   code: "http_status" | "missing_body" | "stream_failed" | "stream_incomplete" | "stream_error" | "stream_too_large" | "invalid_sse" | "no_terminal" | "transport";
   status?: number;
+  /** Headers arrived, but consuming the error body exceeded the transport deadline. */
+  readonly statusBeforeTimeout?: number;
+  readonly authCode?: string;
 
   constructor(
     code: CodexWarmupError["code"],
     message = "Codex warmup failed",
-    options: { status?: number; cause?: unknown } = {},
+    options: { status?: number; statusBeforeTimeout?: number; authCode?: string; cause?: unknown } = {},
   ) {
     super(message);
     this.name = "CodexWarmupError";
     this.code = code;
     this.status = options.status;
+    this.statusBeforeTimeout = options.statusBeforeTimeout;
+    this.authCode = options.authCode;
     if (options.cause !== undefined) this.cause = options.cause;
   }
 }
@@ -21,16 +27,20 @@ export interface CodexWarmupOptions {
   accessToken: string;
   chatgptAccountId: string;
   model?: string;
+  /** A speculative window start has a single transport budget, including provider rejections. */
+  allowModelFallback?: boolean;
   timeoutMs?: number;
   /** Publish quota headers only after a completed inference, never on a failed stream. */
   onCompleted?: (headers: Headers) => void;
   /** A pool account's route for this credentialed send (`codexAccountFetch`); absent uses the global fetch. */
   transport?: typeof globalThis.fetch;
+  /** The stored pool account being warmed. A rejection then says what was known about it on arrival. */
+  account?: { id: string; generation: number };
 }
 
 const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
-const DEFAULT_MODEL = "gpt-5.6-luna";
-const FALLBACK_MODELS = ["gpt-5.5"];
+const DEFAULT_MODEL = "gpt-6-luna";
+const FALLBACK_MODELS = ["gpt-5.6-luna", "gpt-5.5", "gpt-6-luna"];
 const isRetryableWarmupStatus = (status?: number): boolean => status === 400 || status === 404;
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_TIMEOUT_MS = 0x7fff_ffff;
@@ -38,20 +48,24 @@ const MAX_ERROR_BODY_BYTES = 2048;
 const MAX_WARMUP_STREAM_BYTES = 1024 * 1024;
 
 /** Bound and release an upstream error body without exposing provider-controlled text. */
-async function drainErrorBody(res: Response, signal: AbortSignal): Promise<void> {
+async function drainErrorBody(res: Response, signal: AbortSignal): Promise<string | undefined> {
   try {
-    await readBoundedResponseBody(res, {
+    const body = await readBoundedResponseBody(res, {
       signal,
       maxBytes: MAX_ERROR_BODY_BYTES,
       fatalUtf8: true,
     });
+    return res.status === 401 && body.displaySafe ? terminal401Code(body.text) : undefined;
   } catch (error) {
     if (signal.aborted && res.status !== 429) {
       throw new CodexWarmupError("transport", "Codex warmup request failed", {
-        cause: error,
+        // Preserve the response for reservation recovery without enabling a
+        // fallback or a credential transition after the deadline.
+        cause: error, statusBeforeTimeout: res.status,
       });
     }
     // The bounded reader owns cancellation for oversized, invalid, or stalled bodies.
+    return undefined;
   }
 }
 
@@ -66,11 +80,6 @@ export function codexWarmupFailureReason(err: unknown): string {
   return safeWarmupReason(err);
 }
 
-/**
- * 400 and 404 mean the model or the account is not provisioned for this request, not that the
- * credential is bad. Sharing the retry predicate keeps the operator-facing diagnostic from
- * disagreeing with the fallback policy that produced the final error.
- */
 export function isCodexWarmupProvisioningFailure(err: unknown): boolean {
   return err instanceof CodexWarmupError
     && err.code === "http_status"
@@ -270,10 +279,15 @@ async function tryWarmup(options: CodexWarmupOptions, model: string): Promise<vo
     }
 
     if (!res.ok) {
-      await drainErrorBody(res, signal);
-      throw new CodexWarmupError("http_status", "Codex warmup was rejected", {
+      // Gathered before the body is read: a validation can complete meanwhile.
+      const { account } = options;
+      if (account && res.status === 401) gatherRejection(account.id, account.generation);
+      const evidence = account && accountEvidence(account.id, account.generation);
+      const authCode = await drainErrorBody(res, signal).catch((error: unknown) => { throw withEvidence(error, evidence); });
+      throw withEvidence(new CodexWarmupError("http_status", "Codex warmup was rejected", {
         status: res.status,
-      });
+        authCode,
+      }), evidence);
     }
     const body = res.body;
     if (!body) throw new CodexWarmupError("missing_body");
@@ -301,7 +315,7 @@ export async function warmCodexAccount(options: CodexWarmupOptions): Promise<voi
     return;
   } catch (err) {
     // Retry with fallback models on 400 or 404 (model may not be provisioned or available for this account).
-    if (!(err instanceof CodexWarmupError) || !isRetryableWarmupStatus(err.status)) throw err;
+    if (options.allowModelFallback === false || !(err instanceof CodexWarmupError) || !isRetryableWarmupStatus(err.status)) throw err;
     let lastErr = err;
     for (const fallback of FALLBACK_MODELS) {
       if (fallback === primaryModel) continue;

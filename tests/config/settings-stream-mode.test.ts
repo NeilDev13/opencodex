@@ -14,6 +14,7 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { getConfigPath, loadConfig, saveConfig } from "../../src/config";
+import { ConfigWritePublishedError } from "../../src/config/persist-unlocked";
 import { writeRuntimePort } from "../../src/config/process-state";
 import { handleManagementAPI, type ManagementApiDeps } from "../../src/server/management-api";
 import { invalidateStartupHealthCache } from "../../src/server/startup-health-cache";
@@ -406,6 +407,81 @@ describe("settings codexRuntime snapshot", () => {
       });
     } finally {
       resetCodexRuntimeResolveCacheForTests();
+    }
+  }, 30_000);
+
+  test("settings reuse a known version for five minutes without extending catalog authority", async () => {
+    const runtime = await import("../../src/codex/runtime");
+    const { runPassiveRead } = await import("../../src/lib/passive-read");
+    const launcher = slowFakeCodex("0.201.0");
+    const clock = spyOn(Date, "now");
+    try {
+      await withRuntimeEnv(launcher, async () => {
+        const start = Date.now();
+        clock.mockReturnValue(start);
+        runtime.setCodexRuntimeResolveCacheForTests({
+          runtime: { command: launcher, source: "environment", version: "0.200.0" }, failures: [],
+        });
+        for (const age of [30_000, 299_999]) {
+          clock.mockReturnValue(start + age);
+          const response = await getSettings(baseConfig());
+          const body = await response!.json() as { codexRuntime: { version: string | null } };
+          expect(body.codexRuntime.version).toBe("0.200.0");
+          // A refresh in flight would make the expired process memo observable again.
+          expect(runtime.peekCodexRuntimeProcessCache().kind).toBe("unavailable");
+        }
+        clock.mockReturnValue(start + 300_000);
+        await runPassiveRead(() => getSettings(baseConfig()));
+        expect(runtime.peekCodexRuntimeProcessCache().kind).toBe("unavailable");
+        await getSettings(baseConfig());
+        expect(runtime.peekCodexRuntimeProcessCache().kind).toBe("available");
+        expect((await runtime.resolveCodexRuntimeAsync()).runtime.version).toBe("0.201.0");
+      });
+    } finally {
+      clock.mockRestore();
+      runtime.resetCodexRuntimeResolveCacheForTests();
+    }
+  }, 30_000);
+
+  test("a changed selection bypasses the settings display interval", async () => {
+    const runtime = await import("../../src/codex/runtime");
+    const launcher = slowFakeCodex("0.201.0");
+    try {
+      await withRuntimeEnv(launcher, async () => {
+        runtime.setCodexRuntimeResolveCacheForTests({
+          runtime: { command: launcher, source: "environment", version: "0.200.0" }, failures: [],
+        });
+        writeFileSync(runtime.codexRuntimeStatePath(), JSON.stringify({
+          version: 1, command: launcher, source: "configured", updatedAt: new Date().toISOString(),
+        }));
+        const cold = await getSettings(baseConfig());
+        const body = await cold!.json() as { codexRuntime: { version: string | null } };
+        expect(body.codexRuntime.version).toBeNull();
+        expect((await runtime.resolveCodexRuntimeAsync()).runtime.version).toBe("0.201.0");
+      });
+    } finally {
+      runtime.resetCodexRuntimeResolveCacheForTests();
+    }
+  }, 30_000);
+
+  test("an unknown settings version retries at the normal resolver interval", async () => {
+    const runtime = await import("../../src/codex/runtime");
+    const launcher = slowFakeCodex("0.201.0");
+    const start = Date.now();
+    const clock = spyOn(Date, "now").mockReturnValue(start);
+    try {
+      await withRuntimeEnv(launcher, async () => {
+        runtime.setCodexRuntimeResolveCacheForTests({
+          runtime: { command: "codex", source: "fallback", version: null }, failures: [],
+        });
+        clock.mockReturnValue(start + 15_000);
+        await getSettings(baseConfig());
+        expect(runtime.peekCodexRuntimeProcessCache().kind).toBe("available");
+        expect((await runtime.resolveCodexRuntimeAsync()).runtime.version).toBe("0.201.0");
+      });
+    } finally {
+      clock.mockRestore();
+      runtime.resetCodexRuntimeResolveCacheForTests();
     }
   }, 30_000);
 
@@ -1076,7 +1152,6 @@ describe("config.json schema resilience", () => {
     raw.streamMode = "legacy_tee"; // hand-edit typo
     writeFileSync(getConfigPath(), JSON.stringify(raw, null, 2));
     const reloaded = loadConfig();
-    // Degraded, not defaulted: providers must survive.
     expect(reloaded.streamMode).toBeUndefined();
     expect(reloaded.providers.openai).toBeDefined();
     expect(reloaded.providers.openai!.apiKey).toBe("sk-secret-value");
@@ -1101,6 +1176,73 @@ describe("config.json schema resilience", () => {
 import { ManagementRequest as Request } from "../helpers/management-auth";
 
 describe("manual compaction settings", () => {
+  test("displays actual built-in prompts and persists optional compaction instructions across restart", async () => {
+    const { COMPACT_PROMPT } = await import("../../src/responses/compaction");
+    const config = baseConfig();
+    const before = await (await getSettings(config))!.json();
+    expect(before.compactionAdditionalInstructions).toBeNull();
+    expect(before.routedCompactionPromptDefaults).toEqual({
+      standard: COMPACT_PROMPT,
+      preservePrefix: COMPACT_PROMPT + "\n\nReturn only the handoff summary. Do not call tools or continue the task.",
+      maxAdditionalInstructionsLength: 8192,
+    });
+    const instructions = "  Retain pending decisions.\n  Keep prior test results.  ";
+    const saved = await putSettings(config, { compactionAdditionalInstructions: instructions });
+    expect(saved?.status).toBe(200);
+    expect((await saved!.json()).compactionAdditionalInstructions).toBe(instructions);
+    const fresh = spawnSync(process.execPath, ["-e", `import { loadConfig } from "./src/config";
+      console.log(JSON.stringify(loadConfig().compactionAdditionalInstructions));`], {
+      cwd: repoRoot(), encoding: "utf8", env: process.env,
+    });
+    expect(fresh.status, fresh.stderr).toBe(0);
+    expect(fresh.stdout.trim().split("\n").at(-1)).toBe(JSON.stringify(instructions));
+    expect((await (await getSettings(loadConfig()))!.json()).compactionAdditionalInstructions).toBe(instructions);
+    expect((await putSettings(config, { compactionRouting: { model: "gateway/cheap" } }))?.status).toBe(200);
+    expect(loadConfig().compactionAdditionalInstructions).toBe(instructions);
+    const maxEmoji = "🙂".repeat(8192);
+    expect((await putSettings(config, { compactionAdditionalInstructions: maxEmoji }))?.status).toBe(200);
+    expect(loadConfig().compactionAdditionalInstructions).toBe(maxEmoji);
+    const nearCapCrlf = "a".repeat(8100) + "\r\n".repeat(46);
+    expect((await putSettings(config, { compactionAdditionalInstructions: nearCapCrlf }))?.status).toBe(200);
+    expect(loadConfig().compactionAdditionalInstructions).toBe("a".repeat(8100) + "\n".repeat(46));
+    expect((await putSettings(config, { compactionAdditionalInstructions: instructions }))?.status).toBe(200);
+    for (const value of [false, {}, "x".repeat(8193), "🙂".repeat(8193)]) {
+      expect((await putSettings(config, { compactionAdditionalInstructions: value, compactionRouting: null }))?.status).toBe(400);
+      expect(loadConfig().compactionAdditionalInstructions).toBe(instructions);
+      expect(loadConfig().compactionRouting).toEqual({ model: "gateway/cheap" });
+    }
+    for (const value of [" \t", null]) {
+      const cleared = await putSettings(config, { compactionAdditionalInstructions: value });
+      expect(cleared?.status).toBe(200);
+      expect((await cleared!.json()).compactionAdditionalInstructions).toBeNull();
+      expect(loadConfig().compactionAdditionalInstructions).toBeUndefined();
+      expect(loadConfig().compactionRouting).toEqual({ model: "gateway/cheap" });
+    }
+    config.compactionAdditionalInstructions = "   ";
+    expect((await (await getSettings(config))!.json()).compactionAdditionalInstructions).toBeNull();
+  });
+
+  test("failed persistence restores the previous additional instructions", async () => {
+    const config = baseConfig();
+    config.compactionAdditionalInstructions = "keep open decisions";
+    const deps = { saveConfigPreservingClaudeCode() { throw new Error("disk write failed"); } };
+    await expect(putSettings(config, { compactionAdditionalInstructions: null }, deps)).rejects.toThrow("disk write failed");
+    expect(config.compactionAdditionalInstructions).toBe("keep open decisions");
+  });
+
+  test("a save that failed after publication keeps published settings live without injecting deletion tombstones", async () => {
+    const { projectConfigRebaseProvenance } = await import("../../src/config/rebase-provenance");
+    const config = baseConfig();
+    config.compactionAdditionalInstructions = "old instructions";
+    const deps = { saveConfigPreservingClaudeCode() { throw new ConfigWritePublishedError(new Error("bookkeeping")); } };
+    const response = await putSettings(config, { compactionAdditionalInstructions: "new instructions", fastRows: false }, deps);
+    expect(response?.status).toBe(500);
+    expect(await response!.json()).toMatchObject({ published: true, bookkeepingError: { code: "config_bookkeeping_failed" } });
+    expect(config.compactionAdditionalInstructions).toBe("new instructions");
+    expect(config.fastRows).toBe(false);
+    expect(projectConfigRebaseProvenance(config).configRebaseProvenance).toBeUndefined();
+  });
+
   test("saves, reloads, replaces effort, and clears without changing other settings", async () => {
     const config = baseConfig();
     config.effortCap = "high";

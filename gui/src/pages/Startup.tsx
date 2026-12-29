@@ -1,7 +1,10 @@
+import { usageSessionSnapshot } from "../api";
+import { homeSessionCurrent } from "../home-session-cache";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { IconRefresh } from "../icons";
 import { type TFn, useI18n } from "../i18n/shared";
 import { readSessionListCache, writeSessionListCache } from "../session-list-cache";
+import { writeStartupChecklistCache } from "../home-session-cache";
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton } from "../components/data-surface";
 import { Button } from "@/components/ui-v2/button";
@@ -76,7 +79,7 @@ function deriveCodexRuntimeNotice(
 export default function Startup({ apiBase, machineApiBase = apiBase, connected = false }: { apiBase: string; machineApiBase?: string; connected?: boolean }) {
   const { t } = useI18n();
   const cacheKey = `${STARTUP_PAGE_CACHE_PREFIX}${apiBase}`;
-  const cached = useMemo(() => readSessionListCache<StartupPageCache>(cacheKey), [cacheKey]);
+  const cached = useMemo(() => (!usageSessionSnapshot().blocked ? readSessionListCache<StartupPageCache>(cacheKey) : null), [cacheKey]);
   const startupResourceKey = `startup-page:${apiBase}`;
 
   const [copied, setCopied] = useState<string | null>(null);
@@ -125,6 +128,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
   }, [apiBase]);
 
   const fetchStartup = useCallback(async (signal: AbortSignal): Promise<StartupHealthData> => {
+    const sessionGeneration = usageSessionSnapshot().generation;
     const secondaryGeneration = ++secondaryGenerationRef.current;
     const keepSecondary = paintedRef.current;
     // Keep prior notice/tray visible on revalidation; only reserve empty slots on first paint.
@@ -144,16 +148,6 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
       const res = await fetch(`${apiBase}/api/startup-health`, { signal });
       if (!res.ok) throw new Error("fetch failed");
       const next = await res.json() as StartupHealthData;
-      // #1245: a failed install notice is a claim about ONE attempt, not about the
-      // current state. Once health independently shows that attempt's goal is met —
-      // the user may well have reached it another way — the notice contradicts what
-      // the same page is showing and must yield.
-      //
-      // Scoped per action deliberately. `status` is overall restart safety, so a
-      // machine protected by the service would otherwise erase a failed SHIM
-      // install, which is still true and still actionable. Each action clears only
-      // against the health field it was trying to change; restoring native routing
-      // retires both, since neither install is outstanding then.
       setInstallResult(current => {
         if (current?.kind !== "error") return current;
         // Native routing retires an install that existed to protect a local
@@ -170,12 +164,15 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
       });
       paintedRef.current = true;
       const prevCache = readSessionListCache<StartupPageCache>(cacheKey);
-      writeSessionListCache(cacheKey, {
+      if (homeSessionCurrent(sessionGeneration)) writeSessionListCache(cacheKey, {
         data: next,
         warning: prevCache?.warning ?? null,
         fix: prevCache?.fix ?? null,
         tray: prevCache?.tray ?? null,
       } satisfies StartupPageCache);
+      if (!signal.aborted && homeSessionCurrent(sessionGeneration) && next.diagnosticStale !== true) {
+        writeStartupChecklistCache(apiBase, next);
+      }
 
       const trayPromise = next.platform === "win32"
         ? fetch(`${apiBase}/api/windows-tray`, { signal })
@@ -191,7 +188,7 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
       // Health drives the main page, so publish it before the lower-priority settings/tray
       // requests finish. Their result updates the existing reserved slots independently.
       void Promise.all([settingsPromise, trayPromise]).then(([settings, trayResult]) => {
-        if (signal.aborted || secondaryGeneration !== secondaryGenerationRef.current) return;
+        if (signal.aborted || !homeSessionCurrent(sessionGeneration) || secondaryGeneration !== secondaryGenerationRef.current) return;
         const nextTray = next.platform === "win32" ? trayResult.tray : null;
         if (next.platform === "win32") {
           setTray(nextTray);
@@ -310,10 +307,6 @@ export default function Startup({ apiBase, machineApiBase = apiBase, connected =
       setInstallResult({ kind: "success", action, repair: opts?.repair === true });
       refresh();
     } catch (error) {
-      // #1245: remember whether this attempt was made while startup depended on
-      // local routing. A later switch to native retires an install that existed to
-      // protect that dependency, but says nothing about an optional shim a native
-      // machine can still choose to install.
       setInstallResult({ kind: "error", action, repair: opts?.repair === true, detail: error instanceof Error ? error.message : String(error), forLocalRouting: data?.localRoutingDependency === true });
     } finally {
       setInstallBusy(null);

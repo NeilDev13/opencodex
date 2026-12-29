@@ -33,6 +33,7 @@ export {
   pickComboTarget,
   pickComboTargetWithWait,
   quotaInactiveReason,
+  releaseUnusedComboReprobe,
   settleComboReprobeSuccess,
   snapshotComboQuotaCooldowns,
   tryPickComboModel,
@@ -69,16 +70,29 @@ export {
 } from "./request";
 export { earliestQuotaResetAt, quotaResetRemainingMs } from "./reset-window";
 export {
+  comboAdvertisesEffortUnion,
+  comboAdvertisesMaxContextWindow,
+  comboContextWindowPolicy,
+  normalizeComboContextWindowPolicy,
+  unionEfforts,
+  unionStrings,
+} from "./capability-policy";
+export {
   buildJevRouteQuestion,
   buildJevState,
   JEV_API_URL,
+  JEV_COST_INSTRUCTION,
   JEV_MODEL,
   JEV_PROVIDER_ID,
+  jevCostClause,
   jevDecisionBackendFor,
   jevDecisionTimeoutMs,
+  jevModelProfiles,
+  jevResolvedModelProfile,
   jevRouteOptions,
   parseJevDecision,
   resolveJevDecision,
+  type BuildJevStateOptions,
   type JevCandidate,
   type JevDecision,
   type JevDecisionBackend,
@@ -98,3 +112,4 @@ export {
   type JevModelInvokeResult,
 } from "./jev-model-backend";
 export { resolveJevComboDecision, type ResolveJevComboDecisionOptions } from "./jev-dispatch";
+export { assertComboCodexAccountBinding } from "./target-provider";

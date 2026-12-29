@@ -1,4 +1,5 @@
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-tiers";
+import { CODEX_FORWARD_BASE_URL } from "../providers/openai-forward-destination";
 import { assertWorkBuddyDestination } from "../providers/workbuddy";
 import { resolveDshAccountMessagesUrl } from "../providers/dsh-account-destination";
 import { M365_COPILOT_BASE_URL } from "../providers/m365-copilot-models";
@@ -34,6 +35,12 @@ const REASONING_SUMMARY_DELIVERY_SET = new Set<string>(REASONING_SUMMARY_DELIVER
 const THINKING_DISPLAY_SET = new Set<string>(THINKING_DISPLAY_VALUES);
 const DISPLAY_NAME_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const MAX_MODEL_DISPLAY_NAME_LENGTH = 128;
+
+/** Stored account settings belong to the built-in Codex login transport. */
+export function isCanonicalCodexLoginConfig(name: string, provider: { adapter?: unknown; authMode?: unknown; baseUrl?: unknown }): boolean {
+  return name === "openai" && provider.adapter === "openai-responses" && provider.authMode === "forward"
+    && typeof provider.baseUrl === "string" && provider.baseUrl.replace(/\/+$/, "") === CODEX_FORWARD_BASE_URL;
+}
 
 /** Operator pins share one strict boundary across config and management writes. */
 export function pinnedReasoningEffortConfigError(value: unknown, allowClear = false): string | null {
@@ -88,7 +95,6 @@ export function providerReasoningPinsConfigError(provider: Record<string, unknow
     ?? modelPinnedEffortsConfigError(provider.modelPinnedReasoningEfforts, "modelPinnedReasoningEfforts");
 }
 
-/** Validate only pin fields, including callers that bypass the whole-config schema. */
 export function configReasoningPinsConfigError(value: unknown): string | null {
   if (!value || typeof value !== "object") return null;
   const raw = value as Record<string, unknown>;
@@ -104,20 +110,8 @@ export function configReasoningPinsConfigError(value: unknown): string | null {
   return null;
 }
 
-/** Validate a provider destination without coupling DTO callers to config persistence. */
-export function providerBaseUrlConfigError(baseUrl: string): string | null {
-  try {
-    const parsed = new URL(baseUrl.trim());
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "baseUrl must be an http(s) URL";
-    if (parsed.username || parsed.password) return "baseUrl must not include embedded credentials";
-    if (parsed.search || parsed.hash) return "baseUrl must not include query strings or fragments";
-  } catch {
-    return "baseUrl must be a valid URL";
-  }
-  return null;
-}
+export { providerBaseUrlConfigError } from "./provider-base-url";
 
-/** Validate user-configured provider headers while keeping auth headers on owned fields. */
 export function providerHeadersConfigError(headers: unknown): string | null {
   if (headers === undefined) return null;
   if (!headers || typeof headers !== "object" || Array.isArray(headers)) return "headers must be an object";
@@ -201,6 +195,23 @@ export function nonBlankStringArrayConfigError(value: unknown, field: string): s
   return null;
 }
 
+function isMarkableModelId(id: unknown): id is string {
+  return isValidModelDiscoveryModelId(id) && !["__proto__", "prototype", "constructor"].includes(id);
+}
+
+/** Load-time repair: one bad entry must not cost the other models their mark. */
+export function validUserReasoningEffortModels(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter(isMarkableModelId).slice(0, MODEL_DISCOVERY_MAX_MODELS) : [];
+}
+
+export function userReasoningEffortModelsConfigError(value: unknown): string | null {
+  if (value === undefined) return null;
+  if (!Array.isArray(value) || value.length > MODEL_DISCOVERY_MAX_MODELS || !value.every(isMarkableModelId)) {
+    return "userReasoningEffortModels must be an array of valid model ids";
+  }
+  return null;
+}
+
 /** Normalize only after validation so whitespace-only entries cannot silently disappear. */
 export function normalizeNonBlankStringArray(value: readonly string[]): string[] {
   return [...new Set(value.map(entry => entry.trim()))];
@@ -218,7 +229,6 @@ export function booleanRecordConfigError(value: unknown, field: string): string 
   return null;
 }
 
-/** Validate display-only labels without changing the provider's model identity. */
 export function modelDisplayNamesConfigError(
   value: unknown,
   field = "modelDisplayNames",
@@ -230,7 +240,6 @@ export function modelDisplayNamesConfigError(
     return `${field} must be a plain object with own properties`;
   }
   const entries = Object.entries(value);
-  // One discovered model can own one label, so both maps share the same safe cap.
   if (entries.length > MODEL_DISCOVERY_MAX_MODELS) {
     return `${field} must contain at most ${MODEL_DISCOVERY_MAX_MODELS} entries`;
   }
@@ -255,7 +264,6 @@ export function modelDisplayNamesConfigError(
 /** Characters that make a Codex catalog selector ambiguous or unrepresentable. */
 export const AUTO_REVIEW_MODEL_CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f\u2028\u2029\s]/;
 
-/** Validate one auto-review target (provider-wide value or map value). */
 export function autoReviewModelTargetConfigError(
   value: unknown,
   field = "autoReviewModel",
@@ -277,12 +285,6 @@ export function isValidAutoReviewModel(value: unknown): value is string {
   return typeof value === "string" && autoReviewModelTargetConfigError(value) === null;
 }
 
-/**
- * Validate the global auto-review override block the Models settings panel writes.
- *
- * `enabled` is optional so a save may carry only the model during an edit; `model` follows the
- * same selector rules as the provider-scoped field, and an empty value clears the override.
- */
 export function autoReviewOverrideConfigError(value: unknown, field = "autoReviewOverride"): string | null {
   if (value === undefined || value === null) return null;
   if (!value || typeof value !== "object" || Array.isArray(value)) return `${field} must be a plain object`;
@@ -302,7 +304,6 @@ export function canonicalAutoReviewModelKey(modelId: string): string {
   return encodeRoutedModelId(modelId.trim());
 }
 
-/** Validate a per-model auto-review override map. */
 export function autoReviewModelOverridesConfigError(
   value: unknown,
   field = "autoReviewModelOverrides",
@@ -337,7 +338,6 @@ export function autoReviewModelOverridesConfigError(
   return null;
 }
 
-/** Normalize a persisted auto-review override map (trim, drop blanks, keep insertion order). */
 export function normalizeAutoReviewModelOverrides(value: unknown): Record<string, string> | undefined {
   if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
   const out = Object.create(null) as Record<string, string>;
@@ -352,7 +352,6 @@ export function normalizeAutoReviewModelOverrides(value: unknown): Record<string
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
-/** Validate the management DTO boundary for the opt-in empty-tool-output annotation. */
 export function providerEmptyToolOutputConfigError(name: string, provider: unknown): string | null {
   const raw = provider as Record<string, unknown> | null | undefined;
   const value = raw === null || raw === undefined ? undefined : raw.annotateEmptyToolOutputs;
@@ -388,7 +387,6 @@ export function reasoningSummaryDeliveryRecordConfigError(
   return null;
 }
 
-/** Validate `thinkingDisplay`: one closed vocabulary shared by config and management writes. */
 export function thinkingDisplayConfigError(value: unknown, field = "thinkingDisplay"): string | null {
   if (value === undefined) return null;
   if (typeof value !== "string" || !THINKING_DISPLAY_SET.has(value)) {
@@ -397,7 +395,6 @@ export function thinkingDisplayConfigError(value: unknown, field = "thinkingDisp
   return null;
 }
 
-/** Validate `modelThinkingDisplay`: a plain map of model id to the same closed vocabulary. */
 export function modelThinkingDisplayConfigError(value: unknown, field = "modelThinkingDisplay"): string | null {
   if (value === undefined) return null;
   if (!value || typeof value !== "object" || Array.isArray(value)) return `${field} must be a plain object`;
@@ -442,12 +439,6 @@ export function modelAdapterRecordConfigError(
   return null;
 }
 
-
-/**
- * The `dsh-account` row owns the DeepSeek Harness account token, which every helper resolves by this
- * provider name. Keeping the row on its own adapter and DeepSeek's Anthropic host means no generic
- * helper (Anthropic sidecars, discovery, probes) can be pointed at another destination with it.
- */
 export function credentialPinnedProviderConfigError(
   providerName: string,
   provider: { adapter?: unknown; baseUrl?: unknown },
@@ -505,6 +496,9 @@ export function contextTierRecordConfigError(value: unknown, allowClear = false)
   return null;
 }
 
+export const MODEL_CAPABILITY_AXES = ["inputModalities", "contextTier", "video", "deepseekImageFiles", "mistralMaxImages", "maxImagesPerRequest", "toolCalling", "responsesCustomTools", "responsesOutputEncryptedContent", "responsesWebSearchContentTypes", "supportsReasoning", "supportsThinkingToggle", "supportsReasoningEffort", "defaultThinkingEnabled"] as const;
+export const MODEL_CAPABILITY_VIDEO_KEYS = ["processing"] as const;
+
 /** Strict writes; only PATCH may carry deletion tombstones. Model IDs are exact. */
 export function modelCapabilitiesConfigError(value: unknown, allowTombstones = false): string | null {
   if (value === undefined || (allowTombstones && value === null)) return null;
@@ -517,7 +511,7 @@ export function modelCapabilitiesConfigError(value: unknown, allowTombstones = f
     if (allowTombstones && row === null) continue;
     if (!capabilityRecord(row)) return "modelCapabilities rows must be plain objects";
     for (const [axis, declaration] of Object.entries(row)) {
-      if (!["inputModalities", "contextTier", "video", "deepseekImageFiles", "mistralMaxImages", "responsesCustomTools", "supportsReasoning", "supportsThinkingToggle", "supportsReasoningEffort", "defaultThinkingEnabled"].includes(axis)) return "modelCapabilities contains an unknown axis";
+      if (!(MODEL_CAPABILITY_AXES as readonly string[]).includes(axis)) return "modelCapabilities contains an unknown axis";
       if (allowTombstones && declaration === null) continue;
       if (axis === "inputModalities") {
         if (!Array.isArray(declaration) || declaration.length === 0
@@ -526,14 +520,14 @@ export function modelCapabilitiesConfigError(value: unknown, allowTombstones = f
         }
       } else if (axis === "contextTier") {
         if (declaration !== "default" && declaration !== "long_context") return "modelCapabilities contextTier must be default or long_context";
-      } else if (axis === "mistralMaxImages") {
+      } else if (axis === "mistralMaxImages" || axis === "maxImagesPerRequest") {
         if (typeof declaration !== "number" || !Number.isSafeInteger(declaration) || declaration < 1 || declaration > 1000) {
-          return "modelCapabilities mistralMaxImages must be an integer from 1 to 1000";
+          return `modelCapabilities ${axis} must be an integer from 1 to 1000`;
         }
-      } else if (["deepseekImageFiles", "responsesCustomTools", "supportsReasoning", "supportsThinkingToggle", "supportsReasoningEffort", "defaultThinkingEnabled"].includes(axis)) {
+      } else if (["deepseekImageFiles", "toolCalling", "responsesCustomTools", "responsesOutputEncryptedContent", "responsesWebSearchContentTypes", "supportsReasoning", "supportsThinkingToggle", "supportsReasoningEffort", "defaultThinkingEnabled"].includes(axis)) {
         if (typeof declaration !== "boolean") return `modelCapabilities ${axis} must be a boolean`;
       } else {
-        if (!capabilityRecord(declaration) || Object.keys(declaration).some(key => key !== "processing")) {
+        if (!capabilityRecord(declaration) || Object.keys(declaration).some(key => !(MODEL_CAPABILITY_VIDEO_KEYS as readonly string[]).includes(key))) {
           return "modelCapabilities video must be a plain object containing only processing";
         }
         if (Object.hasOwn(declaration, "processing") && declaration.processing !== "static" && declaration.processing !== "agentic"
@@ -544,7 +538,6 @@ export function modelCapabilitiesConfigError(value: unknown, allowTombstones = f
   return null;
 }
 
-/** Merge a validated patch without sharing nested objects with the live provider. */
 export function mergeModelCapabilities(
   current: Record<string, ModelCapabilities> | undefined,
   patch: unknown,
@@ -564,10 +557,10 @@ export function mergeModelCapabilities(
       } else if (axis === "deepseekImageFiles") {
         if (value === null) delete row.deepseekImageFiles;
         else row.deepseekImageFiles = value as boolean;
-      } else if (axis === "mistralMaxImages") {
-        if (value === null) delete row.mistralMaxImages;
-        else row.mistralMaxImages = value as number;
-      } else if (axis === "responsesCustomTools" || axis === "supportsReasoning" || axis === "supportsThinkingToggle" || axis === "supportsReasoningEffort" || axis === "defaultThinkingEnabled") {
+      } else if (axis === "mistralMaxImages" || axis === "maxImagesPerRequest") {
+        if (value === null) delete row[axis];
+        else row[axis] = value as number;
+      } else if (axis === "toolCalling" || axis === "responsesCustomTools" || axis === "responsesOutputEncryptedContent" || axis === "responsesWebSearchContentTypes" || axis === "supportsReasoning" || axis === "supportsThinkingToggle" || axis === "supportsReasoningEffort" || axis === "defaultThinkingEnabled") {
         if (value === null) delete row[axis];
         else row[axis] = value as boolean;
       } else if (axis === "video") {
@@ -590,14 +583,13 @@ export function mergeModelCapabilities(
   return Object.keys(next).length ? next : undefined;
 }
 
-/** Load-only repair preserves independent valid axes; malformed explicit modalities restrict to text. */
 export function sanitizeModelCapabilitiesForLoad(value: unknown): Record<string, ModelCapabilities> | undefined {
   if (!capabilityRecord(value)) return undefined;
   const rows: Record<string, ModelCapabilities> = Object.create(null);
   for (const [id, raw] of Object.entries(value).slice(0, MODEL_DISCOVERY_MAX_MODELS)) {
     if (!capabilityRecord(raw) || !isValidModelDiscoveryModelId(id) || ["__proto__", "prototype", "constructor"].includes(id)) continue;
     const row: Record<string, unknown> = {};
-    for (const axis of ["inputModalities", "contextTier", "video", "deepseekImageFiles", "mistralMaxImages", "responsesCustomTools", "supportsReasoning", "supportsThinkingToggle", "supportsReasoningEffort", "defaultThinkingEnabled"] as const) {
+    for (const axis of ["inputModalities", "contextTier", "video", "deepseekImageFiles", "mistralMaxImages", "maxImagesPerRequest", "toolCalling", "responsesCustomTools", "responsesOutputEncryptedContent", "responsesWebSearchContentTypes", "supportsReasoning", "supportsThinkingToggle", "supportsReasoningEffort", "defaultThinkingEnabled"] as const) {
       if (!Object.hasOwn(raw, axis)) continue;
       const declaration = raw[axis];
       if (modelCapabilitiesConfigError({ [id]: { [axis]: declaration } }) === null) row[axis] = declaration;
@@ -607,4 +599,129 @@ export function sanitizeModelCapabilitiesForLoad(value: unknown): Record<string,
     if (normalized?.[id]) rows[id] = normalized[id];
   }
   return Object.keys(rows).length ? rows : undefined;
+}
+
+const PROBE_AXES = ["inputModalities", "reasoningEfforts"] as const;
+export const MODEL_CAPABILITY_PROBE_KEYS = ["probedAt", ...PROBE_AXES] as const;
+export type ModelCapabilityProbeAxis = typeof PROBE_AXES[number];
+const PROBED_AT_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/;
+
+/**
+ * Strict check for `modelCapabilityProbes`, the provenance a capability probe records. Each row
+ * names the model's probed axes with `true` and carries an ISO 8601 UTC `probedAt`; a row that
+ * names no axis is meaningless and rejected, because the field is stored sparsely.
+ */
+export function modelCapabilityProbesConfigError(value: unknown): string | null {
+  if (value === undefined) return null;
+  if (!capabilityRecord(value)) return "modelCapabilityProbes must be a plain object";
+  if (Object.keys(value).length > MODEL_DISCOVERY_MAX_MODELS) return "modelCapabilityProbes has too many models";
+  for (const [id, row] of Object.entries(value)) {
+    if (!isValidModelDiscoveryModelId(id) || ["__proto__", "prototype", "constructor"].includes(id)) {
+      return "modelCapabilityProbes keys must be exact non-reserved model ids";
+    }
+    if (!capabilityRecord(row)) return "modelCapabilityProbes rows must be plain objects";
+    if (Object.keys(row).some(key => !(MODEL_CAPABILITY_PROBE_KEYS as readonly string[]).includes(key))) {
+      return "modelCapabilityProbes contains an unknown field";
+    }
+    if (typeof row.probedAt !== "string" || !PROBED_AT_PATTERN.test(row.probedAt) || Number.isNaN(Date.parse(row.probedAt))) {
+      return "modelCapabilityProbes probedAt must be an ISO 8601 UTC timestamp";
+    }
+    for (const axis of PROBE_AXES) {
+      if (Object.hasOwn(row, axis) && row[axis] !== true) return `modelCapabilityProbes ${axis} must be true`;
+    }
+    if (!PROBE_AXES.some(axis => row[axis] === true)) return "modelCapabilityProbes rows must name at least one probed axis";
+  }
+  return null;
+}
+
+/** The declaration a probe flag labels: the model's input modalities or its reasoning ladder. */
+function probedDeclaration(provider: OcxProviderConfig, id: string, axis: ModelCapabilityProbeAxis): unknown {
+  return axis === "inputModalities"
+    ? provider.modelCapabilities && Object.hasOwn(provider.modelCapabilities, id) ? provider.modelCapabilities[id]?.inputModalities : undefined
+    : provider.modelReasoningEfforts && Object.hasOwn(provider.modelReasoningEfforts, id) ? provider.modelReasoningEfforts[id] : undefined;
+}
+
+export function changedModelCapabilityProbeAxes(
+  probes: NonNullable<OcxProviderConfig["modelCapabilityProbes"]>,
+  before: OcxProviderConfig,
+  after: OcxProviderConfig,
+): Array<readonly [string, ModelCapabilityProbeAxis]> {
+  const changed: Array<readonly [string, ModelCapabilityProbeAxis]> = [];
+  for (const [id, row] of Object.entries(probes)) {
+    for (const axis of PROBE_AXES) {
+      if (row?.[axis] === true && JSON.stringify(probedDeclaration(before, id, axis)) !== JSON.stringify(probedDeclaration(after, id, axis))) {
+        changed.push([id, axis]);
+      }
+    }
+  }
+  return changed;
+}
+
+/**
+ * Rebuild `modelCapabilityProbes` so a flag never outlives the declaration it labels, optionally
+ * dropping named `[model, axis]` flags first (a manual edit wins). Always writes a fresh record and
+ * never mutates the stored one, because PATCH works on a shallow copy of the live row. The field is
+ * removed when nothing is left. Returns whether any flag was dropped.
+ */
+export function pruneModelCapabilityProbes(
+  provider: OcxProviderConfig,
+  dropped: Iterable<readonly [string, ModelCapabilityProbeAxis]> = [],
+): boolean {
+  const probes = provider.modelCapabilityProbes;
+  if (probes === undefined) return false;
+  const drop = new Set([...dropped].map(([id, axis]) => `${axis}\u0000${id}`));
+  const declared = (id: string, axis: ModelCapabilityProbeAxis) => Array.isArray(probedDeclaration(provider, id, axis));
+  const next: NonNullable<OcxProviderConfig["modelCapabilityProbes"]> = {};
+  let changed = false;
+  for (const [id, row] of Object.entries(probes)) {
+    if (["__proto__", "prototype", "constructor"].includes(id)) { changed = true; continue; }
+    const kept: NonNullable<OcxProviderConfig["modelCapabilityProbes"]>[string] = { probedAt: row.probedAt };
+    for (const axis of PROBE_AXES) {
+      if (row[axis] !== true) continue;
+      if (!drop.has(`${axis}\u0000${id}`) && declared(id, axis)) kept[axis] = true;
+      else changed = true;
+    }
+    if (kept.inputModalities || kept.reasoningEfforts) next[id] = kept;
+  }
+  if (Object.keys(next).length > 0) provider.modelCapabilityProbes = next;
+  else delete provider.modelCapabilityProbes;
+  return changed;
+}
+
+/** A PATCH of `modelCapabilities` that touches a model's input modalities makes that axis manual. */
+export function dropPatchedModelCapabilityProbes(provider: OcxProviderConfig, patch: unknown): void {
+  const probes = provider.modelCapabilityProbes;
+  if (probes === undefined) return;
+  const ids = patch === null ? Object.keys(probes) : capabilityRecord(patch)
+    ? Object.entries(patch).filter(([, row]) => row === null || (capabilityRecord(row) && Object.hasOwn(row, "inputModalities"))).map(([id]) => id)
+    : [];
+  pruneModelCapabilityProbes(provider, ids.map(id => [id, "inputModalities"] as const));
+}
+
+// Same-name `POST /api/providers` overwrite: the provider form never sends the provenance, so an
+// omitted field carries the live row's flags only if the destination stays the same.
+export function carryModelCapabilityProbes(
+  candidate: OcxProviderConfig,
+  submitted: Record<string, unknown>,
+  live: OcxProviderConfig | undefined,
+  keepsDestination = false,
+): void {
+  const probes = live?.modelCapabilityProbes;
+  if (Object.hasOwn(submitted, "modelCapabilityProbes") || !live || !probes) {
+    pruneModelCapabilityProbes(candidate);
+    return;
+  }
+  if (!keepsDestination) {
+    delete candidate.modelCapabilityProbes;
+    return;
+  }
+  if (!Object.hasOwn(submitted, "modelReasoningEfforts")) {
+    for (const [id, row] of Object.entries(probes)) {
+      const ladder = probedDeclaration(live, id, "reasoningEfforts");
+      if (row?.reasoningEfforts !== true || !Array.isArray(ladder) || ["__proto__", "prototype", "constructor"].includes(id)) continue;
+      candidate.modelReasoningEfforts = { ...(candidate.modelReasoningEfforts ?? {}), [id]: [...ladder] };
+    }
+  }
+  candidate.modelCapabilityProbes = structuredClone(probes);
+  pruneModelCapabilityProbes(candidate, changedModelCapabilityProbeAxes(probes, live, candidate));
 }

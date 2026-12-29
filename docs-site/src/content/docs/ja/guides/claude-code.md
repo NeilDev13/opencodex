@@ -50,7 +50,7 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 自動コンテキスト圧縮のしきい値(デフォルト `829800`)。自動コンテキストがオンのときのみ注入します |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (任意) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (任意、従来の `ANTHROPIC_SMALL_FAST_MODEL` もサポート) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。ローカルでサブスクリプションを使って起動し、`nativePassthrough` が有効でコンテキストの計算モードが 1M（既定）の場合、自動マーキングの対象となる未設定スロットにはネイティブの `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` が入ります。Fable には Claude Code 2.1.290 以降で `claude-fable-5-2[1m]`、それより古い場合やバージョンが不明な場合は `claude-fable-5-1[1m]` が入ります。`claudeCode.contextAccounting` を `200k` に設定すると、`[1m]` は自動付与されず、未設定スロットは空のままです。 ダッシュボードの手動設定用コマンドは、Fable スロットが設定されている場合にのみ Fable をエクスポートします。未設定の場合、コマンドを貼り付けたシェルの Claude Code がモデルを選びます。 |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。ローカルでサブスクリプションを使って起動し、`nativePassthrough` が有効でコンテキストの計算モードが 1M（既定）の場合、自動マーキングの対象となる未設定スロットにはネイティブモデルが入ります。Claude Code 2.1.354 以降では `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]`、それより古い場合やバージョンが不明な場合は `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` です。Fable には Claude Code 2.1.290 以降で `claude-fable-5-2[1m]`、それより古い場合やバージョンが不明な場合は `claude-fable-5-1[1m]` が入ります。`claudeCode.contextAccounting` を `200k` に設定すると、`[1m]` は自動付与されず、未設定スロットは空のままです。 ダッシュボードの手動設定用コマンドは、Fable スロットが設定されている場合にのみ Fable をエクスポートします。未設定の場合、コマンドを貼り付けたシェルの Claude Code がモデルを選びます。 |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex がルーティングエイリアスを設定した Tier スロットの `/model` ラベル（例: `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`）。launchd のシステム環境とシェルフックにも同じ組で書き込みます。モデル ID はエイリアスのままです。自分で設定したスロットやラベルは変更しません |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `alwaysEnableEffort` がオンなら `1` (条件付き) |
 | `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` が設定されている場合 (条件付き、既定では注入せず Claude Code 自身の既定値に従う) |
@@ -97,6 +97,10 @@ ocx claude
 Claude Code が存在しない場合、またはシステム環境連携が無効な場合、起動処理と `ocx ensure` は OpenCodex が追加した
 hook を削除します。Claude Desktop は独立した profile を使用し、shell hook のインストールを引き起こしません。
 
+Opus と Sonnet のスロットが未設定の場合、共有の値はプロキシが検出した Claude Code のバージョンに従います。新しいシェルの `claude` が 2.1.354 より古い場合、`claude-env.sh` はそのシェルの値を `claude-opus-5-5[1m]` と `claude-sonnet-5-5[1m]` に切り替えます。バージョンは、ファイルを読み込む時点の `PATH` に基づき、Claude Code を起動せずにインストール済みのファイルから読み取ります。バージョンを判別できない場合は、共有の値がそのまま残ります。環境変数を `launchctl` からのみ受け取るアプリは、常に共有の値を使います。そのようなアプリが古い Claude Code を実行する場合は、OpenCodex で両方のスロットを設定してください。シェルでエクスポートした値や、opencodex がそのキーを注入する前に `launchctl` で設定した値は引き続き優先されるため、先に変更または削除してください。
+
+各スロットは個別に処理されます。`claude-env.sh` が切り替えるのは、OpenCodex で未設定で、値が自動設定の値と完全に一致するスロットだけです。自分でエクスポートした値は、自動設定の値と同一でない限り維持されます。
+
 設定で `claudeCode.systemEnv: false` に指定するか GUI トグルでオフにできます。この機能は macOS
 専用で、他のプラットフォームでは `ocx claude` を使ってください。
 
@@ -142,7 +146,7 @@ Claude OAuth アカウントプールは `anthropicAccountPool.enabled` を有�
 
 ## Claude Desktop のモード: ゲートウェイ（デフォルト）と 1P
 
-ダッシュボードの **接続 → Claude Desktop → 接続モード**、または
+ダッシュボードの **ルート → Claude Desktop → 接続モード**、または
 `ocx claude desktop apply --first-party|--gateway` で排他的なモードを選びます。
 
 ### ゲートウェイ（デフォルト）
@@ -172,7 +176,7 @@ OpenCodex 所有の選択済みゲートウェイ行、保存済みのゲート�
 
 ### Claude Code CLI の 1P
 
-接続 → Claude で CLI の 1P をオンにするか、`ocx claude config set --first-party on` を実行します。オフには `off` を使います。プロキシの停止、CA の準備失敗、設定の読み取り失敗、他プログラムが所有するキーがある場合、オンへの切り替えは拒否されます。オフはプロキシが使えなくても保存できます。Desktop の 1P だけがオンのとき、ターミナルから完全に直接接続するにはシェルで `NO_PROXY='*'` を設定してください。上記のアカウントリスクは CLI にも適用されます。 1P がオンの間、OpenCodex は `~/.claude/settings.json` の `NO_PROXY` に `127.0.0.1`、`localhost`、`::1`、`0.0.0.0` も追加し、ローカルの MCP サーバー（`*.localhost` 名を含む）がプロキシを経由しないようにします。その他の `127.x` アドレスは自分で追加してください。既存の `NO_PROXY` には不足分だけを追記し、オフにすると、OpenCodex が元の値を記録でき、その後変更していなければ元の値に戻します。それ以外の場合は、追加した項目を含む現在の値をそのまま残します。
+ルート → Claude で CLI の 1P をオンにするか、`ocx claude config set --first-party on` を実行します。オフには `off` を使います。プロキシの停止、CA の準備失敗、設定の読み取り失敗、他プログラムが所有するキーがある場合、オンへの切り替えは拒否されます。オフはプロキシが使えなくても保存できます。Desktop の 1P だけがオンのとき、ターミナルから完全に直接接続するにはシェルで `NO_PROXY='*'` を設定してください。上記のアカウントリスクは CLI にも適用されます。 1P がオンの間、OpenCodex は `~/.claude/settings.json` の `NO_PROXY` に `127.0.0.1`、`localhost`、`::1`、`0.0.0.0` も追加し、ローカルの MCP サーバー（`*.localhost` 名を含む）がプロキシを経由しないようにします。その他の `127.x` アドレスは自分で追加してください。既存の `NO_PROXY` には不足分だけを追記し、オフにすると、OpenCodex が元の値を記録でき、その後変更していなければ元の値に戻します。それ以外の場合は、追加した項目を含む現在の値をそのまま残します。
 Claude のルーティングを無効にしても管理対象の設定環境変数は残ります。リスナーが動いている間はすべての Messages 要求を変更せず中継しますが、停止後は OpenCodex を起動するか Desktop/CLI の 1P をオフにするまで通常の `claude` は接続できません。`ocx claude` は管理対象の設定があり、外部の HTTPS プロキシを継承していない場合だけ `NO_PROXY=*` を設定します。外部プロキシは保持し、設定側の傍受が続くため 1P をオフにするか設定を解除するよう警告します。
 画面では設定を読めない unknown、opencodex のトークン付き URL と管理外 CA が組み合わさった foreign、Claude ルーティングがオフでも動作中のリスナーが要求をそのまま中継する disabled を区別します。foreign は HTTPS_PROXY / NODE_EXTRA_CA_CERTS を手動で直し、disabled は再起動前に 1P をオフにして設定を消してください。リスナーがなければ stopped、管理対象 CA でもポートやトークンが違えば broken です。1P がオンでもインターセプトを提供できなければ、stopped と broken は routingOff を表示します。Claude ルーティングまたはインターセプトがオフか、この端末が別の opencodex ハブのクライアントであるため、この端末で再度有効にするか 1P をオフにして設定を削除するよう案内します。インターセプトを提供できる設定の場合だけ、stopped は opencodex の起動、broken は `ocx ensure` または再起動を案内します。CLI だけオンでプロキシ設定がなければ未適用、片方だけオンで正常なら共有中継、両方オフでも設定が残れば残留設定を表示します。
 unknown は設定がまだ opencodex のプロキシを指すか判断できない状態です。外部 CA とトークンなしの 127.0.0.1 プロキシがある場合は local と表示します。所有者を確認できないため、使っていなければ ~/.claude/settings.json から HTTPS_PROXY を削除してください。disabled は設定と動作中のリスナーが一致する場合だけで、ポートやトークンが違えばルーティングがオフでも broken です。
@@ -199,7 +203,7 @@ Linux で Picker を明示的に有効にすると、`certutil` がユーザー�
 Picker モードが有効な間、Claude Desktop のネットワークは OpenCodex を経由します。OpenCodex が停止
 すると、Picker モードをオフにするか Desktop を完全に再起動するまで Desktop はオフラインになります。
 状態は `ocx claude desktop picker status`、信頼操作は `ocx claude desktop picker trust` で確認・実行できます。
-`ocx claude desktop picker off` またはダッシュボードの **接続 → Claude Desktop** の切り替えでオフにできます。
+`ocx claude desktop picker off` またはダッシュボードの **ルート → Claude Desktop** の切り替えでオフにできます。
 Picker プロファイルを選択した後は、Claude Desktop を完全に終了して開き直してください。
 
 Picker モードは 1P の一部なので、[1P のアカウントリスク](#1pオプトイン)も同じように適用されます。
@@ -219,7 +223,7 @@ ocx claude desktop bind claude-opus-4-6 native/gpt-6.1-sol
 ocx claude desktop unbind claude-opus-4-6
 ```
 
-ダッシュボードの **接続 → Claude Desktop → Code タブのモデルバインディング** からも同じ操作ができます。
+ダッシュボードの **ルート → Claude Desktop → Code タブのモデルバインディング** からも同じ操作ができます。
 こうすると Code タブで **Sonnet 4.6** を選んだとき `xai/grok-4.7` が応答します。ピッカーには
 Anthropic の名前がそのまま表示され、Claude Code のシステムプロンプトもモデルにその Claude モデルだと
 伝えるため、普段使わない行（**More models** の項目が候補）を選ぶのがおすすめです。バインディングは
@@ -379,7 +383,7 @@ Claude Code は未知モデルのコンテキストを 200k トークンとし�
 - **`false`:** 使用不可。標識も付かず圧縮ウィンドウも注入しません
 - **従来の `maxContextTokens` 設定:** 自動コンテキストを自動でオフにします
 
-**接続 → Claude** で圧縮値を調整できます。**警告:** モデルの実際のコンテキストウィンドウより大きく上げると
+**ルート → Claude** で圧縮値を調整できます。**警告:** モデルの実際のコンテキストウィンドウより大きく上げると
 要約を開始する前にチャットエラーが発生します。
 
 Messages のエラー応答の正規化では、プロバイダーの文章やトークン数ではなく固定文を使います。認識したコンテキスト超過は `prompt is too long: The request exceeds the model's context window.` として返します。最初のフィールドが error イベントのストリームブロックは 1 MiB まで保持し、超過時は圧縮を促さない固定エラーにします。対象範囲と二つの例外は[英語ガイド](/guides/claude-code/#auto-context-big-context-models-without-the-200k-ceiling)を参照してください。
@@ -548,7 +552,7 @@ Messages → Responses に変換されるリクエストでは、Claude Code の
 
 | Messages 入力 | Responses 出力 |
  --- | --- |
-| 最上位 `system` | `instructions`(テキストブロックを `\n\n` で連結)。Codex ログイン経由の GPT-6.2 Sol と Astra では、キャッシュできるよう最初の `developer` メッセージとして送信 |
+| 最上位 `system` | `instructions`(テキストブロックを `\n\n` で連結)。Codex ログイン経由の GPT-6.2 Sol・Astra および GPT-6.3 Astra では、キャッシュできるよう最初の `developer` メッセージとして送信 |
 | `messages[].role: "system"` | 元の位置で `developer` メッセージに変換 |
 | ユーザーテキスト / 画像 | `input_text` / `input_image`(base64 → data URL) |
 | Assistant テキスト | `output_text` |
@@ -621,7 +625,7 @@ role、`tool_use_id` のない `tool_result`、id/name のない `tool_use`、na
 
 ## GUI(Claude ページ)
 
-ダッシュボードの **接続 → Claude** で Claude Code を設定できます。設定は1つのページにまとまっており、**Claude Desktop** は **接続** 内の別タブです。ページには次の順序で項目が表示されます。
+ダッシュボードの **ルート → Claude** で Claude Code を設定できます。設定は1つのページにまとまっており、**Claude Desktop** は **ルート** 内の別タブです。ページには次の順序で項目が表示されます。
 
 1. **Claude Code CLI の 1P**：CLI の first-party モードのスイッチ。
 2. **はじめる**：`ocx claude` と手動設定用の環境変数ブロック。
@@ -629,7 +633,7 @@ role、`tool_use_id` のない `tool_result`、id/name のない `tool_use`、na
 4. **バックグラウンドヘルパーモデル**：バックグラウンド処理に使うモデルの選択。
 5. **モデルの傍受**：`modelMap` ルールの編集。
 6. **利用可能なモデル**：`/model` ピッカーのエイリアスのプレビュー。
-7. **Claude 接続**：ルーティング全体のスイッチ。**接続** の概要にある Claude カードと同じ設定です。
+7. **Claude 接続**：ルーティング全体のスイッチ。**ルート** の概要にある Claude カードと同じ設定です。
 
 保存バーはスクロール中も画面下部に表示され、**変更なし** または **未保存の変更があります** を示します。**元に戻す** は未保存の設定変更を破棄し、**保存** は変更を適用します。**Claude 接続** と **Claude Code CLI の 1P** のスイッチは即時に反映され、**保存** で変更されることはありません。
 
@@ -656,9 +660,7 @@ Anthropic バックエンドを明示すると意図的に失敗後停止しま�
 `ANTHROPIC_API_KEY` は絶対に注入しません。
 
 **/model ピッカーにモデルが表示されない** — `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` が
-設定されているか確認してください(`ocx claude` では自動)。`ocx claude` を実行して
-`~/.claude/cache/gateway-models.json` のゲートウェイモデルキャッシュを更新してください。
-`claudeCode.enabled` が `false` でないかも確認してください。
+設定されているか確認してください（`ocx claude` では自動）。ゲートウェイを使用する場合、先に API ページで Messages をオンにし（`apiSurfaces.messages.enabled`）、Claude ルーティングが有効であること（`claudeCode.enabled` が `false` ではないこと）を確認してください。モデル一覧の提供については Messages の明示設定が優先されます。未設定の場合は従来の動作に従い、`claudeCode.enabled` が `false` でない限り一覧表示が有効になります。ルーティングは `claudeCode.enabled` が独立して制御します。その後 `ocx claude` を実行して `~/.claude/cache/gateway-models.json` のモデルキャッシュを更新してください。
 
 **ポート変更後に古い環境が残る** — プロキシポートが変わった場合、既存シェルの
 `ANTHROPIC_BASE_URL` が古い値の可能性があります。新規ターミナルを開くか `ocx claude` を再実行してください。

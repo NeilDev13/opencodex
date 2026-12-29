@@ -24,7 +24,9 @@ const phase = (name: string) => {
 };
 phase(parent ? "parent loaded" : probe ? "probe loaded" : "replacement loaded");
 // A failed test must never leave a detached fixture running indefinitely.
-setTimeout(() => process.exit(97), 20_000).unref();
+// Detached handoff can use the full readiness budget. A shorter backstop exits before
+// the parent finishes waiting, which is the code-97 failure this fixture used to hit.
+setTimeout(() => process.exit(97), 80_000).unref();
 
 async function capture(stream: ReadableStream<Uint8Array>, name: string): Promise<string> {
   let text = "";
@@ -56,10 +58,15 @@ if (probe) {
     catch (error) { return ["ECONNREFUSED", "ConnectionRefused"].includes((error as NodeJS.ErrnoException).code ?? ""); }
   }));
   let refused = false;
+  let failure: string | undefined;
   try { await recover(); }
-  catch (error) { refused = (error as Error).message.includes("ownership is unverified"); }
+  catch (error) {
+    refused = (error as Error).message.includes("ownership is unverified");
+    // Any other failure (the lease itself, say) is named, so a red run says why it did not refuse.
+    if (!refused) failure = String((error as Error)?.message ?? error);
+  }
   console.log(JSON.stringify({ refused, pidUnchanged: before === readPidFileValue(),
-    observed: observed.kind, endpointsRefused }));
+    observed: observed.kind, endpointsRefused, ...(failure ? { failure } : {}) }));
   process.exit(refused ? 0 : 2);
 }
 
@@ -103,7 +110,10 @@ if (parent) {
   phase("running scheduled restart");
   await scheduled();
 } else {
-  const parentPid = process.ppid;
+  // detached: true reparents this process (ppid becomes 1), so the restart marker is
+  // the parent. kill(ppid, 0) is EPERM against launchd and used to kill the handoff.
+  const parentPid = Number(process.env.OCX_RESTART_PARENT_PID);
+  if (!Number.isInteger(parentPid) || parentPid <= 0) throw new Error("restart parent pid missing");
   process.kill(parentPid, 0);
   const parentAliveBeforeRecovery = true;
   phase("observing retired parent");

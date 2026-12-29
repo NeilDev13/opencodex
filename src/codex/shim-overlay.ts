@@ -19,6 +19,7 @@ import { migrateLegacyUnixShim } from "./shim-migration";
 import { findFirstCodexOnPath, isExecutableCodexCandidate } from "./shim-path-resolution";
 import { CODEX_SHIM_INSTALL_PROBE_TIMEOUT_MS, MAX_DIAGNOSTIC_VALUE_BYTES, probeUnixShimFiles } from "./shim-probe";
 import { tryAcquireShimRestoreLock } from "./shim-restore-lock";
+import { clientWriteRefusal } from "../features/kill-switches";
 import {
   decodeOverlayState, fileErrorCode, readBoundedRegularFile, readStateResult, statePath,
   type OverlayIdentity, type OverlayState, type ShimState,
@@ -152,7 +153,6 @@ function revalidateOverlay(state: OverlayState, saved: Snapshot | null, wrapper:
     throw new Error("Private Codex installation changed during inspection; preserving artifacts");
   }
 }
-/** Validate the whole installation before endorsing either execution or activation. */
 function inspectOverlay(state: OverlayState): {
   wrapper: Snapshot | null; environmentPresent: boolean; complete: boolean; revalidate: () => void;
 } {
@@ -466,7 +466,9 @@ export function autoRestoreUnixOverlay(options: RestoreOptions): CodexShimAutoRe
   const result = readStateResult();
   if (!result.state) return { status: result.present ? "ineligible" : "not-installed", ...(result.warning ? { message: result.warning } : {}) };
   const state = decodeOverlayState(result.state, getConfigDir());
-  if (!state || state.platform !== process.platform) return { status: "ineligible", message: "Legacy Unix shim requires explicit migration: run ocx codex-shim install" };
+  if (!state || state.platform !== process.platform) {
+    return { status: "ineligible", message: "Legacy Unix shim requires explicit migration: run ocx codex-shim install", ...(result.state.mode === undefined ? { legacy: true as const } : {}) };
+  }
   try {
     const check = namespace(false);
     const inspection = inspectOverlay(state);
@@ -496,6 +498,8 @@ export function autoRestoreUnixOverlay(options: RestoreOptions): CodexShimAutoRe
     if (!native || !observed || !sameFingerprint(native.fingerprint, observed.fingerprint) || native.prefix !== observed.prefix) {
       return { status: "deferred", message: "Native launcher changed during observation; retry after the package manager finishes" };
     }
+    const off = clientWriteRefusal();
+    if (off) return { status: "deferred", message: off };
     const installed = installLocked(() => null, true, check);
     return installed.installed ? { status: "restored", message: installed.message } : { status: "healthy" };
   } catch (error) { return { status: "deferred", message: failure(error).message }; }

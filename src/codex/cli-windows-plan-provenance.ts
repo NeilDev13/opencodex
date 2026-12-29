@@ -8,7 +8,6 @@ import type { CodexCliInstallProvenanceDeps, CodexCliInstallReport } from "./cli
 import { resolveCodexRuntime } from "./runtime";
 import { inspectWindowsInstallationFiles as inspectFiles, type WindowsInstallationFilesResult } from "./windows-installation-files";
 
-// Every plan observation refuses alternate names, including aliases of ancestors.
 const inspectWindowsInstallationFiles: typeof inspectFiles = (requests, finalize) =>
   inspectFiles(requests.map(request => ({ ...request, requireCanonicalPath: true })), finalize);
 
@@ -27,7 +26,7 @@ async function withCanonicalExclusionRoots<R>(roots: readonly string[], run: () 
   return observed.kind === "observed" ? result : null;
 }
 
-import { openWindowsCliToolchainAuthority, WindowsCliToolchainCleanupError } from "./cli-update-job-store-windows";
+import { openWindowsCliToolchainAuthority, WindowsCliToolchainCleanupError, WindowsToolchainRefusedError } from "./cli-update-job-store-windows";
 
 /** Private plan evidence. Explicit `attest` observations never enter this map. */
 interface WindowsPlanEvidence { readonly node: string; readonly npmCli: string; readonly arch: "x64" | "arm64";
@@ -59,7 +58,6 @@ function selectedWindowsOverride(candidate: string, env: NodeJS.ProcessEnv, conf
     readdirSync: () => [], statSync: () => { throw new Error("discovery disabled"); },
   }).runtime.command === candidate;
 }
-/** Synchronous selection fence after the last awaited authority check, before native start. */
 export function windowsCodexCliSelectionMatches(report: CodexCliInstallReport, deps: CodexCliInstallProvenanceDeps): boolean {
   const captured = evidence.get(report), env = deps.env;
   return !!captured && !!env && deps.selectionAttested === true && env.PATH === captured.envPath
@@ -67,13 +65,17 @@ export function windowsCodexCliSelectionMatches(report: CodexCliInstallReport, d
 }
 /** Metadata queries execute only while the observed Node/npm and ancestors deny replacement. */
 export async function withWindowsCodexCliPlanToolchain<R>(report: CodexCliInstallReport,
-  run: () => R): Promise<Awaited<R> | null> {
+  run: () => R, refused?: (path: string) => void): Promise<Awaited<R> | null> {
   const toolchain = evidence.get(report);
   if (!toolchain) return null;
   return withCanonicalExclusionRoots(toolchain.exclusionRoots, async () => {
   let authority;
   try { authority = await openWindowsCliToolchainAuthority(toolchain.node, win32.dirname(win32.dirname(toolchain.npmCli)), true); }
-  catch (error) { if (error instanceof WindowsCliToolchainCleanupError) throw error; return null; }
+  catch (error) {
+    if (error instanceof WindowsCliToolchainCleanupError) throw error;
+    if (error instanceof WindowsToolchainRefusedError) refused?.(error.path);
+    return null;
+  }
   let result: Awaited<R> | null = null;
   try { const observed = await inspectWindowsInstallationFiles([
     { path: toolchain.node, maxBytes: 128 * 1024 * 1024, hashOnly: true },
@@ -126,17 +128,8 @@ function peArch(bytes: Uint8Array): "x64" | "arm64" | null {
   return b.readUInt16LE(offset + 4) === 0x8664 ? "x64" : b.readUInt16LE(offset + 4) === 0xaa64 ? "arm64" : null;
 }
 
-/**
- * Read-only supported subset: a proof-captured absolute standard npm cmd-shim
- * override, its global-prefix package, a held-bound Node/npm toolchain, and the
- * in-prefix optional backing. When the prefix has no node.exe, the toolchain is
- * the npm pair the captured PATH resolves — the updater's own metadata vehicle,
- * never a claim about which interpreter a later codex.cmd invocation resolves:
- * the shim's bare `node` falls through to the ambient invocation working
- * directory, which no launcher snapshot can prove. A separate toolchain
- * therefore also requires the launcher arch anchor, keeping the backing lane
- * tied to the selection instead of to an arbitrary PATH hit.
- */
+// A separate toolchain therefore also requires the launcher arch anchor, keeping the backing lane
+// tied to the selection instead of to an arbitrary PATH hit.
 export async function inspectWindowsCodexCliPlanInstall(
   deps: CodexCliInstallProvenanceDeps, fallback: CodexCliInstallReport, excluded: (path: string) => boolean,
   exclusionRoots: readonly string[] = [],

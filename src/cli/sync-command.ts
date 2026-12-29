@@ -2,7 +2,7 @@ import type { CliDispatchDeps } from "./dispatch";
 import type { OwnedIntegrationRefreshOutcome } from "../integrations/owned-refresh";
 import { syncModelsToCodex } from "../codex/sync";
 import { HUB_GATED_SKIP_MESSAGE } from "../codex/desired-state";
-import { handleRestartScopeAfterWrite, readRestartScope, type RestartScope } from "./restart-scope";
+import { connectedSyncRestartReport, handleRestartScopeAfterWrite, readRestartScope, type RestartScope } from "./restart-scope";
 import { terminalSafeError, terminalSafeText } from "./runtime-api";
 import { parseSyncFanoutFlags } from "./sync-flags";
 import { projectLocalSyncResult } from "./local-sync-result";
@@ -60,7 +60,7 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
     if (expectation || clientState.kind === "connected") {
       try {
         const { syncConnectedClient } = await import("../client/connect");
-        const result = await syncConnectedClient({ restartCodex, ...(expectation ? { expect: expectation } : {}),
+        const result = await syncConnectedClient({ restartCodex, ...(expectation ? { expect: expectation } : { explicitConnect: true }),
           ...(syncArgs.includes("--overwrite-conflict") ? { overwriteConflict: true, ...(flags.overwriteClient ? { overwriteClient: flags.overwriteClient } : {}) } : {}) });
         if (expectation) {
           // The root preflight skipped the shim repair for a pinned sync; the identity held, so
@@ -87,13 +87,32 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
           }
         }
         if (result.routeIntent) {
-          for (const row of result.routeIntent.outcomes) {
-            if (row.outcome === "current") continue;
+          // Only a core (Codex) route failure fails the sync; optional clients are partial warnings.
+          const { splitRouteSyncOutcomes, OPTIONAL_CLIENT_WARNINGS_MARKER } = await import("../link/route-sync-warnings");
+          const { core, optional } = splitRouteSyncOutcomes(result.routeIntent.outcomes);
+          for (const row of core) {
             console.error(`Route to ${row.client}: ${row.outcome}.`);
-            if (row.outcome !== "not_installed") process.exitCode = 1;
+            process.exitCode = 1;
+          }
+          for (const row of optional) {
+            console.error(`Route to ${row.client}: ${row.outcome} (warning${row.message ? `: ${terminalSafeText(row.message)}` : ""}).`);
+          }
+          if (optional.length > 0) {
+            // Freshness of the catalog and settings is reported above; this line only names the warnings.
+            console.error(`Partial sync: ${optional.length === 1 ? "1 optional client needs" : `${optional.length} optional clients need`} attention (${optional.map(row => row.client).join(", ")}); they do not fail this sync. See ocx route to status.`);
+            // The Home reads this exact line from a pinned sync (src/link/sync-fanout-classify.ts).
+            if (expectation) console.error(OPTIONAL_CLIENT_WARNINGS_MARKER);
           }
         }
-        await handleConnectedSyncCatalogWrite(result, restartScope);
+        // The same pinned Link Child command is used by the unattended scheduler.
+        const scope = expectation ? { ...restartScope, allowForce: false } : restartScope;
+        const restart = await handleConnectedSyncCatalogWrite(result, scope);
+        const restartReport = connectedSyncRestartReport(restart, Boolean(expectation));
+        if (restartReport === "withheld") {
+          // The Home reads this exact line from a restarting pinned sync (src/link/sync-fanout-classify.ts).
+          const { RESTART_WITHHELD_MARKER } = await import("../link/sync-fanout-classify");
+          console.error(RESTART_WITHHELD_MARKER);
+        } else if (restartReport === "incomplete") process.exitCode = 1;
         if (result.applyRecordFailed) {
           console.error("The Home's Codex settings were applied, but the apply record could not be written; the client runtime was not restarted. Run 'ocx sync' again.");
           process.exitCode = 1;
@@ -149,7 +168,7 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
       undefined,
       undefined,
       undefined,
-      { catalogEvenWhenNotInjected: true },
+      { catalogEvenWhenNotInjected: true, explicitConnect: true },
     );
     let code = 0;
     state = synced.status === "skipped" ? "skipped" : synced.ok ? "synced" : "failed";
@@ -158,6 +177,7 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
     if (synced.status === "skipped") {
       console.log(synced.skippedReason === "hub-gated"
         ? `${HUB_GATED_SKIP_MESSAGE} sync skipped and no Codex files changed.`
+        : synced.skippedReason === "client-writers" ? synced.message
         : "Codex integration is OFF; sync skipped and no Codex files changed.");
     } else if (synced.status === "catalog-only") {
       // Explicit sync with the integration OFF still refreshes the catalog/cache
@@ -173,11 +193,13 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
     // so a sync can fail (`ok: false`) after the catalog was already rewritten — which is
     // exactly when a long-lived app-server is holding the stale list.
     // A configuration-only change also needs a reload, but only when explicitly
-    // requested. A successful no-op or refused write is never restart authority.
+    // requested. A no-op or refused write is never restart authority. A sync that stops early can have
+    // taken an interrupted connection out of config.toml already, and says so.
     const requestedConfigRestart = (restartScope.appServers || restartScope.desktopApp)
-      && synced.ok && synced.configChanged === true;
+      && synced.configChanged === true;
     if (synced.catalogWritten || synced.cacheSynced || requestedConfigRestart) {
-      await handleRestartScopeAfterWrite(restartScope, console);
+      const restart = await handleRestartScopeAfterWrite(restartScope, console);
+      if (restart.restartIncomplete) code = 1;
     }
     // `ocx sync` is a direct CLI path; it does not call the management
     // `/api/sync` route. Refresh already-connected file integrations here too,
@@ -294,7 +316,7 @@ export async function runSyncCommand(deps: CliDispatchDeps): Promise<number> {
 async function handleConnectedSyncCatalogWrite(
   result: { catalogWritten: boolean; cacheSynced: boolean },
   scope: RestartScope,
-): Promise<void> {
+) {
   if (!result.catalogWritten && !result.cacheSynced) return;
-  await handleRestartScopeAfterWrite(scope, console);
+  return await handleRestartScopeAfterWrite(scope, console);
 }

@@ -6,15 +6,15 @@ import {
   NATIVE_GPT61_SOL_MODEL,
   NATIVE_GPT62_ASTRA_MODEL,
   NATIVE_GPT62_SOL_MODEL,
+  NATIVE_GPT63_ASTRA_MODEL,
 } from "../codex/catalog/native-models";
 
-export const SUBAGENT_MODELS_VERSION = 4;
+export const SUBAGENT_MODELS_VERSION = 5;
 
-/**
- * Native featured defaults: GPT-6.2 Astra, GPT-6.2 Sol and GPT-6 Luna. Codex advertises at most
- * five picker-visible rows.
- */
-export const DEFAULT_SUBAGENT_MODELS = [NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT6_LUNA_MODEL];
+export const MAX_SUBAGENT_MODELS = 16;
+
+/** Native featured defaults: GPT-6.3 Astra, GPT-6.2 Sol and GPT-6 Luna. */
+export const DEFAULT_SUBAGENT_MODELS = [NATIVE_GPT63_ASTRA_MODEL, NATIVE_GPT62_SOL_MODEL, NATIVE_GPT6_LUNA_MODEL];
 
 /** Bare native families the version-2 upgrade removes from a roster. */
 const RETIRED_ROSTER_FAMILY = /^gpt-5\.[56](?:-|$)/;
@@ -42,17 +42,17 @@ function upgradeRetiredRosterRows(models: readonly string[]): string[] {
   return upgraded.length === 0 && models.length > 0 ? [...DEFAULT_SUBAGENT_MODELS] : upgraded;
 }
 
-/**
- * Version 3: GPT-6 Sol gives its roster slot to GPT-6.1 Sol, in place, once. Only the bare id
- * moves; a routed or account-qualified id keeps its exact spelling. GPT-6 Sol stays a supported
- * model, so a user who adds it back afterwards keeps it.
- */
 const ROSTER_V3_SUCCESSORS = new Map([[NATIVE_GPT6_SOL_MODEL, NATIVE_GPT61_SOL_MODEL]]);
 
 // V4 replaces the prior bare defaults. Qualified targets and earlier user re-selections keep their ids.
 const ROSTER_V4_SUCCESSORS = new Map([
   [NATIVE_GPT6_ASTRA_MODEL, NATIVE_GPT62_ASTRA_MODEL],
   [NATIVE_GPT61_SOL_MODEL, NATIVE_GPT62_SOL_MODEL],
+]);
+
+// V5 advances bare GPT-6.2 Astra to GPT-6.3 Astra while keeping qualified ids and earlier user re-selections.
+const ROSTER_V5_SUCCESSORS = new Map([
+  [NATIVE_GPT62_ASTRA_MODEL, NATIVE_GPT63_ASTRA_MODEL],
 ]);
 
 function upgradeRosterRows(models: readonly string[], successors: ReadonlyMap<string, string>): string[] {
@@ -78,7 +78,8 @@ export function migrateSubagentModels(config: OcxConfig): boolean {
   }
   if (config.subagentModels !== undefined) {
     if (version < 3) config.subagentModels = upgradeRosterRows(config.subagentModels, ROSTER_V3_SUCCESSORS);
-    config.subagentModels = upgradeRosterRows(config.subagentModels, ROSTER_V4_SUCCESSORS);
+    if (version < 4) config.subagentModels = upgradeRosterRows(config.subagentModels, ROSTER_V4_SUCCESSORS);
+    config.subagentModels = upgradeRosterRows(config.subagentModels, ROSTER_V5_SUCCESSORS);
   }
   config.subagentModelsVersion = SUBAGENT_MODELS_VERSION;
   return true;

@@ -1,3 +1,5 @@
+import { QuotaPolicy } from "./v2-accounts/quota-policy";
+import { QuotaDiagnostics } from "./v2-accounts/quota-diagnostics";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../i18n/shared";
 import { IconPlus } from "../icons";
@@ -6,7 +8,7 @@ import { Panel } from "./v2-accounts/surface";
 import { confirmAction, requestTextValue } from "../action-dialogs";
 import { credentialAliasRejection, CREDENTIAL_ALIAS_MAX_LENGTH } from "../credential-alias";
 import AddCodexAccountModal from "./AddCodexAccountModal";
-import { useCodexAccountPool, type CodexAccountPoolController } from "../hooks/useCodexAccountPool";
+import { hardLockThresholds, useCodexAccountPool, type CodexAccountPoolController } from "../hooks/useCodexAccountPool";
 import { useCodexCreditsVisibility } from "../hooks/useCodexCreditsVisibility";
 import { useMainDeviceReauth } from "./use-main-device-reauth";
 import NativeMainProfiles from "./NativeMainProfiles";
@@ -16,14 +18,14 @@ import CodexAutoSwitchSetting from "./CodexAutoSwitchSetting";
 import CodexPoolStrategySetting from "./CodexPoolStrategySetting";
 import CodexAuthAdvancedSettings from "./CodexAuthAdvancedSettings";
 import { useCodexAutoSwitch } from "../hooks/useCodexAutoSwitch";
-import { readJsonIfOk } from "../fetch-json";
 import { CodexAccountPoolCards, CodexAccountPoolReauthBanner } from "./codex-account-pool-cards";
 import { CodexAccountSwitchModal } from "./codex-account-switch-modal";
-import { CodexAccountResetModal } from "./codex-account-reset-modal";
+import { useCodexResetCreditPopup } from "./use-codex-reset-credit-popup";
 import { CodexAccountPoolActions, CodexAccountPoolAddButton, CodexAccountPoolLoadStates, CodexAccountPoolMainCard, CodexAccountPoolPageHead } from "./codex-account-pool-main-card";
-import { redeemResetCredit } from "./codex-account-pool-handlers";
 import type { CodexAccountEntry } from "./codex-account-pool-types";
-import { accountNeedsReauth } from "../oauth-health-display";
+import { accountNeedsReauth, oauthHealthIsCooldown } from "../oauth-health-display";
+import CircuitBreakerPill from "./pool/CircuitBreakerPill";
+import type { PoolCircuitState } from "../pool-settings";
 import { useCopyFeedback } from "./use-copy-feedback";
 import type { AccountPoolStrategy } from "../account-pool-strategy";
 import type { CodexAccountMutationCompletion } from "../codex-account-mutation";
@@ -35,21 +37,17 @@ import { CodexCreditSpendSwitch } from "./CodexCreditSpend";
 import { creditSpendSummary } from "../codex-credit-spend";
 import { quotaActivationWindows, readQuotaActivationSettings, type QuotaAutoRefreshSettings } from "../codex-quota-activation";
 
-// Single definition lives with the controller that owns this data (WP3).
 export type { CodexAccountEntry } from "../hooks/useCodexAccountPool";
 import ProviderModelsNotice from "./ProviderModelsNotice";
 import { navigateHash } from "../hash-routing";
 
 const DOCTOR_CMD = "ocx doctor";
 
-/**
- * Global ChatGPT / Codex account pool (main + extras), extracted from the Codex
- * Auth page (WP060). `accountModeState` arrives as a prop (the parent owns the
- * /api/config fetch); `banner` is an optional slot rendered above the main card
- * (the Codex Auth page passes its mode banner); `embedded` (WP090) omits page
- * title chrome while retaining the shared account actions in the Providers workspace.
- */
-export default function CodexAccountPool({ apiBase, targetKey, accountModeState = null, banner = null, embedded = false, onActiveNeedsReauthChange, controller: injectedController, advancedExtras = null, hasMainHardLockSetting = false }: {
+function accountIdentity(account: CodexAccountEntry) {
+  return JSON.stringify([account.id, account.upstreamAccountKey, account.email]);
+}
+
+export default function CodexAccountPool({ apiBase, targetKey, accountModeState = null, banner = null, embedded = false, onActiveNeedsReauthChange, controller: injectedController, advancedExtras = null, mainHardLockSetting = null, hasMainHardLockSetting = false }: {
   apiBase: string;
   /** Logical dashboard target; the pool and its auto-switch belong to it. */
   targetKey?: string;
@@ -59,13 +57,9 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
   onActiveNeedsReauthChange?: (needs: boolean) => void;
   /** Whole boxes rendered inside Advanced settings. Never fold these internally. */
   advancedExtras?: ReactNode;
-  /** This surface supplies the protection setting in advancedExtras; manage opens it locally. */
+  mainHardLockSetting?: ReactNode;
+  /** This surface supplies the protection setting; manage focuses it locally. */
   hasMainHardLockSetting?: boolean;
-  /**
-   * WP3: when Providers owns the controller, every surface shares one instance so a
-   * mutation on Overview is immediately visible on the Accounts tab. The standalone
-   * Codex Auth page passes nothing and gets its own.
-   */
   controller?: CodexAccountPoolController;
 }) {
   const t = useT();
@@ -101,23 +95,26 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
   const [showAdd, setShowAdd] = useState(false);
   const [modelsNotice, setModelsNotice] = useState<{ catalogRefreshPending: boolean } | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const hardLockFocusPending = useRef(false);
   const focusHardLockSetting = useCallback(() => {
     const target = document.getElementById("codex-main-hard-lock-setting");
     target?.focus();
     target?.scrollIntoView({ block: "nearest" });
   }, []);
-  useEffect(() => {
-    if (advancedOpen && hardLockFocusPending.current) {
-      hardLockFocusPending.current = false;
-      focusHardLockSetting();
-    }
-  }, [advancedOpen, focusHardLockSetting]);
-  const manageMainHardLock = () => {
-    if (advancedOpen) focusHardLockSetting();
-    else { hardLockFocusPending.current = true; setAdvancedOpen(true); }
-  };
+  const manageMainHardLock = focusHardLockSetting;
   const [reauthId, setReauthId] = useState<string | null>(null);
+  const [resume, setResume] = useState<{
+    identity: string;
+    notice?: { id: string; message: string; ok: boolean };
+  } | null>(null);
+  // Retire the request as well as its notice on slot replacement. A routine
+  // poll returns new row objects but keeps the same identity.
+  if (resume && !accounts.some(row => accountIdentity(row) === resume.identity)) setResume(null);
+  const resumeNotice = resume?.notice;
+  useEffect(() => {
+    if (!resumeNotice) return;
+    const timer = setTimeout(() => setResume(null), 10_000);
+    return () => clearTimeout(timer);
+  }, [resumeNotice]);
   const [actionFeedback, setActionFeedback] = useState<string | null>(null);
   const [actionFeedbackTone, setActionFeedbackTone] = useState<NoticeTone | null>(null);
   const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -146,11 +143,6 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     setQuotaBusyScope(null);
     setQuotaFeedback(null);
   }
-  const [resetPopup, setResetPopup] = useState<CodexAccountEntry | null>(null);
-  const [resetConfirm, setResetConfirm] = useState(false);
-  const [redeeming, setRedeeming] = useState(false);
-  const [creditDetails, setCreditDetails] = useState<{ granted_at: string; expires_at: string | null }[] | null>(null);
-  const [creditDetailsLoading, setCreditDetailsLoading] = useState(false);
   const doctorCopy = useCopyFeedback<string>();
   // A modal, a reauth, a confirmation or a catalog notice belongs to the target that
   // opened it. A relay keeps the same apiBase across a re-pair, so the logical target is
@@ -164,11 +156,9 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     setModelsNotice(null);
     setConfirm(null);
     setUnpinFor(null);
-    setResetPopup(null);
-    setResetConfirm(false);
-    setCreditDetails(null);
     setActionFeedback(null);
     setActionFeedbackTone(null);
+    setResume(null);
     // The activation settings and their retry belong to the target that read them.
     setQuotaReadRevision(value => value + 1);
     setQuotaState(null);
@@ -211,10 +201,6 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     doctorCopy.copy(DOCTOR_CMD, accountId);
   }, [doctorCopy]);
 
-  // The controller owns loading and polling. This surface only feeds the auto-switch
-  // threshold observer and leases a pause while an OAuth modal is open.
-  // Depend on the stable subscribe callback, not the controller object: the hook
-  // returns a fresh object every render, which would resubscribe on every render.
   const { subscribeLoadObserver, readLastThreshold } = controller;
 
   useEffect(() => subscribeLoadObserver({
@@ -223,10 +209,6 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     rejectActiveRead: rejectServerRead,
   }), [subscribeLoadObserver, beginServerRead, acceptServerRead, rejectServerRead]);
 
-  // Seed from a value an earlier load already fetched. Tabs mount and unmount their
-  // panels, so a panel appearing after that load would otherwise show "Loading" until
-  // the next poll. Hydration applies only while uninitialized, so it cannot disturb a
-  // draft or a pending save.
   useEffect(() => {
     const cached = readLastThreshold();
     if (cached !== undefined) hydrateServerValue(cached);
@@ -318,7 +300,21 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
     showActionFeedback(t(result.ok ? "prov.aliasSaved" : "prov.aliasSaveFailed"), result.ok ? "ok" : "err");
   };
 
+  const guardedResume = async (account: CodexAccountEntry) => {
+    const request = { identity: accountIdentity(account) };
+    setResume(request);
+    const result = await controller.setAccountPaused(account.id, false, true);
+    if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
+    const name = account.alias ?? account.email;
+    const message = result.ok
+      ? result.unchanged ? t("accountsV2.unchanged", { name }) : t("codexAuth.resumeSucceeded", { email: name })
+      : t(result.reason === "guard" ? result.message : "accountsV2.unconfirmed", { name });
+    setResume(current => current === request
+      ? { ...request, notice: { id: account.id, message, ok: result.ok } } : current);
+  };
+
   const togglePaused = async (account: CodexAccountEntry) => {
+    setResume(null);
     const paused = !account.paused;
     const result = await controller.setAccountPaused(account.id, paused);
     if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
@@ -339,13 +335,6 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
   };
 
   const changePriority = async (account: CodexAccountEntry, priority: number) => {
-    // Same guard as the pool strategy control (CodexPoolStrategySetting.tsx), and here it is
-    // load-bearing rather than just thrift: `Select` calls onChange for the clicked option
-    // even when it was already selected, and commits the highlighted one on Tab-out. The
-    // route releases the pin on every accepted write — deliberately, since an explicit write
-    // is a newer statement of intent — so without this a mis-click would unpin the account
-    // the operator chose and still report success. Suppressing the no-op belongs here, at
-    // the widget, not at the route, where a same-value write really is a statement.
     if (priority === account.priority) return;
     const result = await controller.setAccountPriority(account.id, priority);
     if (!result.ok && (result.reason === "busy" || result.reason === "stale")) return;
@@ -491,40 +480,16 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
       : t("codexAuth.pauseExhaustedFailed"), result.ok ? "ok" : "err");
   };
 
-  const openResetPopup = async (account: CodexAccountEntry) => {
-    setResetPopup(account);
-    setResetConfirm(false);
-    setCreditDetails(null);
-    setCreditDetailsLoading(true);
-    try {
-      const resp = await fetch(`${apiBase}/api/codex-auth/reset-credits?accountId=${encodeURIComponent(account.id)}`);
-      const data = await readJsonIfOk<{ credits?: { granted_at: string; expires_at: string | null }[] }>(resp);
-      if (data) {
-        const sorted = (data.credits ?? []).sort((a, b) =>
-          new Date(a.granted_at).getTime() - new Date(b.granted_at).getTime()
-        );
-        setCreditDetails(sorted);
-      }
-    } catch { /* detail fetch is non-blocking */ }
-    finally { setCreditDetailsLoading(false); }
-  };
+  const { openResetPopup, resetDialog } = useCodexResetCreditPopup(apiBase, renderCapture, targetKey, load, showActionFeedback);
 
-  const handleRedeem = async (accountId: string) => {
-    setRedeeming(true);
-    try {
-      const result = await redeemResetCredit(apiBase, accountId, t, load);
-      if (result.close) {
-        setResetPopup(null);
-        setResetConfirm(false);
-      }
-      if (result.toast) {
-        showActionFeedback(result.toast, result.ok ? "ok" : "err");
-      }
-    } finally {
-      setRedeeming(false);
-    }
-  };
-
+  const quotaScope = JSON.stringify([targetIdentity, apiBase]);
+  const quotaSettings = (account: CodexAccountEntry) => (
+    <>
+      <QuotaPolicy key={JSON.stringify([quotaScope, accountIdentity(account)])}
+        capture={renderCapture} account={account} reload={load} />
+      {!account.isMain && !showAdd && <QuotaDiagnostics key={quotaScope} capture={renderCapture} account={account} />}
+    </>
+  );
   const main = accounts.find(a => a.isMain);
   const pool = accounts.filter(a => !a.isMain);
   // The rows the global credit switch covers: the main login once it has a credential, then the pool.
@@ -594,8 +559,12 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
         <>
           <Panel className="acc-accounts acc-accounts--main">
             <CodexAccountPoolMainCard
+              apiBase={apiBase}
+              targetKey={targetKey}
+              onHardLockChanged={load}
               t={t}
               main={main}
+              quotaSettings={quotaSettings}
               creditsVisible={credits.visible}
               loading={loadState === "loading"}
               isMainActive={isMainActive}
@@ -631,11 +600,23 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
             />
           </div>
 
+          {(() => {
+            const usable = accounts.filter(account => !account.paused && !accountNeedsReauth(account));
+            const cooledCount = usable.filter(account => oauthHealthIsCooldown(account.health?.status)).length;
+            const codexCircuitState: PoolCircuitState = usable.length === 0 || cooledCount === 0
+              ? "closed"
+              : cooledCount === usable.length ? "open" : "half-open";
+            return (
           <Panel
             className="acc-accounts"
             title={t("codexAuth.accountPool")}
             meta={pool.length > 0 ? String(pool.length) : undefined}
-            actions={<CodexAccountPoolAddButton t={t} onAdd={() => setShowAdd(true)} />}
+            actions={
+              <span className="unified-pool-bar__head-controls">
+                <CircuitBreakerPill state={codexCircuitState} showClosed={false} />
+                <CodexAccountPoolAddButton t={t} onAdd={() => setShowAdd(true)} />
+              </span>
+            }
           >
             {activePoolNeedsReauth && activePoolAccount && (
               <CodexAccountPoolReauthBanner onReauth={() => openReauth(activePoolAccount.id)} />
@@ -653,6 +634,9 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
 
             <CodexAccountPoolCards
               pool={pool}
+              quotaSettings={quotaSettings}
+              onGuardedResume={guardedResume}
+              resumeNotice={resumeNotice}
               creditsVisible={credits.visible}
               loading={loadState === "loading"}
               activeId={activeId}
@@ -679,7 +663,10 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
               onCopyDoctor={showDoctorCopy ? copyDoctor : undefined}
               doctorCopyOutcomeFor={showDoctorCopy ? doctorCopy.outcomeFor : undefined}
             />
+            {!showAdd && <QuotaDiagnostics key={quotaScope} capture={renderCapture} accounts={accounts} />}
           </Panel>
+            );
+          })()}
         </>
       )}
 
@@ -691,11 +678,13 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
         threshold={autoSwitch.threshold}
       />
 
+      {mainHardLockSetting}
       <CodexAuthAdvancedSettings
         t={t}
         open={advancedOpen}
         onToggle={() => setAdvancedOpen(open => !open)}
       >
+        <QuotaPolicy key={quotaScope} capture={renderCapture} accounts={accounts} reload={load} />
         <CodexQuotaAutoRefreshSetting
           windows={quotaActivationWindows(accounts, quotaAutoRefreshSettings ?? {})}
           ready={quotaAutoRefreshSettings !== null && loadState === "ready"}
@@ -726,6 +715,7 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
             onCommit={autoSwitch.commit}
             onCancel={autoSwitch.cancel}
             onToggle={autoSwitch.toggle}
+            mainHardLockThresholds={main?.mainAccountHardLock?.enabled === true ? hardLockThresholds(main.mainAccountHardLock.thresholds) : null}
             onRetry={() => {
               autoSwitch.retry();
               void load();
@@ -761,19 +751,7 @@ export default function CodexAccountPool({ apiBase, targetKey, accountModeState 
         />
       )}
 
-      {resetPopup && (
-        <CodexAccountResetModal
-          resetPopup={resetPopup}
-          resetConfirm={resetConfirm}
-          creditDetails={creditDetails}
-          creditDetailsLoading={creditDetailsLoading}
-          redeeming={redeeming}
-          onClose={() => { setResetPopup(null); setResetConfirm(false); setCreditDetails(null); }}
-          onShowConfirm={() => setResetConfirm(true)}
-          onCancelConfirm={() => setResetConfirm(false)}
-          onRedeem={() => { void handleRedeem(resetPopup.id); }}
-        />
-      )}
+      {resetDialog}
 
       {showAdd && (
         <AddCodexAccountModal

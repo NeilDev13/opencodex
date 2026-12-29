@@ -1,8 +1,8 @@
 # Protocol Paths
 How a request on one public inference API reaches an upstream wire, in shared vocabulary. The
 transport behavior of each ingress stays owned by [Inbound Compatibility Surfaces](inbound-compat.md)
-and [Responses transport](../transports/responses.md); this doc owns the names, the declared
-feature dispositions and the baseline those docs are measured against.
+and [Responses transport](../transports/responses.md); this doc owns the names and declared
+feature dispositions those docs are measured against.
 ## Vocabulary and leaf modules
 
 `src/protocols/contract.ts` defines the three public protocols (`responses`, `chat`,
@@ -25,7 +25,7 @@ or trace reports cannot disagree. `nativeMessagesDeclineReason` in
 `src/server/messages-native-eligibility.ts` does the same for the managed native Messages lane
 (below).
 
-`contract.ts`, `src/protocols/features.ts`, `src/protocols/baseline.ts`,
+`contract.ts`, `src/protocols/features.ts`,
 `src/protocols/path.ts`, `src/protocols/dto.ts`, `src/protocols/plan.ts`, `src/protocols/guard.ts` and
 `src/protocols/shadow.ts` are leaf modules: the dashboard imports them directly, so they import
 nothing but each other and the type-only compatibility vocabulary in
@@ -59,18 +59,6 @@ The current-code claims follow the translators: `chatCompletionsToResponsesBody`
 `seed`, `audio` or `prediction`, and `src/claude/inbound.ts` drops `top_k` and maps a thinking
 budget to an effort tier. `tests/responses/protocol-features.test.ts` pins them. These are
 declared claims, not Lab evidence, and never imply a verified verdict.
-
-## Baseline
-
-`src/protocols/baseline.ts` holds eighteen cells — three ingresses, three protocol upstreams,
-streaming on and off — each with the path an eligible single-provider route takes today and the
-path the protocol-first-class work targets. Today Chat to Chat and Responses to Responses are
-native, Chat and Messages reach a Responses upstream through their codec directly, and every
-other Chat or Messages pair (including Messages to a proxy-managed Anthropic key) travels through
-`responses-internal`; every routed Chat or Messages path streams internally and folds for a
-non-streaming client. No target cell contains `responses-internal`. `current` describes the
-default configuration, with every rollout switch off.
-`tests/responses/protocol-baseline.test.ts` pins both sides.
 
 ## Plan and trace shapes
 
@@ -181,13 +169,13 @@ covers the source mapping, the cap, the 404 and the parameter bounds.
 `src/protocols/envelope.ts` (server side; it charges the translator budget) wraps the body an
 ingress parsed. It keeps that body by reference for the request only, scans its features on the
 first `features()` call and caches them, and hands out `freshBody()` copies, each a
-`structuredClone` charged under `request_copies`, so a consumer that rewrites its body cannot
-leak the rewrite into another consumer's input; `releaseBody(copy)` hands that charge back. `readBody()` returns the source itself, uncharged, for read-only checks, so combo judging charges no copy; only a dispatched native child holds one.
+`structuredClone` charged under `request_copies`. Candidate checks use the uncharged `readBody()`. Each native Chat or Messages child applies Auto to its own copy in place.
+On a failed response or exception, `releaseBody(copy)` needs that same object to return its charge before the next target takes a copy. The original body remains unchanged.
 
-`src/protocols/codecs/{chat,messages,responses}.ts` are named entry points over the existing
-translators — `chatToResponsesBody` is `chatCompletionsToResponsesBody`,
-`messagesToResponsesTranslation` is `anthropicToResponsesTranslation`, `responsesToIr` is
-`parseRequest` — plus each protocol's feature scanner. They add no behavior; the Chat and
+`src/protocols/codecs/{chat,messages}.ts` are named entry points over the existing
+translators — `chatToResponsesBody` is `chatCompletionsToResponsesBody` and
+`messagesToResponsesTranslation` is `anthropicToResponsesTranslation` — plus each protocol's
+feature scanner. They add no behavior; the Chat and
 Messages ingresses call the bridge through them.
 
 `checkRepresentable` in `src/protocols/guard.ts` judges a request path the caller computed with
@@ -499,8 +487,8 @@ advisor, scoped-cache and context-management schemas. The table in
 `src/adapters/anthropic/beta-body-pairs.ts` owns admission and final-header pairing for
 `context_management`, `safeguards` and `thinking.block_binding`. First-party key and OAuth requests admit
 `thinking-binding-controls-2026-08-01` for every caller; `context-management-2025-06-27` and `dangerous-tool-use-2026-09-03` (auto mode's server review: context in `safeguards`, verdicts relayed unchanged in `message_delta.delta.safeguard_results`) retain
-the observed-native-client requirement. After caller and operator betas merge, the builder removes
-unsupported or unpaired fields copy-on-write; binding also requires adaptive or enabled thinking.
+the observed-native-client requirement. A request asking for that review on a route that does not send `safeguards` (translated, compatible host, unrecognized client) gets the `auto-mode-review-unavailable` trace reason, `x-opencodex-auto-mode-review: unavailable` and one log line per lane from `src/claude/auto-mode-review.ts`. No verdict is synthesized.
+For Messages combos with native candidates, the winning child's final wire body determines the parent's warning before final log callbacks run. Translated winners never forward the field. After caller and operator betas merge, the builder removes unsupported or unpaired fields copy-on-write. Binding also requires adaptive or enabled thinking. A message-level `output_config` stays only while the final header carries `per-turn-control-2026-07-01` or `mid-conversation-output-config-2026-07-01`; otherwise it is removed, along with a system message that has no other content.
 Operator betas can enable first-party fields; compatible and cloud destinations receive neither caller
 beta nor paired field. Header-only thinking controls remain valid for transformation diagnostics. OAuth rewrites context edits' `exclude_tools`
 to the prefixed wire names of declared client tools when names are prefixed. Translated Responses constructs its own thinking
@@ -588,7 +576,7 @@ malformed, which is safe because each of its defaults is the conservative one.
 `runtimeRequest` in `src/cli/runtime-api.ts`: `ocx api protocols [--provider <name>]` reads
 `GET /api/protocols`, `ocx api explain --model --inbound [--feature ...]` posts
 `POST /api/protocols/plan`, and `ocx api policy` reads the same GET when given no setting flag and
-sends one `PATCH /api/protocols/settings` built from `--messages`, `--unrepresentable` and repeated
+sends one `PATCH /api/protocols/settings` built from `--messages`, `--gemini`, `--unrepresentable` and repeated
 `--rollout <switch>=<on|off>` otherwise. The CLI rejects only malformed argv (exit 2, nothing sent)
 and checks feature names and the inbound against the leaf vocabulary; switch names and the OAuth
 dependency are validated by the route, so the two cannot drift. Nothing invokes `ocx api policy`

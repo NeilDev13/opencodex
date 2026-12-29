@@ -49,9 +49,11 @@ export function windowsStopAdmission(input: {
   orphanDiscovery: boolean;
   inheritedReceipts?: number;
   partB?: boolean;
+  /** An absolute deadline on the Part A clock; omitted, the command or stop-phase deadline applies. */
+  deadlineAt?: number;
 }): WindowsStopAdmission {
   return {
-    deadlineAt: windowsStopDeadlineAt(),
+    deadlineAt: input.deadlineAt ?? windowsStopDeadlineAt(),
     budget: {
       orphanDiscovery: input.orphanDiscovery,
       inheritedReceipts: input.inheritedReceipts ?? 0,
@@ -67,36 +69,25 @@ export interface WindowsPartARequest {
   bindSnapshot?: readonly WindowsStopProcessEntry[];
   /** The updater's authorizer, called at entry and at each stop or terminate boundary. */
   authorize?: () => void | Promise<void>;
-  /**
-   * A hard cap (the route: 6 s with a receipt, 4 s for a stray sweep). An overrun answers
-   * unknown, and nothing further is changed: the manager commands and every terminate are
-   * gated off once the cap has passed.
-   */
   capMs?: number;
-  /**
-   * The stopping process may descend from this home's wrapper. Only the /api/stop route
-   * (it IS the wrapped proxy) and the updater (its worker descends from the service-run
-   * proxy) pass true; every interactive caller refuses such a stop with nothing changed.
-   */
   allowUnderOwnWrapper?: boolean;
 }
 
 export interface WindowsPartBRequest {
   port: number;
   remainingMs: number;
+  schedulerInstall?: boolean;
   /** The final enumeration; the guarded path wraps it to share the table it read. */
   snapshot?: (timeoutMs: number) => Promise<readonly WindowsStopProcessEntry[] | null>;
 }
 
 export interface WindowsServiceStopHooks {
   partA?: (request: WindowsPartARequest) => Promise<WindowsCheckedStopResult>;
-  /** Run the real Part A against these deps instead of the live ones. */
   liveDeps?: (options: WindowsCheckedStopLiveOptions) => WindowsCheckedStopDeps;
   partB?: (request: WindowsPartBRequest) => Promise<WindowsStopConfirmResult>;
   /** The evidence snapshot the guarded inspection and the bind share. */
   snapshot?: () => Promise<readonly WindowsStopProcessEntry[] | null>;
   schedulePid?: () => Promise<number | null>;
-  /** The route's registration re-check against a receipt's Part A record. */
   registration?: () => Promise<{ scheduler: "present" | "absent" | "unknown"; winsw: WinswStatus }>;
 }
 
@@ -163,10 +154,6 @@ export async function runWindowsServiceStopPartA(request: WindowsPartARequest = 
     const result = await (request.authorize || request.capMs !== undefined
       ? guardedStopWindowsServiceChecked(authorize, deps, options)
       : stopWindowsServiceChecked(deps, options));
-    // The refusal is the answer whatever the stray path would have concluded: with nothing
-    // registered an unreadable enumeration reads as absent ("nothing to end"), which would
-    // let the caller stop the child and restore shared config beneath this home's own looping
-    // wrapper. Nothing has been changed at this point in either path, so it is unknown.
     if (underOwnWrapper) {
       result.outcome = "unknown";
       result.reason = "evidence-unreadable";
@@ -216,11 +203,10 @@ export function windowsStopReason(result: WindowsCheckedStopResult | null | unde
   return result.reason ?? undefined;
 }
 
-/** One operator-facing line for a Part A result that was not stopped/absent. */
 export function describeWindowsPartA(result: WindowsCheckedStopResult): string {
   switch (result.reason) {
     case "access-denied":
-      return "The Windows service stop was denied for this account; run the stop from an elevated terminal.";
+      return "The Windows service stop was denied for this account (" + result.detail + "). Check the account's access to the named operation.";
     case "unbound-wrapper":
       return "A service wrapper of this home is running but could not be tied to the service; end the wscript.exe/cmd.exe running the opencodex service script, then retry.";
     case "unverified-budget":
@@ -257,11 +243,6 @@ export function windowsRemovalEndpoints(): ProbeEndpoint[] {
   return endpointsToProve(readRuntimePort(), config);
 }
 
-/**
- * Definitive absence on EVERY candidate. "unknown" is not absence: a listener that
- * accepts connections but withholds /healthz, or one that times out, is exactly the state
- * where deleting a registration or installing over it is most harmful.
- */
 export async function endpointsAllDead(
   endpoints: readonly ProbeEndpoint[],
   probe: (endpoint: ProbeEndpoint) => Promise<EndpointLiveness> = probeEndpointLiveness,
@@ -314,11 +295,10 @@ export function windowsServiceStopPort(): number {
 /** Part B with the live dependencies (or the test hook). */
 export async function confirmWindowsServiceStop(request: WindowsPartBRequest): Promise<WindowsStopConfirmResult> {
   if (hooks?.partB) return hooks.partB(request);
-  return confirmWindowsStopFreed(windowsStopConfirmLiveDeps(request.port, request.remainingMs,
-    request.snapshot ? { snapshot: request.snapshot } : {}));
+  return confirmWindowsStopFreed({ ...windowsStopConfirmLiveDeps(request.port, request.remainingMs,
+    request.snapshot ? { snapshot: request.snapshot } : {}), schedulerInstall: request.schedulerInstall });
 }
 
-/** One operator-facing line for a Part B result other than freed. */
 export function describeWindowsPartB(result: WindowsStopConfirmResult): string {
   if (result.outcome === "port-held-by-foreign") {
     const owner = result.listener?.ownerPid ? " (PID " + result.listener.ownerPid + ")" : "";

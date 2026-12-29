@@ -1,5 +1,7 @@
+import { providerCapabilityRefusal } from "./provider-capability-refusal";
 import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../codex/forward-transport-headers";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
 /** Native history/notes JSON relay. No interpretation of encrypted tool arguments or retries. */
 import { formatErrorResponse } from "../bridge";
@@ -12,7 +14,7 @@ import {
 import { getContextSessionOwner, contextSessionOwnerMatches } from "../codex/context-owner";
 import { contextEndpoint, contextRelayActivated } from "../codex/context-compat";
 import { formatCodexProviderForLog } from "../codex/routing";
-import { listOpenAiForwardSidecarCandidates } from "../providers/openai-sidecar";
+import { selectOpenAiForwardSidecar } from "../providers/openai-sidecar";
 import { clearableDeadline, type ClearableDeadline } from "../lib/abort";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import type { AdmissionLease } from "../lib/admission";
@@ -40,13 +42,6 @@ export function contextSelectionHeaders(headers: Headers, sessionId: string): He
   return result;
 }
 
-/**
- * One deadline covers the whole operation, starting before the body is read.
- *
- * Reading the body and selecting a credential are both waits a caller controls, and this route
- * holds an admitted turn slot for their duration. A deadline that started at dispatch would let
- * an unfinished body or a stalled refresh hold that slot with no bound at all.
- */
 export async function handleContextHistory(
   req: Request, config: OcxConfig, logCtx: RequestLogContext,
   endpoint: string, turnAdmissionLease?: AdmissionLease, admission?: DataPlaneAdmission,
@@ -100,7 +95,8 @@ async function relayContextHistory(
   if (typeof sessionId !== "string" || !/^[A-Za-z0-9._:-]{1,512}$/.test(sessionId)) {
     return formatErrorResponse(400, "invalid_request_error", "context.session_id must be a bounded nonempty string");
   }
-  const candidate = listOpenAiForwardSidecarCandidates(config)[0];
+  const { forwardCandidates: [candidate], unsupported } = selectOpenAiForwardSidecar(config);
+  if (unsupported) return providerCapabilityRefusal(unsupported);
   if (!candidate) return formatErrorResponse(400, "invalid_request_error", "History and notes require the native ChatGPT forward provider");
   const rootHeader = req.headers.get("x-codex-parent-thread-id")?.trim() || req.headers.get("session-id")?.trim();
   if (rootHeader && rootHeader !== sessionId) {
@@ -113,7 +109,7 @@ async function relayContextHistory(
   }
   let authContext: Awaited<ReturnType<typeof resolveCodexAuthContext>>;
   let upstreamBody: unknown = body;
-  let headers = new Headers(candidate.provider.headers);
+  let headers = new Headers(resolveProviderHeaders(candidate.provider.headers));
   try {
     authContext = await resolveCodexAuthContext(contextSelectionHeaders(req.headers, sessionId), config, owner.kind === "stored" ? "pool" : "direct", {
       // The same deadline bounds credential selection and refresh waits.
@@ -135,11 +131,10 @@ async function relayContextHistory(
     logCtx.provider = formatCodexProviderForLog(candidate.providerName, codexLogAccountId(authContext), config);
     // Materialization rechecks the current account policy after async selection.
     // Synthetic lane IDs are local selection metadata, never upstream headers.
-    headers = mergeCodexSelectedHeaders(candidate.provider.headers, materializeCodexUpstreamAuth(req.headers, authContext, {
+    headers = mergeCodexSelectedHeaders(resolveProviderHeaders(candidate.provider.headers), materializeCodexUpstreamAuth(req.headers, authContext, {
       config, modelId: "context_history", admission, substituteMainCredential,
     }));
     if (authContext.kind === "pool") upstreamBody = isolateCodexPoolClientMetadata(body, authContext.chatgptAccountId);
-    // Check the assembled outbound headers, including configured provider headers.
     validateForwardAdmissionCredential(headers, config);
     // Recheck actual wire identity after async selection/materialization. A replaced
     // account slot or login must not receive another physical account's history.

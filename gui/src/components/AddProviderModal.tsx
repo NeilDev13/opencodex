@@ -8,14 +8,16 @@ import {
   buildProviderPostBody,
   codexPresetDescriptionKey,
   isReservedCodexForwardPreset,
+  vllmAdapterMismatch,
   type ProviderPayload,
 } from "../provider-payload";
 import { oauthTosRisk } from "../oauth-tos-risk";
 import OAuthTosWarningModal from "./OAuthTosWarningModal";
 import ProviderCatalog from "./provider-catalog/ProviderCatalog";
 import ProviderNoteModal from "./provider-catalog/ProviderNoteModal";
+import { VllmAdapterDialog } from "./VllmAdapterWarning";
 import { isTopmostOverlayLayer } from "./overlay-layers";
-import type { AccountLoginRow, AccountLoginStatus } from "./provider-catalog/ProviderCatalog";
+import type { AccountLoginRow, AccountLoginStatus, CatalogTier } from "./provider-catalog/ProviderCatalog";
 import type { CatalogPreset } from "./provider-catalog/provider-presets";
 import type { CatalogLoginHint } from "./provider-catalog/login-hint-visibility";
 import { baseUrlForChoice, matchChoiceId, resolvedBaseUrlForChoice } from "../base-url-choice";
@@ -30,12 +32,10 @@ import {
 } from "./add-provider-modal-reducer";
 import { captureApiTarget, isApiTargetCaptureCurrent, targetFetch, type ApiTargetCapture } from "../api";
 
-export type ProviderConfig = ProviderPayload;
-
 type Preset = CatalogPreset;
 
 export default function AddProviderModal({
-  apiBase, targetKey, existingNames, onClose, onAdded, initialTier, initialCustom = false,
+  apiBase, targetKey, existingNames, existingProviders, onClose, onAdded, initialTier, initialCustom = false,
   accountRows, accountStatus, accountBusy, accountLoginHint = null,
   accountLoginCaptures, onAccountLogin, onAccountCancelLogin, onAccountLogout, onAccountManage, onOpen,
   stackedOverlayOpen = false,
@@ -43,9 +43,11 @@ export default function AddProviderModal({
   apiBase: string;
   targetKey?: string;
   existingNames: string[];
+  /** Optional map of configured providers (for matching custom-named ACP rows by adapter). */
+  existingProviders?: Readonly<Record<string, { adapter: string }>>;
   onClose: () => void;
   onAdded: (name: string) => void;
-  initialTier?: "accounts" | "free" | "paid";
+  initialTier?: CatalogTier;
   initialCustom?: boolean;
   accountRows?: AccountLoginRow[];
   accountStatus?: Record<string, AccountLoginStatus>;
@@ -59,10 +61,6 @@ export default function AddProviderModal({
   onAccountLogout?: (provider: string) => void;
   onAccountManage?: (provider: string) => void;
   onOpen?: () => void;
-  /**
-   * A dialog the providers page owns is open above this modal: the OAuth risk warning of an
-   * Accounts-tab login, the Codex login, or a page confirmation (#8849). Escape belongs to it.
-   */
   stackedOverlayOpen?: boolean;
 }) {
   const t = useT();
@@ -84,9 +82,12 @@ export default function AddProviderModal({
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
   const overlayRef = useRef<HTMLDivElement>(null);
+  const addButtonRef = useRef<HTMLButtonElement>(null);
+  const confirmedVllmSubmissionRef = useRef(false);
   // The full-note popup is owned here, not in the catalog: it has to render as a sibling
   // of this overlay, and its open state has to be visible to the Escape handler below.
   const [notePreset, setNotePreset] = useState<Preset | null>(null);
+  const [confirmVllm, setConfirmVllm] = useState(false);
   // The unified search text is owned here for the same reason: Escape has to clear a
   // non-empty query instead of closing the dialog, and the handler that decides is this
   // component's.
@@ -132,6 +133,14 @@ export default function AddProviderModal({
     manualCode, manualCodeBusy, manualCodeMsg, manualCodeOk, endpointChoice, oauthTosPending,
   } = state;
 
+  // A confirmed vLLM save disables Add while it runs; return focus to it if the save fails.
+  useEffect(() => {
+    if (!confirmedVllmSubmissionRef.current || saving || !error) return;
+    confirmedVllmSubmissionRef.current = false;
+    const add = addButtonRef.current;
+    if (add && !add.disabled) add.focus({ preventScroll: true });
+  }, [saving, error]);
+
   useEffect(() => {
     aliveRef.current = true;
     previousFocusRef.current = document.activeElement as HTMLElement | null;
@@ -153,14 +162,7 @@ export default function AddProviderModal({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      // This listener is on `window` and does not read `defaultPrevented`, so a native
-      // <dialog> cancel does not stop it. Every stacked overlay has to be named here or
-      // Escape closes the whole add-provider modal out from under it.
-      // Kept as a `!oauthTosPending` expression on purpose: tests/gui/oauth-tos-warning.test.ts
-      // source-scans this file for that exact substring, because the guard is the only thing
-      // stopping Escape from closing the modal out from under a stacked overlay.
-      // Page-owned dialogs are named by `stackedOverlayOpen`: this modal cannot see their state.
-      const noOverlayOpen = !oauthTosPending && !notePreset && !stackedOverlayOpen;
+      const noOverlayOpen = !oauthTosPending && !notePreset && !stackedOverlayOpen && !confirmVllm;
       if (e.key !== "Escape" || !noOverlayOpen) return;
       // Another layer already took this Escape (a confirmation above this modal cancels and
       // prevents it). Its state update can remove that layer before this listener runs, so the
@@ -177,7 +179,7 @@ export default function AddProviderModal({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onClose, oauthTosPending, notePreset, catalogQuery, stackedOverlayOpen]);
+  }, [onClose, oauthTosPending, notePreset, catalogQuery, stackedOverlayOpen, confirmVllm]);
 
   const presetDescription = (candidate: Preset): string | undefined => {
     const key = codexPresetDescriptionKey(candidate);
@@ -208,7 +210,7 @@ export default function AddProviderModal({
   };
 
   /** `sharedLogin`: add a Kimi (Responses)-style row on the owner's existing login (authMode oauth). */
-  const submit = async (sharedLogin = false) => {
+  const submit = async (sharedLogin = false, chatConfirmed = false) => {
     if (!form) return;
     if (renderedTargetKey !== renderCapture.targetKey) {
       dispatch({ type: "set-error", error: t("prov.targetChanged") });
@@ -228,6 +230,13 @@ export default function AddProviderModal({
       if (sharedLogin) postBody.provider.authMode = "oauth";
     } catch {
       dispatch({ type: "set-error", error: t("modal.invalidPreset") });
+      return;
+    }
+
+    // A custom form can use a built-in ID, and a preset can be renamed. Routing uses the submitted ID.
+    const catalogAdapter = presets.find(p => p.id === postBody.name)?.adapter;
+    if (!chatConfirmed && vllmAdapterMismatch(postBody.name, postBody.provider.adapter, catalogAdapter)) {
+      setConfirmVllm(true);
       return;
     }
 
@@ -322,7 +331,7 @@ export default function AddProviderModal({
         field the user already filled in. Close only via the × button,
         Escape, or a successful add. */}
     <div ref={overlayRef} role="dialog" aria-modal="true" aria-label={t("modal.add")} className="modal-overlay">
-      <div ref={dialogRef} className="modal-card">
+      <div ref={dialogRef} className="modal-card add-provider-modal-card">
         <div className="modal-head">
           <h3>{preset ? t("modal.addNamed", { label: preset.label }) : t("modal.add")}</h3>
           <button type="button" className="btn btn-ghost btn-icon" aria-label={t("common.close")} onClick={onClose}><IconX /></button>
@@ -332,6 +341,8 @@ export default function AddProviderModal({
         {!preset ? (
           <ProviderCatalog
             presets={presets}
+            existingNames={existingNames}
+            existingProviders={existingProviders}
             usageRank={usageRank}
             presetsLoading={presetsLoading}
             initialTier={initialTier}
@@ -408,6 +419,7 @@ export default function AddProviderModal({
               onSubmit={() => { void submit(); }}
               onUseOauthLogin={() => dispatch({ type: "use-oauth-login", form: { ...form, authMode: "oauth" } })}
               onBack={() => dispatch({ type: "back" })}
+              addButtonRef={addButtonRef}
             />
           )
         )}
@@ -425,6 +437,12 @@ export default function AddProviderModal({
           dispatch({ type: "set-oauth-tos-pending", providerId: null });
           void loginOAuth(id, oauthSetters, true, loginRow);
         }}
+      />
+    )}
+    {confirmVllm && (
+      <VllmAdapterDialog
+        onBack={() => { confirmedVllmSubmissionRef.current = false; setConfirmVllm(false); }}
+        onConfirm={() => { confirmedVllmSubmissionRef.current = true; setConfirmVllm(false); void submit(false, true); }}
       />
     )}
     {notePreset?.note && (

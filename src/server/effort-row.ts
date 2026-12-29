@@ -8,7 +8,7 @@ import {
   canonicalizeReasoningEfforts,
   isDeclaredReasoningEffort,
 } from "../reasoning-effort";
-import { knownModelIdsForProvider } from "../router";
+import { coldRosterIds, knownModelIdsForProvider } from "../router";
 import { policyModelId, policyPublicModelId } from "../routing/profile";
 import type { OcxConfig } from "../types";
 import { routedSlug } from "../providers/slug-codec";
@@ -52,7 +52,7 @@ export function knownEffortRowIds(config: OcxConfig): Set<string> {
     ids.add(id.toLowerCase());
   };
   for (const [providerName, provider] of Object.entries(config.providers)) {
-    const known = knownModelIdsForProvider(providerName, provider, config);
+    const known = [...knownModelIdsForProvider(providerName, provider, config), ...coldRosterIds(providerName, provider)];
     const namespaces = [providerName, provider.alias].filter((value): value is string => (
       typeof value === "string" && value.length > 0
     ));
@@ -77,7 +77,6 @@ export function knownEffortRowIds(config: OcxConfig): Set<string> {
   return ids;
 }
 
-/** Resolve the installed Private Inference effort table once for the current request. */
 export function loadDetectedCursorEffortTable(): CursorEffortTable | null {
   const privateInference = detectCursorInstalls().find(install => install.build === "private-inference");
   return loadCursorEffortTable(privateInference);
@@ -102,7 +101,6 @@ export function parseEffortRowId(
   return { baseId, effort };
 }
 
-/** Parse one ingress selector against the current config and installed Cursor table. */
 export function parseRequestEffortRowId(id: string, config: OcxConfig): ParsedEffortRowId | null {
   if (config.cursorEffortRows !== true) return null;
   // Ordinary ids carry no separator; bail before the known-id scan and install detection so

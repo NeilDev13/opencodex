@@ -15,7 +15,6 @@ import type { OcxConfig } from "../../src/types";
 
 const now = 2_000_000_000_000;
 const body = { input: 'Fixture "task" \\ with UTF-8 界' };
-/** UTF-8 byte length of a string. */
 const bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 let home: TempHome;
 let clock: ReturnType<typeof spyOn>;
@@ -26,14 +25,12 @@ beforeEach(() => {
   resetLifecycleDrainStateForTests();
 });
 afterEach(() => { deactivateJevQuotaEvidence(); invalidateDecisionKeyQuotas(); clock.mockRestore(); home.remove(); });
-/** Minimal single-provider config for decision-model budget tests. */
 function config(reasoning = false): OcxConfig {
   return { port: 0, defaultProvider: "p", providers: { p: {
     adapter: "openai-chat", baseUrl: "https://fixture.invalid/v1", apiKey: "fixture-key", models: ["judge"],
     ...(reasoning ? { modelReasoningEfforts: { judge: ["low", "high"] } } : {}),
   } } };
 }
-/** Build the largest candidate set whose decision request still fits the byte limit. */
 function nearLimitCandidates(): JevCandidate[] {
   for (let size = 100; size <= 500; size++) {
     const candidates = Array.from({ length: 42 }, (_, i) => ({ key: `p/${i}`, provider: "p", model: '界'.repeat(size) + i, reasoningEfforts: ["low"] as const }));
@@ -46,7 +43,6 @@ function nearLimitCandidates(): JevCandidate[] {
   }
   throw new Error("fixture must straddle the serialized quota boundary");
 }
-/** Common decision options for the budget tests. */
 function options(cfg: OcxConfig, candidates: JevCandidate[], invokeModel: JevModelInvoke) {
   return { body, config: cfg, candidates, fallback: { targetKey: "p/0", effort: "low" as const }, decisionModel: "p/judge", invokeModel, now: () => now };
 }
@@ -98,6 +94,100 @@ for (const reasoning of [false, true]) {
   });
 }
 
+test("trusted-profile overflow keeps quota guidance when profile-only and quota-only each fit", async () => {
+  const cfg = config();
+  publishDecisionKeyQuota("p", cfg.providers.p!, [{ window: "weekly", percent: 90, observedAt: now }]);
+  const fixture = { input: "Fixture task" };
+  let rows: JevCandidate[] | undefined;
+  for (let size = 50; size <= 500; size++) {
+    const candidates: JevCandidate[] = Array.from({ length: 32 }, (_, i) => ({
+      key: `p/${i}`,
+      provider: "p",
+      model: `${"x".repeat(size)}${i}`,
+      reasoningEfforts: ["low", "high"],
+      modelProfile: "n".repeat(500),
+    }));
+    const state = buildJevState(fixture, candidates);
+    const quotaRows = jevQuotaCandidates({
+      body: fixture, config: cfg, candidates,
+      fallback: { targetKey: candidates[0]!.key, effort: "low" }, decisionQuotaSignals: true, now: () => now,
+    });
+    const quotaInstructions = JEV_MODEL_INSTRUCTIONS + " " + JEV_QUOTA_INSTRUCTION;
+    const baseBytes = bytes(serializeJevModelRequest({ model: "p/judge", instructions: JEV_MODEL_INSTRUCTIONS, input: buildJevModelPrompt(state, candidates) }));
+    const quotaTrustBytes = bytes(serializeJevModelRequest({
+      model: "p/judge", instructions: quotaInstructions,
+      input: buildJevModelPrompt(state, quotaRows, { decisionTrustModelProfiles: true }),
+    }));
+    const quotaNoTrustBytes = bytes(serializeJevModelRequest({
+      model: "p/judge", instructions: quotaInstructions,
+      input: buildJevModelPrompt(state, quotaRows),
+    }));
+    const trustNoQuotaBytes = bytes(serializeJevModelRequest({
+      model: "p/judge", instructions: JEV_MODEL_INSTRUCTIONS,
+      input: buildJevModelPrompt(state, candidates, { decisionTrustModelProfiles: true }),
+    }));
+    const trustNoQuotaMediumBytes = bytes(serializeJevModelRequest({
+      model: "p/judge", instructions: JEV_MODEL_INSTRUCTIONS,
+      input: buildJevModelPrompt(state, candidates, { decisionTrustModelProfiles: true }),
+    }, "medium"));
+    if (baseBytes <= JEV_MAX_REQUEST_BYTES
+      && quotaTrustBytes > JEV_MAX_REQUEST_BYTES
+      && trustNoQuotaBytes <= JEV_MAX_REQUEST_BYTES
+      && trustNoQuotaMediumBytes <= JEV_MAX_REQUEST_BYTES
+      && quotaNoTrustBytes <= JEV_MAX_REQUEST_BYTES) {
+      rows = candidates;
+      break;
+    }
+  }
+  expect(rows).toBeDefined();
+  const seen: string[] = [];
+  const result = await resolveJevComboDecision({
+    ...options(cfg, rows!, async request => {
+      seen.push(request.input);
+      return { text: JSON.stringify({ choice: `${rows![0]!.key}:low` }) };
+    }),
+    decisionTrustModelProfiles: true,
+    decisionQuotaSignals: true,
+  });
+  expect(result.gate).toBe("apply");
+  expect(seen).toHaveLength(1);
+  expect(seen[0]).toContain("Quota nearly_exhausted");
+  expect(seen[0]).not.toContain("Trusted model profile:");
+  expect(result.quota?.selected).toBe("nearly_exhausted");
+});
+
+test("oversized serialized envelope returns invalid without invoking the model", async () => {
+  const cfg = config();
+  const fixture = (() => {
+    for (let size = 100; size <= 500; size++) {
+      const rows: JevCandidate[] = Array.from({ length: 21 }, (_, i) => ({
+        key: `p/${i}`,
+        provider: "p",
+        model: `${"界".repeat(size)}${i}`,
+        reasoningEfforts: ["low", "medium", "high"],
+      }));
+      const input = buildJevModelPrompt(buildJevState(body, rows), rows);
+      const raw = JEV_MODEL_INSTRUCTIONS + input;
+      const serialized = serializeJevModelRequest({ model: "p/judge", instructions: JEV_MODEL_INSTRUCTIONS, input });
+      if (bytes(raw) <= JEV_MAX_REQUEST_BYTES && bytes(serialized) > JEV_MAX_REQUEST_BYTES) return { rows };
+    }
+    throw new Error("fixture must straddle raw and serialized model request bounds");
+  })();
+  let calls = 0;
+  const invoker = createJevModelInvoker({
+    req: new Request("http://localhost/v1/responses"),
+    config: cfg,
+    options: {},
+    handleResponses: async () => {
+      calls++;
+      return Response.json({ status: "completed", output: [{ type: "message", content: [{ type: "output_text", text: '{"choice":"p/0:low"}' }] }] });
+    },
+  });
+  const result = await resolveJevComboDecision({ ...options(cfg, fixture.rows, invoker) });
+  expect(result.gate).toBe("invalid");
+  expect(calls).toBe(0);
+});
+
 test("reasoning envelope itself participates in pre-invocation quota stripping", async () => {
   const cfg = config(true);
   const seen: string[] = [];
@@ -138,8 +228,6 @@ test("arbitrary malformed output is never retried without quota", async () => {
   expect(calls).toBe(1);
 });
 
-// #7427: a response marked as carrying estimated usage is display data. The decision call settles
-// spend from what the invoker reports, so an estimate must never reach settlement or the result.
 for (const [label, headers, locallyEstimated, expected] of [
   ["estimated", { [ESTIMATED_USAGE_HEADER]: "true" }, true, undefined],
   ["estimated without a header", {}, true, undefined],

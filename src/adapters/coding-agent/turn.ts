@@ -1,4 +1,5 @@
-import { spawn as nodeSpawn, type ChildProcess, type SpawnOptions } from "node:child_process";
+import { createChildShutdownHooks, spawnOwnedCli } from "../../runtime/owned-processes";
+import type { ChildProcess, SpawnOptions } from "node:child_process";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, win32 } from "node:path";
@@ -9,6 +10,7 @@ import type { SingleUseDispatchPermit } from "../../lib/request-execution-budget
 import { commandInvocation } from "../../lib/win-exec";
 import { isStandaloneBinary } from "../../lib/standalone";
 import { modelRecordValue } from "../../reasoning-effort";
+import { modelIdWithoutBracketSuffix } from "../../lib/model-suffix";
 import type { IncomingMeta } from "../base";
 import {
   buildConversationInput,
@@ -35,7 +37,7 @@ export type KillWindowsProcessTreeFn = (pid: number) => void;
 export interface CodingAgentDeps {
   spawn?: SpawnFn;
   which?: WhichFn;
-  /** Overall wall-clock ceiling for one turn (ms). */
+  /** Overall wall-clock ceiling for one turn (ms); 0 disables it. Wins over `provider.turnTimeoutMs`. */
   timeoutMs?: number;
   /** Grace period between SIGTERM and SIGKILL (ms). */
   killGraceMs?: number;
@@ -54,6 +56,9 @@ export interface CodingAgentDeps {
   clearTimeout?: typeof clearTimeout;
 }
 
+/** Ends the group of every CLI that still runs when this process exits, where no event of the CLI arrives any more. */
+const shutdownHooks = createChildShutdownHooks();
+
 const DEFAULT_TIMEOUT_MS = 300_000;
 const DEFAULT_KILL_GRACE_MS = 2_000;
 /** Bound captured stderr so an error message can never carry an unbounded (or secret) payload. */
@@ -66,14 +71,7 @@ const INHERITED_ENV_KEYS = [
   "COMSPEC", "PATHEXT", "SYSTEMDRIVE", "USERNAME", "TZ",
 ] as const;
 
-/**
- * Base scoped child-process environment (§六/§十四).
- *
- * Never mutates `process.env` (no cross-provider pollution under concurrency) and never inherits a
- * parent vendor variable, so a stray region switch in the host shell cannot flip a provider's
- * region: the profile is the sole authority. Family builders layer the credential + region vars on
- * top of this.
- */
+/** Base scoped child-process environment (§六/§十四). Family builders layer the credential + region vars on top of this. */
 export function baseScopedEnv(): Record<string, string> {
   const env: Record<string, string> = {};
   for (const key of INHERITED_ENV_KEYS) {
@@ -84,10 +82,9 @@ export function baseScopedEnv(): Record<string, string> {
 }
 
 /**
- * Redact the profile's credential and common secret shapes before surfacing diagnostics.
- *
- * `tokenEnv` is absent for a credentialless profile (the CLI owns its sign-in), which only drops
- * the `NAME=value` rule; the generic secret shapes are redacted either way.
+ * Redact the profile's credential and common secret shapes before surfacing diagnostics. `tokenEnv`
+ * is absent for a credentialless profile (the CLI owns its sign-in), which only drops the
+ * `NAME=value` rule; the generic secret shapes are redacted either way.
  */
 export function redactSecrets(text: string, tokenEnv: string | undefined, credential?: string): string {
   let redacted = text;
@@ -99,6 +96,20 @@ export function redactSecrets(text: string, tokenEnv: string | undefined, creden
   return redacted
     .replace(/(authorization\s*[:=]\s*)\S+/gi, "$1[redacted]")
     .replace(/\b(sk-[A-Za-z0-9_-]{6,})\b/g, "[redacted]");
+}
+
+/** How long a turn waits for the rest of the output after its CLI has exited. A helper outside of the CLI's group can hold it open. */
+export const EXIT_DRAIN_MS = 1_000;
+
+/** End what is left in the process group of a CLI that has just exited. */
+export function killOrphanedGroup(leaderPid: number): void {
+  try {
+    process.kill(leaderPid, 0);
+    return;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") return;
+  }
+  try { process.kill(-leaderPid, "SIGKILL"); } catch { /* usually nothing is left */ }
 }
 
 export type CodingAgentFailure = {
@@ -118,16 +129,16 @@ export interface CodingAgentTurnInput {
   incoming: IncomingMeta;
   emit: (event: AdapterEvent) => void;
   /** Observes accepted CLI result/stderr failures, before client-side error decoration. */
-  onCliOutputError?: (message: string) => void;
+  onCliOutputError?: (message: string, rateLimitResetAt?: number) => void;
+  /** Observes in-band `rate_limit_event` frames emitted by the CLI during a stateless turn. */
+  onRateLimitEvent?: (frame: Record<string, unknown>) => void;
+  /** Observes the started CLI process, which can outlive the turn when it is slow to close. */
+  onChildSpawned?: (child: ChildProcess) => void;
   /** Family-specific headless argument builder (tools disabled, model, reasoning, system prompt). */
   buildArgs: (profile: CodingAgentProviderProfile, parsed: OcxParsedRequest, provider: OcxProviderConfig) => string[];
   /** Family-specific scoped env builder (credential + region switch on top of baseScopedEnv). */
   buildEnv: (profile: CodingAgentProviderProfile, apiKey: string) => Record<string, string>;
-  /**
-   * Opt-in isolated MCP catalog. The turn writes a catalog and MCP config to a private temp dir,
-   * advertises only the selected names, and returns structured CLI tool intent to the client.
-   * The MCP handler never executes the client tool.
-   */
+  /** Opt-in isolated MCP catalog. */
   toolBridge?: CodingAgentToolBridgeInput;
   /** Vendor semantics and recovery permission stay with the adapter. */
   classifyFailure?: (failure: CodingAgentFailure) => Extract<AdapterEvent, { type: "error" }>;
@@ -146,8 +157,7 @@ export interface CodingAgentToolBridgeInput {
   tools: ReadonlyArray<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
   /** CLI-emitted tool name (`mcp__<server>__<tool>`) to the request's wire tool name. */
   emittedNameMap: Map<string, string>;
-  /** A CLI may emit an exact selected wire name instead of its MCP transport name.
-   * These aliases are output-only: they never enter the CLI's --allowedTools list. */
+  /** A CLI may emit an exact selected wire name instead of its MCP transport name. */
   acceptWireToolNames?: boolean;
   /** Tool_use blocks accepted in one assistant message. */
   maxTurnToolCalls: number;
@@ -160,11 +170,7 @@ export interface CodingAgentToolBridgeInput {
   /** Family-specific CLI flag spelling and compiled MCP helper entrypoint. */
   allowedToolsFlag?: string;
   standaloneEntrypoint?: string;
-  /**
-   * The request's `tool_choice` requires a tool call (`required`, or a named selection).
-   * The nested CLI has no documented force-tool flag, so this is enforced locally: a
-   * terminal text result on a required turn fails closed instead of silently succeeding.
-   */
+  /** The request's `tool_choice` requires a tool call (`required`, or a named selection). */
   requireToolCall?: boolean;
 }
 
@@ -173,19 +179,16 @@ export function codeBuddyMcpInvocation(serverModulePath: string, catalogPath: st
 }
 
 /**
- * Run one headless coding-agent CLI turn as an OpenCodex `runTurn` (§七/§三十).
- *
- * Single transport for every official coding-agent CLI provider: fail closed on a non-canonical
- * destination, pre-flight the credential and binary, spawn with a scoped env and tools disabled, feed
- * the replayed conversation over stream-json, map the vendor's Anthropic-aligned frames to
- * AdapterEvents, and always reap the process. Codex retains tool ownership: the CLI runs with its own
- * tools disabled, so this turn yields text/reasoning (the control-protocol tool bridge is a
- * documented fast-follow).
+ * Run one headless coding-agent CLI turn as an OpenCodex `runTurn` (§七/§三十). Single transport for
+ * every official coding-agent CLI provider: fail closed on a non-canonical destination, pre-flight
+ * the credential and binary, spawn with a scoped env and tools disabled, feed the replayed
+ * conversation over stream-json, map the vendor's Anthropic-aligned frames to AdapterEvents, and
+ * always reap the process.
  */
 export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<void> {
   const { profiles, provider, parsed, incoming, emit, buildArgs, buildEnv, deps } = input;
-  const spawnFn = deps.spawn ?? nodeSpawn;
-  const timeoutMs = deps.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+  const spawnFn = deps.spawn ?? spawnOwnedCli;
+  const timeoutMs = deps.timeoutMs ?? provider.turnTimeoutMs ?? DEFAULT_TIMEOUT_MS;
   const killGraceMs = deps.killGraceMs ?? DEFAULT_KILL_GRACE_MS;
   const reapTimeoutMs = deps.reapTimeoutMs ?? (killGraceMs * 2 + 250);
   const platform = deps.platform ?? process.platform;
@@ -350,6 +353,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
   incoming.beforePhysicalSend?.();
   if (permit && !permit.use()) throw new SendBudgetExhaustedError();
   incoming.onPhysicalSend?.({ ordinal: 1 });
+  const detached = platform !== "win32";
   let child: ChildProcess;
   try {
     child = spawnFn(invocation.file, invocation.args, {
@@ -357,6 +361,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
       env,
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
+      ...(detached ? { detached: true } : {}),
     });
   } catch (err) {
     emit({
@@ -370,15 +375,21 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     return;
   }
 
+  if (!deps.spawn) shutdownHooks.track(child);
+  input.onChildSpawned?.(child);
+
   // `spawn()` reports launch failures such as ENOENT asynchronously through `error`; they are not
   // reliably thrown by the call above. Subscribe immediately and create the lifecycle promise now,
   // before stdout can end, so neither a fast close nor a launch failure can be missed by the reap step.
   let childProcessError: Error | undefined;
+  let childClosed = false;
+  let exitTimer: ReturnType<typeof setTimeout> | undefined;
+  let outputCutOff = false;
   const processLifecycle = new Promise<void>(resolve => {
-    let settled = false;
     const settle = (): void => {
-      if (settled) return;
-      settled = true;
+      if (childClosed) return;
+      childClosed = true;
+      if (exitTimer !== undefined) clearTimeoutFn(exitTimer);
       resolve();
     };
     child.once("error", err => {
@@ -389,16 +400,29 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     child.once("close", settle);
     if (child.exitCode !== null) settle();
   });
+  // A helper of the CLI stays in its process group and can outlive it, also when it ignored the SIGTERM below.
+  // An injected spawn may report a made-up pid, so it is left alone.
+  let leaderExited = false;
+  child.once("exit", () => {
+    leaderExited = true;
+    if (detached && !deps.spawn && child.pid !== undefined) killOrphanedGroup(child.pid);
+    if (childClosed) return;
+    exitTimer = setTimeoutFn(() => {
+      outputCutOff = true;
+      try { child.stdout?.destroy(); } catch { /* already closed */ }
+      try { child.stderr?.destroy(); } catch { /* already closed */ }
+    }, EXIT_DRAIN_MS);
+  });
 
   let terminalEmitted = false;
-  const emitOnce = (event: AdapterEvent, cliOutputError?: string): void => {
+  const emitOnce = (event: AdapterEvent, cliOutputError?: string, rateLimitResetAt?: number): void => {
     if (event.type === "done" || event.type === "error" || event.type === "incomplete") {
       if (terminalEmitted) return;
       terminalEmitted = true;
     }
     if (event.type === "error" && cliOutputError !== undefined) {
       try {
-        input.onCliOutputError?.(cliOutputError);
+        input.onCliOutputError?.(cliOutputError, rateLimitResetAt);
       } catch {
         // An observer failure must never drop the client's terminal event or turn it into a rejection.
       }
@@ -406,11 +430,21 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     emit(event);
   };
 
-  const stderrChunks: string[] = [];
+  let stderrTail = "";
   let killed = false;
   let killTimer: ReturnType<typeof setTimeout> | undefined;
+  const signalChild = (signal: "SIGTERM" | "SIGKILL"): void => {
+    // Signal the POSIX process group first so grandchildren (capture MCP server, wrappers) cannot
+    // survive as orphans. Once the leader has exited, a delayed signal could hit a recycled PGID, and `close` can
+    // come much later than `exit` while another process holds a pipe.
+    if (detached && !leaderExited && !childClosed && typeof child.pid === "number" && child.pid > 0) {
+      try { process.kill(-child.pid, signal); } catch { /* group already gone or not leader */ }
+    }
+    try { child.kill(signal); } catch { /* already gone */ }
+  };
   const kill = (): void => {
-    if (killed || child.killed) return;
+    // The pid and the group id of a CLI that has exited may belong to somebody else by now.
+    if (killed || child.killed || leaderExited) return;
     killed = true;
     if (platform === "win32" && child.pid !== undefined) {
       try {
@@ -418,12 +452,9 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
         return;
       } catch { /* fall back to terminating the direct child */ }
     }
-    // The capture-only MCP server is the CLI's child. Its stdin closes when the CLI dies, and
-    // mcp-server.ts exits on stdin EOF, so this ladder reaps the whole tree without knowing
-    // the grandchild pid.
-    try { child.kill("SIGTERM"); } catch { /* already gone */ }
+    signalChild("SIGTERM");
     killTimer = setTimeoutFn(() => {
-      try { child.kill("SIGKILL"); } catch { /* already gone */ }
+      if (!childClosed) signalChild("SIGKILL");
     }, killGraceMs);
   };
 
@@ -435,7 +466,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     stopStream();
   };
   incoming.abortSignal?.addEventListener("abort", onAbort, { once: true });
-  const timeoutTimer = setTimeoutFn(() => {
+  const timeoutTimer = timeoutMs === 0 ? undefined : setTimeoutFn(() => {
     kill();
     stopStream();
     emitOnce({ type: "error", message: `${profile.label} turn timed out.`, status: 504, errorType: "upstream_error", code: "timeout", retryable: true });
@@ -443,11 +474,19 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
 
   child.stderr?.setEncoding("utf8");
   child.stderr?.on("data", (chunk: string) => {
-    if (stderrChunks.join("").length < MAX_STDERR_BYTES) stderrChunks.push(chunk);
+    if (!chunk) return;
+    if (chunk.length >= MAX_STDERR_BYTES) {
+      stderrTail = chunk.slice(-MAX_STDERR_BYTES);
+      return;
+    }
+    stderrTail += chunk;
+    if (stderrTail.length > MAX_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(-MAX_STDERR_BYTES);
+    }
   });
 
   const cleanup = (): void => {
-    clearTimeoutFn(timeoutTimer);
+    if (timeoutTimer !== undefined) clearTimeoutFn(timeoutTimer);
     incoming.abortSignal?.removeEventListener("abort", onAbort);
     try { child.stdin?.destroy(); } catch { /* ignore */ }
     // Termination is owned by the reap step below, not here: killing in cleanup would set
@@ -458,11 +497,8 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
   let streamProtocolCode: string | undefined;
   let turnError: string | undefined;
   let failClosed = false;
-  // A successful result frame that arrived after every captured tool call completed but
-  // before an authoritative tool-turn stop. The bridge contract still ends the leg with
-  // synthesized done(tool_use) at that stop, so result-derived done(stop) is deferred and its
-  // usage (authoritative vendor accounting) is folded into the synthesis. Set inside the
-  // stream loop; read by the synthesis and the stream-end error selection below.
+  // A successful result frame that arrived after every captured tool call completed but before an
+  // authoritative tool-turn stop.
   let deferredResultDone: Extract<AdapterEvent, { type: "done" }> | undefined;
   const state: StreamParseState = {
     sawPartialText: false,
@@ -490,12 +526,17 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
     const stdin = child.stdin;
     if (stdin) {
       stdin.on("error", () => { /* EPIPE if the CLI exits early; surfaced via close/stderr */ });
-      // The projected history scales with the model context window on the routed provider row
-      // (catalog and config metadata merged): a 1M-token model keeps 3M characters of replay
-      // where the flat cap cut it near 50k-130k tokens of content. Absent metadata keeps the
-      // flat cap.
+      // The projected history scales with the model context window on the routed provider row (catalog
+      // and config metadata merged): a 1M-token model keeps 3M characters of replay where the flat cap
+      // cut it near 50k-130k tokens of content.
+      const explicitWindow = modelRecordValue(provider.modelContextWindows, parsed.modelId);
+      const suffixed1m = explicitWindow === undefined && /\[1m\]$/i.test(parsed.modelId) ? 1_000_000 : undefined;
+      const baseModelId = modelIdWithoutBracketSuffix(parsed.modelId);
+      const baseWindow = explicitWindow === undefined && suffixed1m === undefined && baseModelId !== parsed.modelId
+        ? modelRecordValue(provider.modelContextWindows, baseModelId)
+        : undefined;
       const historyCharLimit = projectedHistoryCharLimit(
-        modelRecordValue(provider.modelContextWindows, parsed.modelId) ?? provider.contextWindow,
+        explicitWindow ?? suffixed1m ?? baseWindow ?? provider.contextWindow,
       );
       const vendorNameByWire = toolBridge?.projectHistoryToolNames
         ? new Map([...toolBridge.emittedNameMap].map(([emitted, wire]) => [wire, emitted]))
@@ -509,6 +550,9 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
       let initValidated = false;
       for await (const message of readJsonLines(stdout)) {
         if (incoming.abortSignal?.aborted) break;
+        if (message.type === "rate_limit_event") {
+          try { input.onRateLimitEvent?.(message); } catch { /* observer errors must not break the stream */ }
+        }
         if (toolBridge) {
           const initError = toolBridgeInitError(message, toolBridge.serverName);
           if (initError) {
@@ -646,12 +690,8 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
             && (state.toolBlockStarts ?? 0) > 0
             && (state.completedToolCalls ?? 0) !== (state.toolBlockStarts ?? 0)
           ) {
-            // A terminal result that arrives while a captured tool call is still open must not
-            // become a successful completion the client can accept. The message_stop check after
-            // the event loop cannot cover this path: the CLI normally parks on the
-            // never-answering capture server, but a stream that delivers the result frame
-            // without (or before) message_stop emits done here, and started-but-unfinished
-            // calls slipped through as successful turns.
+            // A terminal result that arrives while a captured tool call is still open must not become a
+            // successful completion the client can accept.
             emitOnce({
               type: "error",
               message: "Coding-agent CLI ended with an incomplete tool call.",
@@ -672,18 +712,15 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
             && (state.completedToolCalls ?? 0) === (state.toolBlockStarts ?? 0)
           ) {
             // Every captured call completed and the CLI settled with a successful result before
-            // message_stop (instead of parking on the never-answering capture server). Emitting
-            // this done(stop) now would end the turn as a text completion and skip the
-            // synthesized done(tool_use) the client contract expects. Defer it: an authoritative
-            // tool-turn stop synthesizes the terminal event with this frame's usage, and a stream
-            // that ends without a stop fails closed with protocol_error below.
+            // message_stop (instead of parking on the never-answering capture server).
             deferredResultDone = event;
             continue;
           }
           emitOnce(event.type === "error"
             ? { ...event, message: redactSecrets(event.message, profile.tokenEnv, apiKey) }
             : event, event.type === "error" && message.type === "result"
-              ? redactSecrets(event.message, profile.tokenEnv, apiKey) : undefined);
+              ? redactSecrets(event.message, profile.tokenEnv, apiKey) : undefined,
+            event.type === "error" && message.type === "result" ? state.rateLimitResetAt : undefined);
         }
         if (failClosed) break;
         const sawToolTurnStop = sawSelectedToolTurnStop();
@@ -714,11 +751,6 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
             break;
           }
           // Both partial and complete tool calls require the validated handshake.
-          // The capture-only MCP handler never answers, so the CLI parks after the tool-turn stop.
-          // The completed tool_use blocks are this turn's structured output: end the leg here
-          // and terminate the tree; the client executes, and the next request continues.
-          // Pre-result usage snapshots keep this terminated leg accountable: no result frame
-          // ever arrives for a turn parked on the never-answering capture server.
           const terminalUsage = deferredResultDone?.usage ?? state.partialUsage;
           emitOnce({
             type: "done",
@@ -733,7 +765,8 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
       }
     } catch (err) {
       kill();
-      streamProtocolError = err instanceof Error ? err.message : String(err);
+      // Output that was cut off after the CLI's exit is no protocol error. The exit itself is reported below.
+      if (!outputCutOff || isTranslatorBudgetExceededError(err)) streamProtocolError = err instanceof Error ? err.message : String(err);
       if (isTranslatorBudgetExceededError(err)) streamProtocolCode = err.code;
     }
   } catch (err) {
@@ -757,9 +790,16 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
   clearTimeoutFn(graceTimer);
   if (reapTimer) clearTimeoutFn(reapTimer);
   if (killTimer) clearTimeoutFn(killTimer);
+  if (!childClosed && !leaderExited) {
+    if (platform === "win32" && child.pid !== undefined) {
+      try { (deps.killWindowsProcessTree ?? killWindowsProcessTree)(child.pid); } catch { signalChild("SIGKILL"); }
+    } else {
+      signalChild("SIGKILL");
+    }
+  }
 
   if (!terminalEmitted) {
-    const stderr = redactSecrets(boundedStderr(stderrChunks), profile.tokenEnv, apiKey);
+    const stderr = redactSecrets(stderrTail.trim(), profile.tokenEnv, apiKey);
     if (incoming.abortSignal?.aborted) {
       emitOnce({ type: "error", message: `${profile.label} turn was aborted.`, retryable: false });
     } else if (childProcessError) {
@@ -797,7 +837,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
       };
       emitOnce(input.classifyFailure
         ? input.classifyFailure({ source: "process-exit", exitCode: child.exitCode, stderr, error, profile })
-        : error, stderr || undefined);
+        : error, stderr || undefined, state.rateLimitResetAt);
     } else if (toolBridge && deferredResultDone !== undefined && !sawSelectedToolTurnStop()) {
       emitOnce({
         type: "error",
@@ -818,7 +858,7 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
         errorType: "upstream_error",
         code: "protocol_error",
         retryable: false,
-      }, stderr || undefined);
+      }, stderr || undefined, state.rateLimitResetAt);
     }
   }
   } finally {
@@ -830,15 +870,4 @@ export async function runCodingAgentTurn(input: CodingAgentTurnInput): Promise<v
       }
     }
   }
-}
-
-function boundedStderr(chunks: string[]): string {
-  let total = 0;
-  const kept: string[] = [];
-  for (const chunk of chunks) {
-    if (total >= MAX_STDERR_BYTES) break;
-    kept.push(chunk);
-    total += chunk.length;
-  }
-  return kept.join("").slice(0, MAX_STDERR_BYTES).trim();
 }

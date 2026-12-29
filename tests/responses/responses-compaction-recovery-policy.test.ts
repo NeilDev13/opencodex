@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { decideCompactionRecovery, readCompactionRecoveryConfig, type CompactionRecoveryEvidence } from "../../src/server/responses/compaction-recovery-policy";
+import { decideCompactionOverflowShrink, decideCompactionRecovery, readCompactionRecoveryConfig, type CompactionRecoveryEvidence } from "../../src/server/responses/compaction-recovery-policy";
 
 const config = { enabled: true, model: "emergency-alias", allowDevinInvalidArgument: true };
 const failure = (patch: Partial<CompactionRecoveryEvidence> = {}): CompactionRecoveryEvidence => ({
@@ -69,7 +69,6 @@ describe("compaction emergency recovery policy", () => {
     expect(decideCompactionRecovery(configured, failure({ provider: "google", errorCode: "context_length_exceeded" }))).toMatchObject({ recover: true, reason: "context-overflow" });
     expect(decideCompactionRecovery(configured, failure({ httpStatus: 200, errorCode: "invalid_compaction_output" }))).toMatchObject({ recover: true, reason: "compaction-output" });
     expect(decideCompactionRecovery(configured, failure({ httpStatus: 503, errorCode: "unavailable" }))).toMatchObject({ recover: true, reason: "upstream-unavailable" });
-    // classifyError normalizes codeless 5xx bodies and overloads before the evidence reaches us.
     expect(decideCompactionRecovery(configured, failure({ httpStatus: 500, errorCode: "upstream_server_error" }))).toMatchObject({ recover: true, reason: "upstream-unavailable" });
     expect(decideCompactionRecovery(configured, failure({ httpStatus: 503, errorCode: "server_is_overloaded" }))).toMatchObject({ recover: true, reason: "upstream-unavailable" });
     expect(decideCompactionRecovery(configured, failure({ httpStatus: 503, errorCode: "unrecognized_failure" })).recover).toBe(false);
@@ -102,13 +101,59 @@ describe("compaction emergency recovery policy", () => {
 });
 
 describe("Ollama late-attribution refusal and emergency recovery", () => {
-  // The refusal's wire is 413 request_too_large, not a context code; an initial build
-  // refusal also has zero physical sends. Neither shape may start an emergency dispatch.
   const refusal = { provider: "ollama-native", httpStatus: 413, errorCode: "request_too_large" } as const;
   test("an initial build refusal (no physical send) does not recover", () => {
     expect(decideCompactionRecovery(config, failure({ ...refusal, upstreamFailure: false })).recover).toBe(false);
   });
   test("a refusal after an earlier send still does not recover: request_too_large is not a context code", () => {
     expect(decideCompactionRecovery(config, failure({ ...refusal, upstreamFailure: true })).recover).toBe(false);
+  });
+});
+
+describe("same-route compaction overflow shrink policy", () => {
+  const overflow = (patch: Partial<CompactionRecoveryEvidence> = {}) => failure({
+    provider: "openai-responses", errorCode: "context_length_exceeded", errorType: "invalid_request_error",
+    fallbackModel: "devin/main/swe-2", ...patch,
+  });
+
+  test("a classified overflow on v1, v2 and an HTTP-200 failed terminal is eligible on the same model", () => {
+    for (const patch of [{}, { requestKind: "compaction-v1" as const }, { httpStatus: 200 }, { httpStatus: 413 }, { httpStatus: 500 }, { errorCode: "input_too_long" }]) {
+      expect(decideCompactionOverflowShrink(true, overflow(patch))).toEqual({ shrink: true, reason: "context-overflow" });
+    }
+    // The emergency rung accepts the same 400/500 overflow evidence; neither rung may disagree on it.
+    for (const httpStatus of [400, 500]) {
+      expect(decideCompactionRecovery(config, overflow({ httpStatus, fallbackModel: "google/main/gemini" }))).toMatchObject({ recover: true, reason: "context-overflow" });
+    }
+  });
+
+  test("only a literal true enables it", () => {
+    for (const enabled of [undefined, false, "true", 1, {}]) {
+      expect(decideCompactionOverflowShrink(enabled, overflow())).toEqual({ shrink: false, reason: "disabled" });
+    }
+  });
+
+  test("other failures would repeat on the same route and are left alone", () => {
+    for (const patch of [{ errorCode: "invalid_argument" }, { errorCode: undefined }, { httpStatus: 502, errorCode: "server_error" }]) {
+      expect(decideCompactionOverflowShrink(true, overflow(patch))).toEqual({ shrink: false, reason: "not-context-overflow" });
+    }
+  });
+
+  test("it shares every emergency refusal", () => {
+    expect(decideCompactionOverflowShrink(true, overflow({ requestKind: "ordinary" })).reason).toBe("ordinary-request");
+    expect(decideCompactionOverflowShrink(true, overflow({ recoveryAttempts: 1 })).reason).toBe("already-attempted");
+    expect(decideCompactionOverflowShrink(true, overflow({ cancelled: true })).reason).toBe("cancelled");
+    for (const patch of [{ nonReplayable: true }, { partialOutput: true }, { toolEffects: true }]) {
+      expect(decideCompactionOverflowShrink(true, overflow(patch)).reason).toBe("unsafe-replay");
+    }
+    for (const patch of [{ authenticationDenied: true }, { httpStatus: 429 }, { refusal: true }]) {
+      expect(decideCompactionOverflowShrink(true, overflow(patch)).reason).toBe("protected-failure");
+    }
+    expect(decideCompactionOverflowShrink(true, overflow({ remainingSends: 0 })).reason).toBe("budget-exhausted");
+    expect(decideCompactionOverflowShrink(true, overflow({ upstreamFailure: false })).reason).toBe("unclassified-failure");
+    expect(decideCompactionOverflowShrink(true, overflow({ httpStatus: 200, responseStatus: "completed" })).reason).toBe("succeeded");
+  });
+
+  test("the emergency policy still refuses the same model for the same evidence", () => {
+    expect(decideCompactionRecovery(config, overflow())).toEqual({ recover: false, reason: "same-model" });
   });
 });

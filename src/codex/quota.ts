@@ -8,17 +8,19 @@ import { atomicWriteFile, getConfigDir } from "../config";
 import { withConfigDirHardeningSettled } from "../config/paths";
 import { captureConfigGeneration, type GenerationContext } from "../lib/state-store-sweeper";
 import { codexPlanKey, isThirtyDayOnlyCodexPlan } from "./plan";
-import { stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
+import { carryCodexQuotaUsageObservation, stampCodexQuotaUsageObservation } from "./quota-observation-freshness";
 import { observeCodexLowQuota } from "./low-quota-observer";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
-import { getObservedMainQuotaIdentityKey, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
+import { getObservedMainQuotaIdentityKey, getMainQuotaCredentialGeneration, mainDecisionQuotaWriterGeneration, isMainQuotaWriterLive, type MainQuotaWriter } from "./main-account-cache";
+import { observeMainHardLockOverrideReading, type MainHardLockResetEvidence } from "./main-account-hard-lock-override";
 
-import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow } from "./quota-history";
+import { CodexQuotaHistory, QUOTA_HISTORY_LIMITS, type QuotaHistoryWindow, type ReadonlyQuotaHistorySample } from "./quota-history";
 import { isPoolQuotaWriterLive, poolQuotaHistoryIdentity, poolQuotaHistoryIdentityOf } from "./account-store";
 import type { CodexAccountCredentialRecord } from "../types";
 import { detectWeeklyWindowConflicts, type WeeklyWindowConflict } from "./quota-window-conflict";
-import { CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasSpendableCodexCredits, resetAtToMs } from "./quota-types";
+import { CODEX_CAPACITY_MAX_QUOTA_AGE_MS, CODEX_EXHAUSTED_USAGE_PERCENT, MAIN_ACCOUNT_HARD_LOCK_MIN_PERCENT, hasSpendableCodexCredits, resetAtToMs, validResetAtToMs } from "./quota-types";
 import type { PoolQuotaWriter, StoredAccountQuota, WhamUsageResponse, WhamUsageWindow } from "./quota-types";
+import { generationAlreadyReconciled, generationWriterMayCommit } from "../lib/generation-fence";
 
 export type { StoredAccountQuota, WhamUsageResponse } from "./quota-types";
 export { CODEX_EXHAUSTED_USAGE_PERCENT } from "./quota-types";
@@ -34,13 +36,19 @@ const QUOTA_PERSIST_MAX_DEFERRAL_MS = 1_000;
 type QuotaDiskFile = {
   version: 1;
   quotas: Record<string, StoredAccountQuota>;
+  poolShortWindowEvidence?: Record<string, PoolShortWindowEvidence>;
+  /** Only brings a topology read forward, so it needs no credential identity. */
+  poolTopologyUnknownAt?: Record<string, number>;
   mainPolicyQuota?: MainPolicyQuota;
   history?: ReturnType<CodexQuotaHistory["serialize"]>;
 };
 
 type MainPolicyQuota = { identityKey: string; quota: StoredAccountQuota };
+type PoolShortWindowEvidence = { identity: string; observedAt: number };
 /** Fresh WHAM topology proof is consumed by the merge, never retained in a cache or DTO. */
 type MainPolicyQuotaObservation = Omit<StoredAccountQuota, "updatedAt"> & { shortWindowAbsent?: true; monthlyWindowAbsent?: true };
+// Keep topology metadata out of the public policy-observation shape.
+const shortOnlyTopology = new WeakMap<object, boolean>();
 let mainPolicyQuota: MainPolicyQuota | null = null;
 /**
  * When each main policy usage window was last measured in this process (#8113). A window's time
@@ -78,28 +86,32 @@ const MONTHLY_WINDOW_MIN_MINUTES = MONTHLY_WINDOW_MIN_SECONDS / 60;
 // Derived, never written as a literal: the header parser and the WHAM parser must not be able
 // to drift to different thresholds, which is the class of defect this pair exists to prevent.
 const WEEKLY_WINDOW_MIN_MINUTES = WEEKLY_WINDOW_MIN_SECONDS / 60;
-/**
- * Seconds/milliseconds split for a stored reset instant: below it the value is Unix seconds,
- * at or above it milliseconds.
- *
- * Both units reach storage — `normalizeResetAt` does not scale, and the GUI disambiguates by
- * magnitude at read time — so a comparison written against one assumption is off by 1000x
- * against the other. In the seconds-read-as-milliseconds direction every reading looks like it
- * elapsed in 1970, which is a check that passes its own test and does nothing.
- *
- * The split now lives on `./quota-types`, the leaf the dashboard can also import, because the
- * dashboard was the reader that did not have it (#5045). Re-exported here so the existing
- * callers of this module keep their import path.
- */
+// Seconds/milliseconds split for a stored reset instant: below it the value is Unix seconds, at or
+// above it milliseconds.
 export { resetAtToMs };
 
 const accountQuota = new Map<string, StoredAccountQuota>();
+// Bind proof to the credential incarnation, not just the slot ID; never persist it.
+type ShortOnlyProof = { observedAt: number; mainWriter?: MainQuotaWriter; poolIdentity?: string };
+const shortOnlyProofs = new Map<string, ShortOnlyProof>();
+// Dispatch sequence of the newest read whose topology revoked short-only proof. An earlier-dispatched
+// read still publishes its measurement but cannot re-establish the proof that newer read withdrew.
+const shortOnlyRevokedAtSequence = new Map<string, number>();
+function shortOnlyProofIsLive(accountId: string, proof: ShortOnlyProof): boolean {
+  return accountId === MAIN_CODEX_ACCOUNT_ID
+    ? proof.mainWriter !== undefined && isMainQuotaWriterLive(proof.mainWriter)
+    : proof.poolIdentity !== undefined && poolQuotaHistoryIdentity(accountId) === proof.poolIdentity;
+}
+const poolShortWindowEvidence = new WeakMap<StoredAccountQuota, PoolShortWindowEvidence>();
+const mainShortWindowEvidence = new WeakMap<StoredAccountQuota, { generation: number; observedAt: number }>();
+/** When a pool WHAM read last left the topology unknown. Header usage updates must not hide that a read is due. */
+const poolTopologyUnknownAt = new WeakMap<StoredAccountQuota, number>();
 const quotaHistory = new CodexQuotaHistory();
 let lastReconciledGeneration = 0;
 let liveAccountIds = new Set<string>();
 
 function mayCommitAccountQuota(accountId: string, writerGeneration: number): boolean {
-  return writerGeneration >= lastReconciledGeneration || liveAccountIds.has(accountId);
+  return generationWriterMayCommit(writerGeneration, lastReconciledGeneration, () => liveAccountIds.has(accountId));
 }
 
 // Valid upstream percentages are normalized to 0..100. Keep "unknown" outside that domain so an
@@ -123,21 +135,8 @@ export function isCodexQuotaExhausted(
     && value >= CODEX_EXHAUSTED_USAGE_PERCENT);
 }
 
-/**
- * Which usage window a plan reports in. This is the SINGLE rule shared by quota
- * parsing, exhaustion, and recovery — they must not diverge.
- *
- * An allowlist of "known" plans was tried here and was wrong: the upstream model
- * snapshot alone carries 21 distinct plan strings (`edu_plus`, `finserv`, `k12`,
- * `quorum`, `self_serve_business_usage_based`, ...), and `CodexAccount.plan` is an
- * unrestricted string, so any list is a list of the plans someone remembered.
- * Twelve real plans would have been refused recovery and stayed cooled forever —
- * the very defect this unit exists to fix, reintroduced as a typo-shaped hole.
- *
- * The honest rule is the parser's own: Go and Free report a 30-day window,
- * everything else (including an absent plan) reports weekly. Recovery reads the
- * window the parser actually wrote rather than second-guessing it.
- */
+// Which usage window a plan reports in. This is the SINGLE rule shared by quota parsing, exhaustion,
+// and recovery — they must not diverge.
 export function codexQuotaWindowForPlan(plan?: unknown): "monthly" | "weekly" {
   return isThirtyDayOnlyCodexPlan(plan) ? "monthly" : "weekly";
 }
@@ -212,8 +211,21 @@ function normalizeResetAt(value: unknown): number | undefined {
     : typeof value === "string" && value.trim() !== ""
       ? Number(value)
       : undefined;
-  if (typeof numeric !== "number" || !Number.isFinite(numeric) || numeric < 0) return undefined;
-  return numeric;
+  return validResetAtToMs(numeric) === undefined ? undefined : numeric;
+}
+
+const RESET_AT_FIELDS = ["weeklyResetAt", "monthlyResetAt", "shortResetAt"] as const;
+
+/** Preserve a quota reading while treating unrepresentable reset clocks as unknown. */
+function withoutInvalidResetTimes<T extends Omit<StoredAccountQuota, "updatedAt"> | StoredAccountQuota | null>(quota: T): T {
+  if (!quota) return quota;
+  let sanitized: Omit<StoredAccountQuota, "updatedAt"> | StoredAccountQuota = quota;
+  for (const field of RESET_AT_FIELDS) {
+    if (quota[field] === undefined || validResetAtToMs(quota[field]) !== undefined) continue;
+    if (sanitized === quota) sanitized = { ...quota };
+    delete sanitized[field];
+  }
+  return sanitized as T;
 }
 
 function hasKnownQuotaValue(quota: Omit<StoredAccountQuota, "updatedAt">): boolean {
@@ -287,24 +299,6 @@ function shortResetHasElapsed(resetAt: number | undefined, now: number): boolean
   return resetAtToMs(resetAt) <= now;
 }
 
-/**
- * Whether the account's reset tickets went DOWN, which means one was just redeemed.
- *
- * A manual reset zeroes the current window's usage without ending it: the deadline moves further
- * out, but the account keeps spending in what is effectively a fresh window. The percentage we
- * cached before the redemption measures the window that was thrown away, so it must not be
- * carried into the reset one — the user has, by definition, just bought themselves an empty
- * window, and reporting the old 98% keeps them locked out of the quota they paid to recover.
- *
- * Only a DECREASE counts. Upstream periodically grants new tickets (`available_count` rising),
- * which says nothing about current usage and must never invalidate a reading.
- *
- * This is the one signal that catches a redemption made outside this process — in the ChatGPT web
- * UI, or on another machine. The header stream carries no reset-ticket field at all, so it can
- * only ever be learned from the `/wham/usage` payload, and the hard lock delays that probe by
- * minutes-to-an-hour. Keeping the judgement data-driven and here means the moment any observation
- * does carry the new count, the stale percentage is retired instead of replayed.
- */
 function resetTicketWasRedeemed(
   incoming: Omit<StoredAccountQuota, "updatedAt">,
   existing: StoredAccountQuota | undefined,
@@ -316,38 +310,9 @@ function resetTicketWasRedeemed(
   return nextCount < previousCount;
 }
 
-/**
- * Whether the stored weekly reading belongs to a window that is demonstrably over.
- *
- * This is the weekly counterpart of `shortResetHasElapsed`. The short (5h) branch has always
- * expired a carried tuple whose reset had passed; the weekly branch never did, so a stale
- * weekly percentage could outlive its own deadline indefinitely as long as observations omitted
- * the weekly header. Either of these retires the reading (an observation that carries the weekly
- * window itself, including a later deadline, already replaces the tuple before this is consulted):
- *
- * 1. The stored deadline has already elapsed. Usage only accumulates inside an open window, so a
- *    percentage pinned to a closed one is history, not current state. This is exactly the rule
- *    `shortResetHasElapsed` applies to the 5h tuple and it is what lets a stuck account re-measure.
- * 2. A reset ticket was redeemed (`resetTicketWasRedeemed`) — the window's usage was zeroed on
- *    purpose, so the pre-redemption percentage describes a window nobody is spending in any more.
- *
- * Why this matters beyond a cosmetic bar: this display/rotation snapshot feeds quota exhaustion and
- * the pool rotation score. A percentage that can never expire keeps a recovered account excluded and
- * its card at "usage limit reached" while upstream shows a nearly-empty window. The main-account hard
- * lock is unaffected: it reads the separate policy snapshot, which these signals never touch.
- *
- * Policy callers must NOT use these signals. The hard lock's contract is that only an explicit
- * observation that replaces a blocking reading may release it — "a predicted reset is not
- * recovery evidence". There, a clock elapsing, an advanced deadline, and a redeemed ticket are
- * all non-events; the arriving low percentage is what releases it.
- *
- * Observed live, twice:
- * - Upstream had rolled the window over while every response carried only credits headers, so the
- *   old 98% was replayed for ~20h against a true 4%.
- * - The user then redeemed a reset ticket in the web UI. Upstream reported 0% used with a deadline
- *   4.84 days further out, but the cache still said 98%, so the hard lock kept refusing to send.
- * Both times only manual cache surgery recovered the account.
- */
+// The short (5h) branch has always expired a carried tuple whose reset had passed; the weekly branch
+// never did, so a stale weekly percentage could outlive its own deadline indefinitely as long as
+// observations omitted the weekly header.
 function weeklyWindowRolledOver(
   incoming: Omit<StoredAccountQuota, "updatedAt">,
   existing: StoredAccountQuota | undefined,
@@ -394,6 +359,7 @@ function snapshotHasCredits(quota: Omit<StoredAccountQuota, "updatedAt">): boole
  * Publish parsed display quota and separately validated policy evidence after writer checks.
  * A null policy observation retains only the matching main identity's previous evidence;
  * transient replacement markers are consumed during merging and never enter stored snapshots.
+ * Returns whether a writer-validated WHAM topology contradiction was accepted, even without quota.
  */
 export function setAccountQuotaFromParsed(
   accountId: string,
@@ -409,13 +375,48 @@ export function setAccountQuotaFromParsed(
   decisionObservationPartial = true,
   // Advisory publication is explicit opt-in evidence: display or policy data never becomes it by default.
   decisionRaw: Omit<StoredAccountQuota, "updatedAt"> | null = null,
-): void {
-  quota = withoutRetiredCodexQuota(quota);
-  policyQuota = withoutRetiredCodexQuota(policyQuota);
-  if (!quota || (!snapshotHasUsage(quota) && !snapshotHasCredits(quota))) return;
-  if (!mayCommitAccountQuota(accountId, writerGeneration)) return;
+  // Topology can contradict short-only proof even when no percentage is readable.
+  wham?: { data: WhamUsageResponse; poolWriter?: PoolQuotaWriter; dispatchSequence?: number },
+): boolean {
+  const shortOnlyObservation = policyQuota && shortOnlyTopology.get(policyQuota);
+  if (!mayCommitAccountQuota(accountId, writerGeneration)) return false;
   const isMain = accountId === MAIN_CODEX_ACCOUNT_ID;
-  if (isMain && mainWriter && !isMainQuotaWriterLive(mainWriter)) return;
+  if (isMain && mainWriter && !isMainQuotaWriterLive(mainWriter)) return false;
+  const topologyWriter = wham?.poolWriter ?? historyEvidence?.writer;
+  const mayRevokeTopology = isMain ? mainWriter !== undefined
+    : topologyWriter ? topologyWriter.accountId === accountId && isPoolQuotaWriterLive(topologyWriter) : !poolRequest;
+  const acceptedTopology = !!wham && mayRevokeTopology && whamContradictsShortOnly(wham.data);
+  if (acceptedTopology) {
+    shortOnlyProofs.delete(accountId);
+    const sequence = wham.dispatchSequence;
+    if (sequence !== undefined && sequence > (shortOnlyRevokedAtSequence.get(accountId) ?? -1)) {
+      shortOnlyRevokedAtSequence.set(accountId, sequence);
+    }
+  }
+  const revokedSequence = shortOnlyRevokedAtSequence.get(accountId);
+  const predatesRevocation = wham?.dispatchSequence !== undefined && revokedSequence !== undefined
+    && wham.dispatchSequence < revokedSequence;
+  quota = withoutInvalidResetTimes(withoutRetiredCodexQuota(quota));
+  policyQuota = withoutInvalidResetTimes(withoutRetiredCodexQuota(policyQuota));
+  if (!quota || (!snapshotHasUsage(quota) && !snapshotHasCredits(quota))) {
+    // A complete WHAM read with no usable figures still supersedes absence proof.
+    // Keep the last usable usage without retaining its topology assertion.
+    if (wham && mayRevokeTopology) {
+      hydrateAccountQuotasFromDisk();
+      const previous = accountQuota.get(accountId);
+      if (previous?.shortWindowAbsent === true) {
+        const { shortWindowAbsent: _absent, ...retained } = previous;
+        const unproven = stampCodexQuotaUsageObservation(retained, {}, previous);
+        accountQuota.set(accountId, unproven);
+        if (!isMain) poolTopologyUnknownAt.set(unproven, Date.now());
+        schedulePersistAccountQuotas();
+      } else if (previous && poolTopologyUnknownAt.has(previous)) {
+        poolTopologyUnknownAt.set(previous, Date.now());
+        schedulePersistAccountQuotas();
+      }
+    }
+    return acceptedTopology;
+  }
   hydrateAccountQuotasFromDisk();
   const legacyExisting = accountQuota.get(accountId);
   const updatedAt = Date.now();
@@ -426,6 +427,7 @@ export function setAccountQuotaFromParsed(
     publishCodexDecisionQuota(accountId, historyEvidence.writer.credentialGeneration, historyEvidence.raw, historyEvidence.observedAt, "codex", historyEvidence.source === "response-header");
     quotaHistory.append(historyEvidence.writer, { observedAt: historyEvidence.observedAt, source: historyEvidence.source,
       credentialGeneration: historyEvidence.writer.credentialGeneration, windows: historyWindows(historyEvidence.raw),
+      ...(historyEvidence.source === "wham" && policyQuota?.shortWindowAbsent === true ? { shortWindowAbsent: true as const } : {}),
     }, updatedAt);
   }
   // Rotation shares validated main-window retirement, but never inherits policy-only
@@ -439,10 +441,48 @@ export function setAccountQuotaFromParsed(
   // Monthly-window absence (#8067) comes from the same complete topology and needs the same proof.
   const displayQuota: MainPolicyQuotaObservation = {
     ...quota,
-    ...(mayRetireShort && policyQuota?.shortWindowAbsent === true ? { shortWindowAbsent: true as const } : {}),
+    shortWindowAbsent: mayRetireShort ? policyQuota?.shortWindowAbsent : undefined,
     ...(mayRetireShort && policyQuota?.monthlyWindowAbsent === true ? { monthlyWindowAbsent: true as const } : {}),
   };
   const next = mergeAccountQuota(displayQuota, legacyExisting, updatedAt);
+  // Contradictory topology revokes proof even when long-window usage could not be parsed.
+  const proof = shortOnlyProofs.get(accountId);
+  if (snapshotHasWeekly(next) || snapshotHasMonthly(next) || snapshotHasCustom(next)
+    || (shortOnlyObservation === false && (isMain || mayRevokeTopology))) {
+    shortOnlyProofs.delete(accountId);
+  } else if (mayRetireShort && shortOnlyObservation === true && !predatesRevocation) {
+    shortOnlyProofs.set(accountId, { observedAt: updatedAt,
+      ...(isMain ? { mainWriter } : { poolIdentity: historyEvidence?.writer.historyIdentity ?? poolQuotaHistoryIdentity(accountId) }),
+    });
+  } else if (proof && !shortOnlyProofIsLive(accountId, proof)) shortOnlyProofs.delete(accountId);
+  if (!isMain && next.shortWindowAbsent === true) {
+    const identity = historyEvidence?.writer.historyIdentity ?? poolQuotaHistoryIdentity(accountId);
+    if (identity !== undefined) poolShortWindowEvidence.set(next, { identity, observedAt: historyEvidence?.observedAt ?? updatedAt });
+  } else if (!isMain && legacyExisting && historyEvidence?.source === "response-header" && livePoolEvidence && !snapshotHasShort(quota)) {
+    // A header can update usage without saying anything about absent windows. Keep the original
+    // WHAM evidence clock, and never feed this carried display flag back into tuple retirement.
+    const evidence = poolShortWindowEvidence.get(legacyExisting);
+    if (evidence?.identity === historyEvidence.writer.historyIdentity) {
+      next.shortWindowAbsent = true;
+      poolShortWindowEvidence.set(next, evidence);
+    }
+  }
+  // Only a WHAM read that reports a window settles an owed topology read. A credits-only one
+  // restarts its clock, like an empty one. Headers keep it.
+  const topologyUnknownAt = legacyExisting && poolTopologyUnknownAt.get(legacyExisting);
+  const whamRead = wham !== undefined && mayRevokeTopology;
+  if (topologyUnknownAt !== undefined && !(whamRead && snapshotHasUsage(quota))) {
+    poolTopologyUnknownAt.set(next, whamRead ? updatedAt : topologyUnknownAt);
+  }
+  if (isMain && mainWriter) {
+    if (wham && next.shortWindowAbsent === true) {
+      mainShortWindowEvidence.set(next, { generation: getMainQuotaCredentialGeneration(), observedAt: updatedAt });
+    } else if (!wham && legacyExisting && !snapshotHasShort(quota) && hasCurrentMainShortWindowAbsence()) {
+      // Same rule as the pool branch above: a partial header keeps the original WHAM evidence clock.
+      next.shortWindowAbsent = true;
+      mainShortWindowEvidence.set(next, mainShortWindowEvidence.get(legacyExisting)!);
+    }
+  }
   accountQuota.set(accountId, next);
   if (isMain) {
     if (mainWriter && policyQuota && snapshotHasUsage(policyQuota)) {
@@ -484,6 +524,7 @@ export function setAccountQuotaFromParsed(
     if (!isMain && policyQuota && livePoolEvidence) observeCodexLowQuota(accountId, policyQuota);
     notifyCodexQuotaSnapshot(accountId, next);
   }
+  return acceptedTopology;
 }
 
 /**
@@ -497,8 +538,8 @@ function mergeAccountQuota(
   updatedAt: number,
   policyEvidence = false,
 ): StoredAccountQuota {
-  quota = withoutRetiredCodexQuota(quota) ?? {};
-  existing = withoutRetiredCodexQuota(existing ?? null) ?? undefined;
+  quota = withoutInvalidResetTimes(withoutRetiredCodexQuota(quota)) ?? {};
+  existing = withoutInvalidResetTimes(withoutRetiredCodexQuota(existing ?? null)) ?? undefined;
   const next: StoredAccountQuota = { updatedAt };
   const creditsOnly = snapshotHasCredits(quota) && !snapshotHasUsage(quota);
   // An explicit empty/invalid credits summary retracts the old balance. Partial headers
@@ -535,13 +576,6 @@ function mergeAccountQuota(
   // A reset-only weekly observation is not a lower reading. Policy mode keeps a blocking weekly
   // tuple whole, exactly like preserveKnownShort; a governing monthly-primary observation still
   // replaces it, so that release path does not depend on this guard.
-  //
-  // This guard is deliberately NOT relaxed for a rolled-over or advanced window. Policy evidence
-  // is the hard lock's only input, and "a predicted reset is not recovery evidence" is a pinned
-  // contract: `main-account-hard-lock-policy` asserts that advancing `weeklyResetAt` from now+60s
-  // to now+120s alone must NOT clear a retained 99. Releasing the lock has to stay a deliberate,
-  // explicitly-observed decision, so the policy path is left exactly as upstream wrote it. The
-  // display path below is where a dead reading is allowed to expire.
   const preserveKnownWeekly = policyEvidence
     && quota.weeklyPercent === undefined
     && quota.monthlyIsPrimaryWindow !== true
@@ -608,6 +642,8 @@ function mergeAccountQuota(
     // and carrying it republishes updatedAt, which is exactly what kept a Spark-polluted Pro
     // row alive past the six-hour disk TTL that #4122 expected to expire it.
     assignCarriedShort(next, existing, updatedAt, policyEvidence);
+  } else if (!policyEvidence) {
+    next.shortWindowAbsent = true;
   }
 
   if (snapshotHasCustom(quota)) next.customWindows = quota.customWindows;
@@ -621,38 +657,7 @@ function mergeAccountQuota(
   return stampCodexQuotaUsageObservation(next, quota, existing);
 }
 
-/**
- * Hand a committed snapshot to the optional quota-reset observer.
- *
- * Lazy import on purpose. This file is statically reachable from
- * src/server/responses/core.ts (via codex/auth-context.ts), and
- * applyAccountQuotaFromUpstreamHeaders runs it once per pooled response. A static import
- * would load the observer, its config resolution, and its sink registry into every install,
- * including installs that never enable the feature — the same failure mode
- * tests/core-lab-boundary.test.ts exists to prevent for src/lab/.
- *
- * The previous snapshot is deliberately NOT passed. The observer keeps its own persisted
- * baseline (see swapLastObservedWindows), so every committed write must reach it — including
- * the first one, which is what establishes that baseline. An earlier version of this
- * function skipped the call when the in-map `existing` was undefined; that left the observer
- * with no baseline to compare against, so the write AFTER a rollover was silently treated as
- * the first observation and no reset ever fired.
- *
- * The snapshot is COPIED synchronously, before the import resolves. `next` is the live map
- * value and the next write mutates it, so an observation that read it after awaiting could
- * see a later snapshot than the one it was called for.
- *
- * Observations are SERIALIZED through a module-level promise chain, because the baseline
- * swap must happen in call order. An earlier version awaited two imports and then swapped,
- * and Bun does not resolve concurrent import() calls in call order: a burst of 21
- * rising-usage writes (10% -> 90%, no reset at all) arrived reordered and fired a false
- * "surprise" reset on every run. Worse, the false event CLAIMED the durable idempotence
- * key, so the genuine reset on that window was then permanently suppressed.
- *
- * `pendingObservation` is reassigned SYNCHRONOUSLY here, so each link is queued in call
- * order and only starts once the previous one has committed its baseline. A FIFO queue
- * entered after the await would not have fixed it — the enqueue itself would race.
- */
+/** Hand a committed snapshot to the optional quota-reset observer. */
 let pendingObservation: Promise<void> = Promise.resolve();
 
 function notifyCodexQuotaSnapshot(accountId: string, next: StoredAccountQuota): void {
@@ -702,7 +707,6 @@ export function withoutRetiredCodexQuota<T extends Omit<StoredAccountQuota, "upd
   return snapshotHasUsage(next) || snapshotHasCredits(next) ? next as T : null;
 }
 
-/** Parse `x-codex-*` rate-limit headers into a quota observation, binding the raw reset values so decision evidence can keep invalid resets distinct from the display fields. */
 export function parseUpstreamQuotaHeaders(headers: Headers, options?: { modelId?: string }): Omit<StoredAccountQuota, "updatedAt"> | null {
   if (isRetiredCodexSparkModel(options?.modelId)) return null;
   const primaryRaw = headers.get("x-codex-primary-used-percent");
@@ -777,6 +781,69 @@ export function parseUpstreamQuotaHeaders(headers: Headers, options?: { modelId?
   return hasKnownQuotaValue(quota) ? quota : null;
 }
 
+type ResetEvidenceItem = { period?: "short" | "weekly" | "monthly"; resetAt: number };
+
+/**
+ * Attribute resets to the main account's governing windows by DECLARED window duration, never by
+ * which usage percentages happened to be present: a reset-only observation still says which window
+ * instance is current. Monthly governs only when no short or weekly window is present, matching the
+ * lock's own topology. A reset whose window declares no duration stays unclassified.
+ */
+function toResetEvidence(items: readonly ResetEvidenceItem[]): MainHardLockResetEvidence[] {
+  const monthlyGoverns = !items.some(item => item.period === "short" || item.period === "weekly");
+  return items.flatMap((item): MainHardLockResetEvidence[] => {
+    if (item.period === undefined) return [{ resetAt: item.resetAt }];
+    if (item.period === "monthly") return monthlyGoverns ? [{ kind: "long", resetAt: item.resetAt }] : [];
+    return [{ kind: item.period === "short" ? "short" : "long", resetAt: item.resetAt }];
+  });
+}
+
+/** Per-window reset evidence from a WHAM usage payload, including the Business group spend limit. */
+export function mainPolicyResetEvidenceFromWham(data: WhamUsageResponse): MainHardLockResetEvidence[] {
+  const items: ResetEvidenceItem[] = [];
+  for (const window of [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window]) {
+    if (!window || typeof window !== "object") continue;
+    const resetAt = normalizeResetAt(window.reset_at);
+    if (resetAt === undefined) continue;
+    const period = isExplicitShortWindow(window) ? "short" as const
+      : isExplicitMonthlyWindow(window) ? "monthly" as const
+        : isExplicitLongWindow(window) ? "weekly" as const : undefined;
+    items.push(period ? { period, resetAt } : { resetAt });
+  }
+  const group = extractGroupBasedSpendControlLimit(data);
+  const groupResetAt = group ? normalizeResetAt(group.reset_at) : undefined;
+  if (groupResetAt !== undefined) items.push({ period: "monthly", resetAt: groupResetAt });
+  return toResetEvidence(items);
+}
+
+/** Per-window reset evidence from `x-codex-*` headers; the tertiary window is monthly by the header contract. */
+export function mainPolicyResetEvidenceFromHeaders(headers: Headers): MainHardLockResetEvidence[] {
+  const items: ResetEvidenceItem[] = [];
+  const add = (resetName: string, minutesName: string | undefined) => {
+    const resetAt = normalizeResetAt(headers.get(resetName));
+    if (resetAt === undefined) return;
+    if (minutesName === undefined) { items.push({ period: "monthly", resetAt }); return; }
+    const raw = headers.get(minutesName);
+    const minutes = windowMinutes_(raw);
+    const period = isExplicitShortWindowMinutes(raw) ? "short" as const
+      : isExplicitMonthlyWindowMinutes(raw) ? "monthly" as const
+        : minutes !== undefined && minutes >= WEEKLY_WINDOW_MIN_MINUTES ? "weekly" as const : undefined;
+    items.push(period ? { period, resetAt } : { resetAt });
+  };
+  add("x-codex-primary-reset-at", "x-codex-primary-window-minutes");
+  add("x-codex-secondary-reset-at", "x-codex-secondary-window-minutes");
+  add("x-codex-tertiary-reset-at", undefined);
+  return toResetEvidence(items);
+}
+
+export function observeMainPolicyResetEvidence(
+  evidence: readonly MainHardLockResetEvidence[], writer: MainQuotaWriter | undefined, writerGeneration = captureConfigGeneration(),
+): void {
+  if (!writer || evidence.length === 0) return;
+  if (!mayCommitAccountQuota(MAIN_CODEX_ACCOUNT_ID, writerGeneration) || !isMainQuotaWriterLive(writer)) return;
+  observeMainHardLockOverrideReading(writer.identityKey, evidence, Date.now());
+}
+
 /** Apply upstream rate-limit headers for an account: publish display and policy quota and, only for a valid observation, the advisory decision evidence. */
 export function applyAccountQuotaFromUpstreamHeaders(
   accountId: string,
@@ -785,6 +852,7 @@ export function applyAccountQuotaFromUpstreamHeaders(
   mainWriter?: MainQuotaWriter,
   options?: { modelId?: string; poolWriter?: PoolQuotaWriter; poolResponse?: boolean },
 ): void {
+  if (accountId === MAIN_CODEX_ACCOUNT_ID) observeMainPolicyResetEvidence(mainPolicyResetEvidenceFromHeaders(headers), mainWriter, writerGeneration);
   const quota = parseUpstreamQuotaHeaders(headers, options);
   if (!quota) return;
   const policyQuota = [
@@ -844,10 +912,12 @@ export function updateAccountQuota(
   if (nextWeekly !== undefined) {
     quota.weeklyPercent = nextWeekly;
     if (nextWeeklyResetAt !== undefined) quota.weeklyResetAt = nextWeeklyResetAt;
+    else if (weeklyResetAt !== undefined) delete quota.weeklyResetAt;
   }
   if (nextMonthly !== undefined) {
     quota.monthlyPercent = nextMonthly;
     if (nextMonthlyResetAt !== undefined) quota.monthlyResetAt = nextMonthlyResetAt;
+    else if (monthlyResetAt !== undefined) delete quota.monthlyResetAt;
     // A caller-supplied monthly value arrives without window provenance, so it REPLACES the
     // proven reading and must not inherit its flag — otherwise an unproven number would be
     // treated as governing evidence.
@@ -886,9 +956,11 @@ function readMainPolicyQuota(value: unknown): MainPolicyQuota | null {
       quota[field] = number;
     }
   }
-  for (const field of [
-    "weeklyResetAt", "monthlyResetAt", "shortResetAt", "shortObservedAt", "shortWindowSeconds", "resetCredits",
-  ] as const) {
+  for (const field of RESET_AT_FIELDS) {
+    const number = raw[field];
+    if (typeof number === "number" && validResetAtToMs(number) !== undefined) quota[field] = number;
+  }
+  for (const field of ["shortObservedAt", "shortWindowSeconds", "resetCredits"] as const) {
     const number = raw[field];
     if (typeof number === "number" && Number.isFinite(number) && number >= 0) quota[field] = number;
   }
@@ -930,8 +1002,18 @@ function hydrateAccountQuotasFromDisk(): void {
     for (const [accountId, quota] of Object.entries(parsed.quotas)) {
       if (!quota || typeof quota !== "object" || typeof quota.updatedAt !== "number") continue;
       if (now - quota.updatedAt > QUOTA_DISK_MAX_AGE_MS) continue;
-      const retained = withoutRetiredCodexQuota(quota);
+      const retained = withoutInvalidResetTimes(withoutRetiredCodexQuota(quota));
       if (!retained) continue;
+      const evidence = parsed.poolShortWindowEvidence?.[accountId];
+      if (retained.shortWindowAbsent === true && typeof evidence?.identity === "string" && Number.isFinite(evidence.observedAt)) {
+        poolShortWindowEvidence.set(retained, evidence);
+      }
+      const topologyDebts = parsed.poolTopologyUnknownAt;
+      // A time that cannot be right, such as one after a clock correction, means due now.
+      if (topologyDebts && Object.hasOwn(topologyDebts, accountId)) {
+        const unknownAt: unknown = topologyDebts[accountId];
+        poolTopologyUnknownAt.set(retained, typeof unknownAt === "number" && unknownAt >= 0 && unknownAt <= now ? unknownAt : 0);
+      }
       if (!accountQuota.has(accountId)) accountQuota.set(accountId, retained);
     }
   } catch {
@@ -955,12 +1037,20 @@ function schedulePersistAccountQuotas(): void {
     persistWrite = withConfigDirHardeningSettled(dir, () => {
       if (generation !== persistGeneration) return;
       const quotas: Record<string, StoredAccountQuota> = {};
+      const shortEvidence: Record<string, PoolShortWindowEvidence> = {};
+      const topologyUnknownAt: Record<string, number> = {};
       for (const [accountId, quota] of accountQuota.entries()) {
         quotas[accountId] = quota;
+        const evidence = poolShortWindowEvidence.get(quota);
+        if (evidence !== undefined) shortEvidence[accountId] = evidence;
+        const unknownAt = poolTopologyUnknownAt.get(quota);
+        if (unknownAt !== undefined) topologyUnknownAt[accountId] = unknownAt;
       }
       const body: QuotaDiskFile = {
         version: 1,
         quotas,
+        ...(Object.keys(shortEvidence).length > 0 ? { poolShortWindowEvidence: shortEvidence } : {}),
+        ...(Object.keys(topologyUnknownAt).length > 0 ? { poolTopologyUnknownAt: topologyUnknownAt } : {}),
         ...(mainPolicyQuota ? { mainPolicyQuota } : {}),
         history: quotaHistory.serialize(),
       };
@@ -973,7 +1063,47 @@ function schedulePersistAccountQuotas(): void {
 
 export function getAccountQuota(accountId: string): StoredAccountQuota | null {
   hydrateAccountQuotasFromDisk();
-  return accountQuota.get(accountId) ?? null;
+  const quota = accountQuota.get(accountId);
+  if (!quota) return null;
+  const proof = shortOnlyProofs.get(accountId);
+  if (proof && shortOnlyProofIsLive(accountId, proof)) {
+    return carryCodexQuotaUsageObservation({ ...quota, shortOnlyObservedAt: proof.observedAt }, quota);
+  }
+  // A persisted snapshot alone cannot establish the current credential identity.
+  return quota.shortOnlyObservedAt === undefined ? quota
+    : carryCodexQuotaUsageObservation({ ...quota, shortOnlyObservedAt: undefined }, quota);
+}
+
+/** Main absence requires a WHAM observation in this process under the current credential. */
+export function hasCurrentMainShortWindowAbsence(): boolean {
+  hydrateAccountQuotasFromDisk();
+  const quota = accountQuota.get(MAIN_CODEX_ACCOUNT_ID);
+  const evidence = quota && mainShortWindowEvidence.get(quota);
+  return !!evidence && quota.shortWindowAbsent === true
+    && evidence.generation === getMainQuotaCredentialGeneration() && isCurrentCapacityEvidence(evidence.observedAt);
+}
+
+function isCurrentCapacityEvidence(observedAt: number): boolean {
+  const age = Date.now() - observedAt;
+  return age >= 0 && age <= CODEX_CAPACITY_MAX_QUOTA_AGE_MS;
+}
+
+function poolShortWindowObservedAt(quota: StoredAccountQuota, record: CodexAccountCredentialRecord | null): number | undefined {
+  const evidence = poolShortWindowEvidence.get(quota);
+  return quota.shortWindowAbsent === true && evidence && evidence.identity === poolQuotaHistoryIdentityOf(record)
+    ? evidence.observedAt
+    : undefined;
+}
+
+export function hasCurrentPoolShortWindowAbsence(quota: StoredAccountQuota, record: CodexAccountCredentialRecord | null): boolean {
+  const observedAt = poolShortWindowObservedAt(quota, record);
+  return observedAt !== undefined && isCurrentCapacityEvidence(observedAt);
+}
+
+/** Partial headers can renew usage, but cannot postpone the next topology read. */
+export function poolQuotaRefreshObservedAt(quota: StoredAccountQuota, record: CodexAccountCredentialRecord | null): number {
+  const observedAt = poolShortWindowObservedAt(quota, record) ?? poolTopologyUnknownAt.get(quota);
+  return observedAt === undefined ? quota.updatedAt : Math.min(quota.updatedAt, observedAt);
 }
 
 /** No physical-auth reads; unrelated legacy quota consumers cannot mutate this evidence. */
@@ -1003,6 +1133,14 @@ export function getMainPolicyUsageObservedAt(): number | undefined {
   return oldest;
 }
 
+/** When the current main identity's policy reading last measured one window, if it ever did. */
+export function getMainPolicyWindowObservedAt(period: "short" | "weekly" | "monthly"): number | undefined {
+  hydrateAccountQuotasFromDisk();
+  if (!mainPolicyQuota || mainPolicyQuota.identityKey !== getObservedMainQuotaIdentityKey()) return undefined;
+  if (mainPolicyUsageObservation?.identityKey !== mainPolicyQuota.identityKey) return undefined;
+  return mainPolicyUsageObservation.at[(period + "Percent") as PolicyUsageWindow];
+}
+
 /** An owned identity observation may retire legacy main quota only when its retained policy tag proves replacement. */
 export function discardMismatchedMainQuota(): void {
   hydrateAccountQuotasFromDisk();
@@ -1017,14 +1155,7 @@ export function listAccountQuotas(): IterableIterator<[string, StoredAccountQuot
   return accountQuota.entries();
 }
 
-/**
- * Tell the observer to drop the baseline for a row that was deliberately cleared.
- *
- * Queued on the same chain as observations so it cannot overtake an in-flight one and be
- * immediately re-established by it. Without this, reauth of a used account left the observer
- * holding the pre-clear percentages and the first fresh write fired a false surprise reset
- * (measured 91% -> 0%).
- */
+/** Tell the observer to drop the baseline for a row that was deliberately cleared. */
 function forgetCodexQuotaBaseline(accountId?: string): void {
   pendingObservation = pendingObservation
     .then(async () => {
@@ -1039,7 +1170,6 @@ function forgetCodexQuotaBaseline(accountId?: string): void {
     });
 }
 
-/** Clear stored quota, advisory decision evidence and history for one account, or for all accounts when no id is given. */
 export function clearAccountQuota(accountId?: string): void {
   clearDecisionAccountQuotas("codex", accountId);
   if (!accountId || accountId === MAIN_CODEX_ACCOUNT_ID) clearDecisionAccountQuotas("codex-main");
@@ -1049,12 +1179,15 @@ export function clearAccountQuota(accountId?: string): void {
   if (accountId) {
     hydrateAccountQuotasFromDisk();
     accountQuota.delete(accountId);
+    shortOnlyProofs.delete(accountId);
     if (accountId === MAIN_CODEX_ACCOUNT_ID) { mainPolicyQuota = null; mainPolicyUsageObservation = undefined; }
     schedulePersistAccountQuotas();
     forgetCodexQuotaBaseline(accountId);
     return;
   }
   accountQuota.clear();
+  shortOnlyProofs.clear();
+  shortOnlyRevokedAtSequence.clear();
   forgetCodexQuotaBaseline();
   { mainPolicyQuota = null; mainPolicyUsageObservation = undefined; }
   diskHydrated = false;
@@ -1073,12 +1206,13 @@ export function clearAccountQuota(accountId?: string): void {
 }
 
 export function reconcileCodexQuotaAccounts(context: GenerationContext): number {
-  if (context.generation <= lastReconciledGeneration) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   hydrateAccountQuotasFromDisk();
   let removed = quotaHistory.reconcile(context.codexAccountIds);
   for (const accountId of accountQuota.keys()) {
     if (context.codexAccountIds.has(accountId)) continue;
     accountQuota.delete(accountId);
+    shortOnlyProofs.delete(accountId);
     removed += 1;
   }
   liveAccountIds = new Set(context.codexAccountIds);
@@ -1101,12 +1235,6 @@ function filterMainPolicyMonthlyQuota(
   return hasKnownQuotaValue(filtered) || snapshotHasCredits(filtered) ? filtered : null;
 }
 
-/**
- * Parse ordinary main-policy usage, rejecting messages with invalid numeric window percentages.
- * A measured long primary, or explicitly absent primary with measured weekly secondary,
- * proves replacement with long/null topology; an allowed two-window response may omit tertiary.
- * Null supplies no usable evidence.
- */
 export function parseMainPolicyUsageQuota(data: WhamUsageResponse): MainPolicyQuotaObservation | null {
   const individualLimit = extractGroupBasedSpendControlLimit(data);
   const windows = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
@@ -1114,13 +1242,16 @@ export function parseMainPolicyUsageQuota(data: WhamUsageResponse): MainPolicyQu
     || parseGroupUsagePercent(individualLimit?.used_percent) === null) return null;
   const quota = filterMainPolicyMonthlyQuota(parseUsageQuota(data), isThirtyDayOnlyCodexPlan(data.plan_type));
   // #8596: a complete, allowed main read retires a carried monthly tuple under the pool proof (#8067).
-  return quota ? withWhamMonthlyWindowAbsence(data, withWhamShortWindowAbsence(data, quota)) : null;
+  return quota ? withWhamLongWindowAbsence(data, withWhamMonthlyWindowAbsence(data, withWhamShortWindowAbsence(data, quota))) : null;
 }
 
 /** Derive absence from complete WHAM topology without changing the display quota. */
 export function withWhamShortWindowAbsence(
   data: WhamUsageResponse, quota: Omit<StoredAccountQuota, "updatedAt">,
 ): MainPolicyQuotaObservation {
+  if (!data.rate_limit && extractGroupBasedSpendControlLimit(data) && quota.monthlyIsPrimaryWindow === true
+    && typeof quota.monthlyPercent === "number" && Number.isFinite(quota.monthlyPercent)
+    && quota.monthlyPercent >= 0 && quota.monthlyPercent <= 100) return { ...quota, shortWindowAbsent: true };
   const [primary, secondary, tertiary] = [data.rate_limit?.primary_window, data.rate_limit?.secondary_window, data.rate_limit?.tertiary_window];
   // Primary and secondary must explicitly report their topology. WHAM also sends
   // two-window responses without tertiary; an explicit allowed verdict disambiguates those
@@ -1148,8 +1279,11 @@ export function poolWhamPolicyObservation(
   data: WhamUsageResponse, quota: Omit<StoredAccountQuota, "updatedAt"> | null,
 ): MainPolicyQuotaObservation | null {
   if (!quota || !isValidWhamHistoryObservation(data)) return null;
-  if (data.rate_limit?.allowed === false || hasMalformedWhamReading(data)) return quota;
-  return withWhamMonthlyWindowAbsence(data, withWhamShortWindowAbsence(data, quota));
+  if (data.rate_limit?.allowed === false || hasMalformedWhamReading(data)) {
+    shortOnlyTopology.set(quota, false);
+    return quota;
+  }
+  return withWhamLongWindowAbsence(data, withWhamMonthlyWindowAbsence(data, withWhamShortWindowAbsence(data, quota)));
 }
 
 /** Retirement releases a block, so a present reading that does not parse is not "unknown". */
@@ -1185,6 +1319,28 @@ function withWhamMonthlyWindowAbsence(
     : observation;
 }
 
+function withWhamLongWindowAbsence(data: WhamUsageResponse, quota: MainPolicyQuotaObservation): MainPolicyQuotaObservation {
+  const rate = data.rate_limit;
+  const additional = data.additional_rate_limits;
+  if (rate?.allowed === true && isExplicitShortWindow(rate.primary_window)
+    && normalizeUsagePercent(rate.primary_window?.used_percent) !== undefined
+    && rate.secondary_window === null && rate.tertiary_window === null
+    && (additional === undefined || (Array.isArray(additional) && additional.length === 0))) {
+    shortOnlyTopology.set(quota, true);
+    return quota;
+  }
+  if (whamContradictsShortOnly(data)) shortOnlyTopology.set(quota, false);
+  return quota;
+}
+
+function whamContradictsShortOnly(data: WhamUsageResponse): boolean {
+  const rate = data.rate_limit;
+  const additional = data.additional_rate_limits;
+  return rate?.allowed === false || isExplicitLongWindow(rate?.primary_window)
+    || rate?.secondary_window != null || rate?.tertiary_window != null
+    || (additional !== undefined && (!Array.isArray(additional) || additional.length > 0));
+}
+
 function isMeasuredLongWindow(window: WhamUsageWindow | null | undefined): boolean {
   return isExplicitLongWindow(window) && normalizeUsagePercent(window?.used_percent) !== undefined;
 }
@@ -1200,9 +1356,9 @@ function spendControlAllowsCredits(control: unknown): boolean | undefined {
     && "reached" in control && control.reached === false;
 }
 
-/** Extract group-based individual spend limit for Business/Enterprise plans when rate_limit is absent. */
 function extractGroupBasedSpendControlLimit(data: WhamUsageResponse): Record<string, unknown> | null {
-  if (data.rate_limit || codexPlanKey(data.plan_type) !== "business") return null;
+  const plan = codexPlanKey(data.plan_type);
+  if (data.rate_limit || (plan !== "business" && plan !== "enterprise")) return null;
   const control = data.spend_control;
   if (!control || typeof control !== "object" || Array.isArray(control)) return null;
   const individualLimit = (control as Record<string, unknown>).individual_limit;
@@ -1211,7 +1367,6 @@ function extractGroupBasedSpendControlLimit(data: WhamUsageResponse): Record<str
   return limitRecord.source === "group_based_spend_controls" ? limitRecord : null;
 }
 
-/** Normalize WHAM credits for both the quota snapshot and the account DTO. */
 export function parseWhamCredits(data: WhamUsageResponse): CodexCredits | null | undefined {
   const credits = parseCodexCredits(data.credits);
   if (!credits || (credits.balance !== undefined && Number.isFinite(Number(credits.balance)))) return credits;
@@ -1230,6 +1385,11 @@ export function parseWhamCredits(data: WhamUsageResponse): CodexCredits | null |
  * separately. Return null when no usage window or credit observation/retraction is available.
  */
 export function parseUsageQuota(data: WhamUsageResponse): Omit<StoredAccountQuota, "updatedAt"> | null {
+  return parseObservedUsageQuota(data, Date.now());
+}
+
+/** A Team balance lookup can finish later than the WHAM windows it enriches. */
+export function parseObservedUsageQuota(data: WhamUsageResponse, windowObservedAt: number): Omit<StoredAccountQuota, "updatedAt"> | null {
   const resetCredits = typeof data.rate_limit_reset_credits?.available_count === "number"
     ? data.rate_limit_reset_credits.available_count
     : undefined;
@@ -1276,7 +1436,7 @@ export function parseUsageQuota(data: WhamUsageResponse): Omit<StoredAccountQuot
           short: undefined,
           weekly: undefined,
           monthly: individualLimit.reset_at,
-        }, Date.now());
+        }, windowObservedAt);
       }
       return hasKnownQuotaValue(quota) || snapshotHasCredits(quota) ? quota : null;
     }
@@ -1346,7 +1506,7 @@ export function parseUsageQuota(data: WhamUsageResponse): Omit<StoredAccountQuot
     short: primaryWindow?.reset_at,
     weekly: primaryIsMonthly || weeklyCandidatePercent === undefined ? secondaryWindow?.reset_at : primaryWindow?.reset_at,
     monthly: primaryIsMonthly && primaryPercent !== undefined ? primaryWindow?.reset_at : tertiaryWindow?.reset_at,
-  }, Date.now());
+  }, windowObservedAt);
   return hasKnownQuotaValue(quota) || snapshotHasCredits(quota) ? quota : null;
 }
 
@@ -1412,7 +1572,7 @@ function readQuotaCacheBounded(path: string): string {
 export function getAccountQuotaHistory(accountId: string, limit: number = QUOTA_HISTORY_LIMITS.perAccount) {
   hydrateAccountQuotasFromDisk();
   const result = quotaHistory.read(accountId, poolQuotaHistoryIdentity(accountId), Date.now(), limit);
-  return { observations: result.samples.map(({ credentialGeneration: _generation, ...sample }) => sample),
+  return { observations: result.samples.map(({ credentialGeneration: _generation, shortWindowAbsent: _absent, ...sample }) => sample),
     truncated: result.truncated, retention: { maxObservations: QUOTA_HISTORY_LIMITS.perAccount, maxAgeDays: 30 } };
 }
 
@@ -1424,6 +1584,12 @@ export function getAccountQuotaHistory(accountId: string, limit: number = QUOTA_
 export function latestCodexQuotaObservationSource(accountId: string): "wham" | "response-header" | undefined {
   hydrateAccountQuotasFromDisk();
   return quotaHistory.peekLatestSource(accountId, poolQuotaHistoryIdentity(accountId));
+}
+
+/** No quota probe, pruning or generation stripping. Only the latest pair is needed. */
+export function recentPoolActivationSamples(accountId: string, historyIdentity: string | undefined) {
+  hydrateAccountQuotasFromDisk();
+  return quotaHistory.peekSamples(accountId, historyIdentity).slice(-2);
 }
 
 /**
@@ -1444,4 +1610,14 @@ export function getAccountWeeklyQuotaConflicts(
   const identity = poolQuotaHistoryIdentityOf(record);
   if (!identity || !record) return [];
   return detectWeeklyWindowConflicts(quotaHistory.peekSamples(accountId, identity), record.generation, now);
+}
+
+export function peekAccountQuotaHistory(
+  accountId: string,
+  record: CodexAccountCredentialRecord | null | undefined,
+): readonly ReadonlyQuotaHistorySample[] {
+  hydrateAccountQuotasFromDisk();
+  const identity = poolQuotaHistoryIdentityOf(record);
+  if (!identity || !record) return [];
+  return quotaHistory.peekSamples(accountId, identity);
 }

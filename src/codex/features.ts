@@ -1,50 +1,31 @@
-/**
- * features.ts — codex feature-flag view for $CODEX_HOME/config.toml.
- *
- * Scope boundary: this module mirrors only the flags opencodex has to READ
- * directly from config.toml:
- *   - `multi_agent_v2`, because opencodex migrates its concurrency value across
- *     the v1/v2 boundary and exposes the multi-agent config surface;
- *   - `default_mode_request_user_input` (Codex Auth page toggle), because the
- *     management API needs a live reader for the flag it manages.
- * Every other upstream feature flag is delegated to the native `codex features`
- * command (see src/cli/v2.ts) and must not be hardcoded here.
- *
- * Upstream reshapes flags freely: in the 1f0566d3f..5a1097ed2 range alone,
- * `code_mode_host` changed from a boolean to a table (it is Stage::Stable and
- * default-enabled upstream), `enable_fanout` and `item_ids` were retired to
- * Stage::Removed ("useless but kept for backward compatibility"), and several
- * under-development flags were added. Delegation is what keeps opencodex out of
- * that churn.
- *
- * Used by the catalog v2-gated-ultra policy (devlog/260709_v2_gated_ultra) and the
- * `ocx v2` toggle surface. The FLAG itself is never written here — toggling goes
- * through the official `codex features enable|disable` CLI (format-preserving).
- * The writes this module owns are the scoped scalars —
- * `features.multi_agent_v2.max_concurrent_threads_per_session` and the
- * `[agents]`/`[features]` fields the management API exposes: the codex CLI has
- * no persisted setter for nested feature config (`-c` is per-invocation only),
- * so ocx does scoped, EOL-preserving line edits — each one a read → edit →
- * rename under the shared config write lock (see config-write-lock.ts).
- *
- * CODEX_HOME is resolved at CALL time (activeCodexConfigPath pattern, mirrors
- * catalog.ts:40-54) so tests can point fixtures via env or the explicit
- * `configPath` parameter without fighting the module-load-time const in paths.ts.
- */
 import { existsSync, readFileSync, statSync, unlinkSync } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { createRequire } from "node:module";
 import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { AtomicWriteResidualTempError, AtomicWriteSecretResidualError, atomicWriteFile, getConfigDir } from "../config";
-import { ConfigWriteDestinationChanged, assertNativeConfigWriteDestination, runConfigWriteChild, withConfigWriteRecovery, publishConfigWrite, configWriteLockFailureMessage, withConfigWriteLock, withConfigWriteLockHeld, type LockHandle } from "./config-write-lock";
+import { atomicWriteFileNoFollowUnclaimed } from "../config/atomic-write";
+import { ConfigWriteContentChanged, ConfigWriteDestinationChanged, assertNativeConfigWriteDestination, runConfigWriteChild, withConfigWriteRecovery, publishConfigWrite, configWriteLockFailureMessage, withConfigWriteLock, withConfigWriteLockHeld, type LockHandle } from "./config-write-lock";
+import { settleCodexChangeBeforeEdit } from "./change-record";
 import { codexHomeIsAbsent } from "./codex-home-owner";
 import { forgetEphemeralSecretPath } from "../lib/windows-secret-acl";
 import { resolveCodexHomeDir } from "./home";
+import { preserveAdvisorTableEol } from "./injected-marker";
 import { resolveAndPersistCodexRuntime } from "./runtime";
 import { decodeOverlayState } from "./shim-state-file";
 import { canonicalizeOpenCodexModeHint } from "./multi-agent-mode-policy";
 import { rootAssignmentKey, sourceText, splitSourceLines } from "./toml-source-lines";
+import {
+  decodeTomlStringToken,
+  encodeTomlBasicString,
+  findInlineEntry,
+  findInlineTableEnd,
+  findTomlAssignment,
+  hasInlineMultilineTomlString,
+  isMultilineTomlString,
+  scanTomlValueEnd,
+} from "./toml-value-scan";
+import { clientWriteRefusal } from "../features/kill-switches";
 
 const AGENTS_THREAD_LIMIT_KEY = "max_concurrent_threads_per_session";
 const LEGACY_AGENTS_THREAD_LIMIT_KEY = "max_threads";
@@ -102,32 +83,26 @@ function readConfigText(configPath?: string): string | null {
  */
 type TomlEditOutcome = { next: string } | { error: string };
 
-/**
- * One read → edit → write pass over config.toml under the shared write lock.
- *
- * The edit callback sees bytes re-read INSIDE the lock, so it is always
- * computed against what is actually on disk and no cooperating writer can land
- * while the section runs. Previously every writer in this file read outside
- * any lock and renamed over the whole file — a foreign rewrite landing between
- * read and rename was silently discarded (a prompt-layer projection, another
- * scalar edit, an injection's routing keys).
- *
- * A busy lock maps to the shared locked message: the sections under it are
- * millisecond-scale, so refusing fast and letting the caller retry beats
- * queuing behind whatever holds it.
- */
+// Previously every writer in this file read outside any lock and renamed over the whole file — a
+// foreign rewrite landing between read and rename was silently discarded (a prompt-layer projection,
+// another scalar edit, an injection's routing keys).
 function editCodexConfigToml(
   path: string,
   edit: (content: string) => TomlEditOutcome,
   heldConfigWriteLock?: LockHandle,
+  removing = false,
 ): ConfigEditResult {
   if (codexHomeIsAbsent(dirname(path))) return { ok: false, error: `config.toml not readable at ${path}` };
   const locked = withConfigWriteLockHeld(path, heldConfigWriteLock, (held): ConfigEditResult => {
+    const unsettled = settleCodexChangeBeforeEdit(held);
     const content = readConfigText(path);
     if (content === null) return { ok: false, error: `config.toml not readable at ${path}` };
     const outcome = edit(content);
     if ("error" in outcome) return { ok: false, error: outcome.error };
     if (outcome.next === content) return { ok: true, changed: false };
+    if (unsettled) return { ok: false, error: unsettled };
+    const off = removing ? null : clientWriteRefusal();
+    if (off) return { ok: false, error: off, retryable: false };
     publishConfigWrite(path, held, (destination, hooks) => atomicWriteFile(destination, outcome.next, undefined, hooks));
     return { ok: true, changed: true };
   });
@@ -135,25 +110,10 @@ function editCodexConfigToml(
   return locked.value;
 }
 
-/**
- * Body lines of a TOML table `[header]` up to (not including) the next table header.
- *
- * The implementation body is deliberately unchanged by #1295 — only this comment
- * is new. The scanner is line-based and string-unaware, so it ends the table at
- * the first line matching `/^\s*\[/` even inside a multi-line value. Twenty call
- * sites in this file consume its output, most of them by matching a regex
- * against the returned text, so widening that text changes what they match. An
- * earlier attempt at #1295 made this scanner string-aware and thereby gave
- * `getAgentsEnabled`, `getAgentsMaxDepth`, and `getMaxConcurrentThreads` three
- * new wrong answers.
- *
- * The readers that matter for #1295 use a real TOML parse instead (see
- * `parsedTomlTable`). This stays as the fallback for documents that do not
- * parse, and as the reader for the remaining call sites until they are migrated
- * the same way.
- */
+/** Body lines of a TOML table `[header]` up to (not including) the next table header. */
 function tomlTableBody(content: string, header: string): string | null {
-  const lines = content.split("\n");
+  // Drop the "\r" of CRLF files: "." never matches it, so a commented header would not be found.
+  const lines = content.split(/\r?\n/);
   const escaped = header.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const start = lines.findIndex(l => new RegExp(`^\\s*\\[${escaped}\\]\\s*(?:#.*)?$`).test(l));
   if (start === -1) return null;
@@ -167,36 +127,16 @@ function tomlBoolInBody(body: string, key: string): boolean | null {
   return m ? m[1] === "true" : null;
 }
 
-/**
- * TRUE when the codex `multi_agent_v2` feature is enabled in config.toml.
- * Recognizes both shipped forms (codex-rs features/src/tests.rs):
- *   [features.multi_agent_v2]           [features]
- *   enabled = true                      multi_agent_v2 = true
- * plus the inline-table form `multi_agent_v2 = { enabled = true, ... }`.
- * Missing file/key -> false (upstream default_enabled = false).
- */
+/** TRUE when the codex `multi_agent_v2` feature is enabled in config.toml. */
 export function isMultiAgentV2Enabled(configPath?: string): boolean {
   const content = readConfigText(configPath);
   return multiAgentV2EnabledFromConfigText(content);
 }
 
-/** Parse `multi_agent_v2` from caller-owned config.toml text without consulting disk. */
 export function multiAgentV2EnabledFromConfigText(content: string | null): boolean {
   if (content === null) return false;
 
-  // Prefer a real parse. The hand-written table scanner below cannot distinguish
-  // an assignment from prose that looks like one — a `"""` value containing the
-  // line `enabled = true` reads as the key itself — and TOML has enough value
-  // shapes (multi-line arrays opening on the next line, escapes, comments) that
-  // each near-miss costs another special case (#1295).
-  //
-  // The scanner remains only for a document `Bun.TOML.parse` rejects. That is a
-  // statement about Bun's parser, not about Codex's — the two are separate
-  // implementations and no compatibility evidence is claimed here, so a document
-  // Bun rejects may still be one Codex loads. The fallback is therefore
-  // best-effort and inherits the ambiguity above. It exists because reporting a
-  // feature as disabled on account of an unreadable file presents a failure as
-  // a state.
+  // Prefer a real parse.
   const parsed = parsedTomlTable(content, "features");
   if (parsed !== null) {
     const table = plainTomlRecord(parsed.multi_agent_v2);
@@ -205,18 +145,7 @@ export function multiAgentV2EnabledFromConfigText(content: string | null): boole
     return false;
   }
 
-  // Bun 1.4 enforces TOML's "value must begin on the assignment line" rule that
-  // 1.3.14 did not, so `hint =` followed by `[` on the next line now fails the
-  // real parse and reaches the line-based fallback below — which reads that `[`
-  // as a table header and truncates the table before `enabled`. Codex's own
-  // parser accepts the document, so answering "disabled" would report a parser
-  // disagreement as a feature state (#1295, #1691).
-  //
-  // Joining a dangling `=` to the line that follows is the smallest repair that
-  // keeps the scanner untouched: widening `tomlTableBody` to be string-aware is
-  // what previously broke `getAgentsEnabled`, `getAgentsMaxDepth`, and
-  // `getMaxConcurrentThreads` (see its comment). If the joined document parses,
-  // that answer is authoritative; if it does not, nothing is lost.
+  // If the joined document parses, that answer is authoritative; if it does not, nothing is lost.
   const joined = joinDanglingTomlAssignments(content);
   if (joined !== content) {
     const reparsed = parsedTomlTable(joined, "features");
@@ -257,20 +186,8 @@ function plainTomlRecord(value: unknown): Record<string, unknown> | null {
     : null;
 }
 
-/**
- * Join `key =` to the following line when the value was written on the next
- * line, so a parser enforcing TOML's same-line rule can read the document.
- *
- * Bun 1.3.14 accepted this shape; Bun 1.4 rejects it, correctly — TOML requires
- * the value to begin on the assignment line. Codex's parser still accepts it, so
- * this exists to keep the two readers agreeing rather than to endorse the shape.
- *
- * Deliberately narrow: it only acts on a line whose LAST non-comment character
- * is `=`, which cannot occur in a valid assignment. Lines inside multi-line
- * strings are left alone — a `"""` body line ending in `=` would be rewritten,
- * but the result is only used when it PARSES, and the unmodified document is
- * always tried first, so a wrong join cannot displace a correct read.
- */
+// Codex's parser still accepts it, so this exists to keep the two readers agreeing rather than to
+// endorse the shape.
 function joinDanglingTomlAssignments(content: string): string {
   const lines = content.split("\n");
   const out: string[] = [];
@@ -309,15 +226,9 @@ function parsedTomlTable(content: string, name: string): Record<string, unknown>
   }
 }
 
-
-/**
- * TRUE when the codex `default_mode_request_user_input` feature is enabled in
- * config.toml — lets a Default-mode session pause and ask the user questions
- * through `request_user_input` (upstream FeatureSpec: under development,
- * default_enabled = false). Recognizes the shipped boolean form
- * `[features] default_mode_request_user_input = true`.
- * Missing file/key -> false.
- */
+// TRUE when the codex `default_mode_request_user_input` feature is enabled in config.toml — lets a
+// Default-mode session pause and ask the user questions through `request_user_input` (upstream
+// FeatureSpec: under development, default_enabled = false).
 export function isDefaultModeRequestUserInputEnabled(configPath?: string): boolean {
   const content = readConfigText(configPath);
   if (content === null) return false;
@@ -393,10 +304,6 @@ export function getAgentsMaxDepth(configPath?: string): number | null {
   return Number.isInteger(value) && value >= -2_147_483_648 && value <= 2_147_483_647 ? value : null;
 }
 
-/**
- * Current `features.multi_agent_v2.max_concurrent_threads_per_session`, from
- * either the dedicated or inline-table form; null means the Codex default.
- */
 export function getMaxConcurrentThreads(configPath?: string): number | null {
   const content = readConfigText(configPath);
   if (content === null) return null;
@@ -524,302 +431,6 @@ export function setMaxConcurrentThreads(value: number, configPath?: string, migr
 
 type ConfigEditResult = { ok: true; changed: boolean } | { ok: false; error: string; retryable?: boolean };
 
-/**
- * Encode a string as a TOML single-line basic string.
- *
- * Character-by-character on purpose. A chained-replace implementation
- * (`.replace(/\\/g, "\\\\").replace(/\t/g, "\\t")`) corrupts input: the backslash
- * pass runs first, then later passes insert NEW backslashes the first pass can no
- * longer protect. Single-line basic strings handle every case including embedded
- * `"""`, which a multi-line `"""..."""` form cannot.
- */
-function encodeTomlBasicString(value: string): string {
-  let out = '"';
-  for (const ch of value) {
-    switch (ch) {
-      case "\\": out += "\\\\"; break;
-      case '"': out += '\\"'; break;
-      case "\n": out += "\\n"; break;
-      case "\r": out += "\\r"; break;
-      case "\t": out += "\\t"; break;
-      case "\b": out += "\\b"; break;
-      case "\f": out += "\\f"; break;
-      default: {
-        const code = ch.codePointAt(0)!;
-        out += code < 0x20 || code === 0x7f
-          ? `\\u${code.toString(16).padStart(4, "0")}`
-          : ch;
-      }
-    }
-  }
-  return out + '"';
-}
-
-/**
- * Decode one TOML string token INCLUDING its quotes. Basic strings (`"..."`)
- * unescape; literal strings (`'...'`) are verbatim — a backslash is not special
- * there. Returns null for anything that is not a string token.
- */
-function decodeTomlStringToken(token: string): string | null {
-  if (token.length < 2) return null;
-  // Multi-line literal string: `'''...'''` verbatim (backslashes not special).
-  if (token.startsWith("'''")) {
-    return token.endsWith("'''") && token.length >= 6
-      ? normalizeTomlMultilineBody(token.slice(3, -3))
-      : null;
-  }
-  // Multi-line basic string: `"""..."""` with escapes.
-  if (token.startsWith('"""')) {
-    if (!token.endsWith('"""') || token.length < 6) return null;
-    return decodeBasicStringBody(normalizeTomlMultilineBody(token.slice(3, -3)), true);
-  }
-  if (token.startsWith("'")) {
-    return token.endsWith("'") ? token.slice(1, -1) : null;
-  }
-  if (!token.startsWith('"') || !token.endsWith('"')) return null;
-  return decodeBasicStringBody(token.slice(1, -1));
-}
-
-/** Apply TOML's multi-line newline rules before string-body decoding. */
-function normalizeTomlMultilineBody(body: string): string {
-  const normalized = body.replace(/\r\n/g, "\n");
-  return normalized.startsWith("\n") ? normalized.slice(1) : normalized;
-}
-
-/** Unescape the body of a TOML basic string (single- or multi-line). */
-function decodeBasicStringBody(body: string, multiline = false): string | null {
-  let out = "";
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (ch !== "\\") { out += ch; continue; }
-    const esc = body[++i];
-    if (multiline) {
-      let newline = i;
-      while (body[newline] === " " || body[newline] === "\t") newline++;
-      if (body[newline] === "\n") {
-        i = newline;
-        while (body[i + 1] === " " || body[i + 1] === "\t" || body[i + 1] === "\n") i++;
-        continue;
-      }
-    }
-    switch (esc) {
-      case "\\": out += "\\"; break;
-      case '"': out += '"'; break;
-      case "n": out += "\n"; break;
-      case "r": out += "\r"; break;
-      case "t": out += "\t"; break;
-      case "b": out += "\b"; break;
-      case "f": out += "\f"; break;
-      case "u": {
-        const code = parseInt(body.slice(i + 1, i + 5), 16);
-        if (Number.isNaN(code)) return null;
-        out += String.fromCodePoint(code);
-        i += 4;
-        break;
-      }
-      case "U": {
-        const code = parseInt(body.slice(i + 1, i + 9), 16);
-        if (Number.isNaN(code)) return null;
-        out += String.fromCodePoint(code);
-        i += 8;
-        break;
-      }
-      default: return null;
-    }
-  }
-  return out;
-}
-
-/**
- * End index (exclusive) of the TOML value starting at or after `start` in `text`.
- * String-aware: basic strings honor backslash escapes, literal strings do not.
- * Inline tables and arrays nest and are scanned with the same awareness.
- */
-function scanTomlValueEnd(text: string, start: number): number {
-  let i = start;
-  while (i < text.length && (text[i] === " " || text[i] === "\t")) i++;
-  const first = text[i];
-  if (first === '"') {
-    // Multi-line basic string: `"""..."""`. The closing delimiter is a triple
-    // quote; a single or double quote inside the body does not end the token.
-    if (text[i + 1] === '"' && text[i + 2] === '"') {
-      i += 3;
-      while (i < text.length) {
-        if (text[i] === "\\") { i += 2; continue; }
-        if (text[i] === '"' && text[i + 1] === '"' && text[i + 2] === '"') {
-          // TOML permits up to two quotes immediately inside the closing
-          // delimiter, so a 4- or 5-quote run means the extra one or two
-          // quotes are part of the value. Consume the full valid run and
-          // keep the surplus quotes in the body.
-          let end = i + 3;
-          if (text[end] === '"') {
-            end++;
-            if (text[end] === '"') end++;
-          }
-          return end;
-        }
-        i++;
-      }
-      return text.length;
-    }
-    i++;
-    while (i < text.length) {
-      if (text[i] === "\\") { i += 2; continue; }
-      if (text[i] === '"') return i + 1;
-      i++;
-    }
-    return text.length;
-  }
-  if (first === "'") {
-    // Multi-line literal string: `'''...'''`.
-    if (text[i + 1] === "'" && text[i + 2] === "'") {
-      i += 3;
-      while (i < text.length) {
-        if (text[i] === "'" && text[i + 1] === "'" && text[i + 2] === "'") {
-          // Same as multi-line basic: up to two surplus single quotes can
-          // precede the closing delimiter and remain part of the value.
-          let end = i + 3;
-          if (text[end] === "'") {
-            end++;
-            if (text[end] === "'") end++;
-          }
-          return end;
-        }
-        i++;
-      }
-      return text.length;
-    }
-    const close = text.indexOf("'", i + 1);
-    return close === -1 ? text.length : close + 1;
-  }
-  if (first === "{") {
-    const close = findInlineTableEnd(text, i);
-    return close === -1 ? text.length : close + 1;
-  }
-  if (first === "[") {
-    let depth = 0;
-    while (i < text.length) {
-      const c = text[i];
-      if (c === '"' || c === "'") { i = scanTomlValueEnd(text, i); continue; }
-      if (c === "[") depth++;
-      else if (c === "]") { depth--; if (depth === 0) return i + 1; }
-      i++;
-    }
-    return text.length;
-  }
-  while (i < text.length && !/[\s,}\]#]/.test(text[i])) i++;
-  return i;
-}
-
-/** Index of the `}` matching the `{` at `openIdx`, string-aware, or -1. */
-function findInlineTableEnd(text: string, openIdx: number): number {
-  let depth = 0;
-  let i = openIdx;
-  while (i < text.length) {
-    const c = text[i];
-    if (c === '"' || c === "'") { i = scanTomlValueEnd(text, i); continue; }
-    if (c === "{") depth++;
-    else if (c === "}") { depth--; if (depth === 0) return i; }
-    i++;
-  }
-  return -1;
-}
-
-interface InlineEntry { keyStart: number; valueStart: number; valueEnd: number }
-
-/** Locate a top-level assignment while skipping complete (possibly multiline) values. */
-function findTomlAssignment(text: string, key: string): InlineEntry | null {
-  let lineStart = 0;
-  while (lineStart < text.length) {
-    let i = lineStart;
-    while (text[i] === " " || text[i] === "\t") i++;
-    const keyStart = i;
-    let keyText = "";
-    if (text[i] === '"' || text[i] === "'") {
-      const keyEnd = scanTomlValueEnd(text, i);
-      keyText = decodeTomlStringToken(text.slice(i, keyEnd)) ?? "";
-      i = keyEnd;
-    } else {
-      const match = /^[A-Za-z0-9_-]+/.exec(text.slice(i));
-      if (match) {
-        keyText = match[0];
-        i += match[0].length;
-      }
-    }
-    while (text[i] === " " || text[i] === "\t") i++;
-    if (keyText && text[i] === "=") {
-      const valueStart = i + 1;
-      const valueEnd = scanTomlValueEnd(text, valueStart);
-      if (keyText === key) return { keyStart, valueStart, valueEnd };
-      const nextLine = text.indexOf("\n", valueEnd);
-      lineStart = nextLine === -1 ? text.length : nextLine + 1;
-      continue;
-    }
-    const nextLine = text.indexOf("\n", lineStart);
-    lineStart = nextLine === -1 ? text.length : nextLine + 1;
-  }
-  return null;
-}
-
-/**
- * Locate `key = value` inside the inline-table body spanning [bodyStart, bodyEnd)
- * (exclusive of the braces), string-aware on both keys and values, or null.
- */
-function findInlineEntry(text: string, bodyStart: number, bodyEnd: number, key: string): InlineEntry | null {
-  let i = bodyStart;
-  while (i < bodyEnd) {
-    while (i < bodyEnd && /[\s,]/.test(text[i])) i++;
-    if (i >= bodyEnd) break;
-    const entryStart = i;
-    let keyText: string;
-    if (text[i] === '"' || text[i] === "'") {
-      const keyEnd = scanTomlValueEnd(text, i);
-      keyText = decodeTomlStringToken(text.slice(i, keyEnd)) ?? "";
-      i = keyEnd;
-    } else {
-      const m = /^[A-Za-z0-9_-]+/.exec(text.slice(i, bodyEnd));
-      if (!m) break;
-      keyText = m[0];
-      i += m[0].length;
-    }
-    while (i < bodyEnd && /\s/.test(text[i])) i++;
-    if (text[i] !== "=") { i = entryStart + 1; continue; }
-    i++;
-    while (i < bodyEnd && /\s/.test(text[i])) i++;
-    const valueStart = i;
-    const valueEnd = Math.min(scanTomlValueEnd(text, valueStart), bodyEnd);
-    if (keyText === key) return { keyStart: entryStart, valueStart, valueEnd };
-    i = valueEnd;
-  }
-  return null;
-}
-
-/** Whether a TOML assignment's value starts with a triple-quoted string. */
-function isMultilineTomlString(text: string, valueStart: number): boolean {
-  let start = valueStart;
-  while (text[start] === " " || text[start] === "\t") start++;
-  return text.startsWith('"""', start) || text.startsWith("'''", start);
-}
-
-/** Whether one field in a supported inline `multi_agent_v2` table is triple-quoted. */
-function hasInlineMultilineTomlString(text: string, assignment: InlineEntry, key: string): boolean {
-  let openIdx = assignment.valueStart;
-  while (text[openIdx] === " " || text[openIdx] === "\t") openIdx++;
-  if (text[openIdx] !== "{") return false;
-  const closeIdx = findInlineTableEnd(text, openIdx);
-  if (closeIdx === -1) return false;
-  const entry = findInlineEntry(text, openIdx + 1, closeIdx, key);
-  return entry !== null && isMultilineTomlString(text, entry.valueStart);
-}
-
-/**
- * Set or remove one scalar key inside a top-level TOML table, preserving every
- * other line byte-for-byte — including the existing value's trailing comment,
- * which is kept verbatim. `encoded` is the already-serialized RHS
- * (`encodeTomlBasicString` for strings, `String(n)` for numbers, `"true"`/`"false"`
- * for booleans); null removes the key. Creates the table when absent. Returns the
- * new content; returning the input unchanged means no-op.
- */
 function editScalarInTable(content: string, table: string, key: string, encoded: string | null): string {
   const eol = dominantEol(content);
   const lines = content.split(/\r?\n/);
@@ -860,7 +471,7 @@ export function setAgentsEnabled(value: boolean | null, configPath?: string, hel
   const path = configPath ?? activeCodexConfigPath();
   return editCodexConfigToml(path, content => ({
     next: editScalarInTable(content, "agents", "enabled", value === null ? null : String(value)),
-  }), heldConfigWriteLock);
+  }), heldConfigWriteLock, value === null);
 }
 
 /**
@@ -877,22 +488,10 @@ export function setAgentsMaxDepth(value: number | null, configPath?: string, hel
   const path = configPath ?? activeCodexConfigPath();
   return editCodexConfigToml(path, content => ({
     next: editScalarInTable(content, "agents", "max_depth", value === null ? null : String(value)),
-  }), heldConfigWriteLock);
+  }), heldConfigWriteLock, value === null);
 }
 
-/**
- * Current `features.multi_agent_v2.subagent_developer_instructions`.
- *
- * Upstream tri-state (codex-rs core/src/config/mod.rs resolve_multi_agent_v2_config):
- *   unset        -> the child inherits the parent's developer instructions
- *   non-empty    -> replaces the inherited parent fragment
- *   empty string -> clears the inherited fragment
- *
- * So `null` and `""` are DIFFERENT values and both must round-trip. Upstream
- * `.trim()`s the configured text, so whitespace-only values are effectively `""`.
- * Reads both the dedicated-table and inline forms; dedicated wins, mirroring
- * `getMaxConcurrentThreads` precedence.
- */
+/** Current `features.multi_agent_v2.subagent_developer_instructions`. */
 /**
  * Read a string-valued `features.multi_agent_v2` scalar (dedicated table or inline
  * form; dedicated wins, mirroring `getMaxConcurrentThreads` precedence). Returns
@@ -982,17 +581,8 @@ export function getMultiAgentModeHintText(configPath?: string): string | null {
   return getV2StringField("multi_agent_mode_hint_text", configPath);
 }
 
-/**
- * Persist `features.multi_agent_v2.subagent_developer_instructions`, or remove the
- * key when `value` is null. Handles all three existing encodings: the dedicated
- * table (scalar edit), the inline table (string-aware edit inside the braces — a
- * regex over `[^}]*` would corrupt any value containing `}`), and the bare boolean
- * form (upgraded in place to an inline table, mirroring `setMaxConcurrentThreads`).
- * With no existing v2 config, creates the dedicated table carrying only this key.
- * The key name must match upstream character-for-character: the upstream struct
- * carries `#[serde(deny_unknown_fields)]`, so a misspelling is not ignored — it is
- * a hard config-parse failure for the user's Codex.
- */
+// Persist `features.multi_agent_v2.subagent_developer_instructions`, or remove the key when `value`
+// is null.
 function setV2StringField(key: string, value: string | null, configPath?: string, heldConfigWriteLock?: LockHandle): ConfigEditResult {
   const path = configPath ?? activeCodexConfigPath();
   const encoded = value === null ? null : encodeTomlBasicString(value);
@@ -1096,7 +686,7 @@ function setV2StringField(key: string, value: string | null, configPath?: string
   const separator = content.length > 0 && !content.endsWith(`${eol}${eol}`) ? eol : "";
   const tableText = `[features.multi_agent_v2]${eol}${key} = ${encoded}${eol}`;
   return { next: `${content}${suffix}${separator}${tableText}` };
-  }, heldConfigWriteLock);
+  }, heldConfigWriteLock, value === null);
 }
 
 export function setSubagentDeveloperInstructions(value: string | null, configPath?: string, heldConfigWriteLock?: LockHandle): ConfigEditResult {
@@ -1146,11 +736,6 @@ export function rememberModeHintCapability(cacheKey: string, capability: boolean
   }
 }
 
-/**
- * True when the installed Codex runtime binary contains the
- * `multi_agent_mode_hint_text` config key, false when it provably does not, and
- * null when the probe could not run (missing binary, unreadable file).
- */
 export function probeCodexSupportsModeHint(): boolean | null {
   try {
     const runtime = resolveAndPersistCodexRuntime({ env: process.env }).runtime;
@@ -1212,12 +797,6 @@ function isNativeExecutable(buf: Buffer): boolean {
     || magic === 0xcafebabe || magic === 0xbebafeca; // Mach-O/fat Mach-O
 }
 
-/**
- * Candidate native codex binaries to probe. The resolved `command` may be the
- * opencodex shim or the npm JS wrapper (`codex.opencodex-real`), neither of
- * which embeds the Rust config schema. The real binary ships under the
- * platform package's `vendor/<triple>/bin/codex`; also try adjacent wrappers.
- */
 function codexNativeBinaryCandidates(command: string): string[] {
   const out = new Set<string>();
   const resolverBases = new Set<string>();
@@ -1416,16 +995,8 @@ function ensureDisabledV2Config(value: number | null, configPath?: string, migra
   });
 }
 
-/**
- * The effective concurrency limit expressed in the units of the currently ACTIVE
- * backend: under V2 the total-thread limit upstream enforces, under V1 the child
- * limit. The active backend's own key wins; the other backend's key is translated
- * across the root-agent slot. Display path only — never throws: a stored value
- * outside the translatable range is returned raw (at that magnitude the ±1 root
- * slot is already below float precision, and crashing `ocx v2 status` or
- * `GET /api/v2` is not a price worth paying for a translation that means nothing).
- * Migration code uses `discoverStoredThreadLimit` instead, which keeps provenance.
- */
+// The effective concurrency limit expressed in the units of the currently ACTIVE backend: under V2
+// the total-thread limit upstream enforces, under V1 the child limit.
 export function getLogicalMaxThreads(configPath?: string): number | null {
   if (isMultiAgentV2Enabled(configPath)) {
     const v2 = getMaxConcurrentThreads(configPath);
@@ -1494,7 +1065,12 @@ export function isAtomicResidualError(error: unknown): boolean {
  * discarded by the byte-restore rollback. The per-call edits inside run on the
  * temp path, which takes its own lock harmlessly.
  */
-function applyConfigEditsAtomically(path: string, held: LockHandle, edit: (tempPath: string) => ConfigEditResult): ConfigEditResult {
+function applyConfigEditsAtomically(
+  path: string,
+  held: LockHandle,
+  edit: (tempPath: string) => ConfigEditResult,
+  beforeNative: string | null = null,
+): ConfigEditResult {
   const content = readConfigText(path);
   if (content === null) return { ok: false, error: `config.toml not readable at ${path}` };
   const tempPath = `${path}.ocx-migration.${process.pid}.${++migrationEditSeq}`;
@@ -1507,8 +1083,19 @@ function applyConfigEditsAtomically(path: string, held: LockHandle, edit: (tempP
     if (!result.ok) return result;
     const edited = readConfigText(tempPath);
     if (edited === null) return { ok: false, error: "temporary config migration output is unreadable" };
-    if (edited === content) return { ok: true, changed: false };
-    publishConfigWrite(path, held, (destination, hooks) => atomicWriteFile(destination, edited, undefined, hooks));
+    // The native child and the staged editor can each normalize EOL. A
+    // substantive child edit remains the baseline for the staged edit.
+    const baseline = beforeNative === null ? content : preserveAdvisorTableEol(content, beforeNative);
+    const next = preserveAdvisorTableEol(edited, baseline);
+    if (next === content) return { ok: true, changed: false };
+    // Rewriting an existing Codex config preserves its uninstall ownership.
+    publishConfigWrite(path, held, (destination, hooks) => atomicWriteFileNoFollowUnclaimed(destination, next, {
+      ...hooks,
+      validateBeforeRename: target => {
+        hooks.validateBeforeRename?.(target);
+        if (readConfigText(target) !== content) throw new ConfigWriteContentChanged();
+      },
+    }));
     return { ok: true, changed: true };
   } catch (error) {
     if (isAtomicResidualError(error)) innerResidual = true;
@@ -1568,11 +1155,6 @@ function transitionConfigError(content: string, explicitThreadLimit: boolean): s
   return null;
 }
 
-/**
- * Toggle native multi_agent_v2 while moving the active thread limit to the key
- * valid for the destination version. Any failed command/postcondition restores
- * the exact original config bytes; alias drift restores only the locked canonical target.
- */
 export function transitionMultiAgentV2(
   enabled: boolean,
   toggleFeature: (enabled: boolean, env: NodeJS.ProcessEnv, validateBeforeSpawn: () => void) => void,
@@ -1584,6 +1166,8 @@ export function transitionMultiAgentV2(
   const path = options.configPath ?? activeCodexConfigPath();
   if (codexHomeIsAbsent(dirname(path))) return { ok: false, error: `config.toml not readable at ${path}` };
   const runTransition = (held: LockHandle): MultiAgentV2TransitionResult => {
+  const unsettled = settleCodexChangeBeforeEdit(held);
+  if (unsettled) return { ok: false, error: unsettled };
   const original = readConfigText(path);
   if (original === null) return { ok: false, error: `config.toml not readable at ${path}` };
   const preflightError = transitionConfigError(original, options.threadLimit !== undefined);
@@ -1613,9 +1197,19 @@ export function transitionMultiAgentV2(
     return { ok: false, error: "stored thread limit cannot be written safely; supply an explicit safe integer limit" };
   }
   const migratedComment = activeThreadComment(original, beforeEnabled);
+  const off = clientWriteRefusal();
+  if (off) return { ok: false, error: off, retryable: false };
   try {
     return withConfigWriteRecovery(path, held, () => {
       if (beforeEnabled !== enabled) assertNativeConfigWriteDestination(path, held);
+      let beforeNative: string | null = null;
+      const toggleNative = () => runConfigWriteChild(path, held, (env, validate) => {
+        beforeNative = readConfigText(path);
+        toggleFeature(enabled, env, () => {
+          validate();
+          beforeNative = readConfigText(path);
+        });
+      });
       if (enabled) {
         if (!beforeEnabled) {
           const staged = applyConfigEditsAtomically(path, held, tempPath => {
@@ -1624,7 +1218,7 @@ export function transitionMultiAgentV2(
             return editAgentsMaxThreads(null, tempPath);
           });
           if (!staged.ok) throw new Error(staged.error);
-          runConfigWriteChild(path, held, (env, validate) => toggleFeature(true, env, validate));
+          toggleNative();
         }
         if (!isMultiAgentV2Enabled(path)) throw new Error("codex feature command did not enable multi_agent_v2");
         const target = applyConfigEditsAtomically(path, held, tempPath => {
@@ -1633,17 +1227,17 @@ export function transitionMultiAgentV2(
             : setMaxConcurrentThreads(threadLimit, tempPath, migratedComment);
           if (!v2.ok) return v2;
           return editAgentsMaxThreads(null, tempPath);
-        });
+        }, beforeNative);
         if (!target.ok) throw new Error(target.error);
         if (hasAgentsMaxThreads(path) || getMaxConcurrentThreads(path) !== threadLimit) throw new Error("v2 thread-limit migration postcondition failed");
       } else {
-        if (beforeEnabled) runConfigWriteChild(path, held, (env, validate) => toggleFeature(false, env, validate));
+        if (beforeEnabled) toggleNative();
         if (isMultiAgentV2Enabled(path)) throw new Error("codex feature command did not disable multi_agent_v2");
         const target = applyConfigEditsAtomically(path, held, tempPath => {
           const v2 = removeMaxConcurrentThreads(tempPath);
           if (!v2.ok) return v2;
           return editAgentsMaxThreads(threadLimit, tempPath, migratedComment);
-        });
+        }, beforeNative);
         if (!target.ok) throw new Error(target.error);
         const agents = parsedTomlTable(readConfigText(path) ?? "", "agents");
         if (getMaxConcurrentThreads(path) !== null || getAgentsMaxThreads(path) !== threadLimit || (agents && Object.hasOwn(agents, LEGACY_AGENTS_THREAD_LIMIT_KEY))) throw new Error("v1 thread-limit migration postcondition failed");

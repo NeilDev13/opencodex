@@ -8,6 +8,7 @@
  */
 import { execFile, execFileSync } from "node:child_process";
 import { readFile, readdir, readlink } from "node:fs/promises";
+import { isIPv4 } from "node:net";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { verifyPidIdentity } from "../config/process-state";
@@ -20,7 +21,6 @@ export type ListenPidScan =
   | { ok: true; pids: number[] }
   | { ok: false; error?: string };
 
-/** One listening socket with its bound local address (host part only). */
 export interface ListenEntry {
   pid: number;
   address: string;
@@ -69,17 +69,10 @@ export type ReclaimListenPortOptions = WaitForPortOptions & {
   killFn?: (pid: number, mayMutate?: () => boolean) => void;
   dropTcpFn?: (port: number, mayMutate?: () => boolean) => number | { dropped: number; skippedIpv6: number };
   isAvailableFn?: (port: number, hostname?: string) => Promise<boolean>;
-  /**
-   * Synchronous authority gate re-checked after each availability await and
-   * immediately before every destructive action (killFn / dropTcpFn). Returning
-   * false denies the mutation and ends the reclaim: the port is reported
-   * not-freed without touching processes or TCP rows. A throwing gate denies too.
-   */
   mayMutateFn?: () => boolean;
   sleepMs?: (ms: number) => Promise<void>;
 };
 
-/** Split `host:port`/`[v6]:port` on a numeric port boundary; returns the host part. */
 function listenHost(token: string): string {
   const bracketed = /^(\[[0-9a-fA-F:.]+\]):/.exec(token);
   if (bracketed) return bracketed[1].slice(1, -1).toLowerCase();
@@ -88,14 +81,12 @@ function listenHost(token: string): string {
   return (withPort ? withPort[1] : token).toLowerCase();
 }
 
-/** Normalize a listen-address host: strips brackets and the IPv4-mapped prefix. */
 export function normalizeListenAddress(token: string): string {
   let host = listenHost(token);
   if (host.startsWith("::ffff:")) host = host.slice(7);
   return host;
 }
 
-/** Normalize a bare bind address (no port): drops brackets, keeps bare IPv6 whole. */
 function bareListenAddress(address: string): string {
   let host = address.replace(/^\[|\]$/g, "").toLowerCase();
   if (host.startsWith("::ffff:")) host = host.slice(7);
@@ -104,11 +95,6 @@ function bareListenAddress(address: string): string {
 
 const WILDCARD_LISTEN_HOSTS = new Set(["", "*", "0.0.0.0", "::"]);
 
-/**
- * Whether a socket bound to `listenerAddress` also serves connections to `bound` —
- * exact match, or a wildcard listener, or a wildcard `bound` (the caller listens on
- * every address). IPv4-mapped IPv6 forms of the same address are equalized first.
- */
 export function listenAddressServes(listenerAddress: string, bound: string): boolean {
   const listener = normalizeListenAddress(listenerAddress);
   const want = bareListenAddress(bound);
@@ -152,7 +138,6 @@ export function parseListenEntriesFromNetstat(output: string, port: number): Lis
   return [...entries.values()];
 }
 
-/** Parse netstat LISTEN owners, deduplicating PIDs after preserving their addresses. */
 export function parseListenPidsFromNetstat(output: string, port: number): number[] {
   return [...new Set(parseListenEntriesFromNetstat(output, port).map(entry => entry.pid))];
 }
@@ -217,7 +202,6 @@ export function parseListenEntriesFromSs(output: string, port: number): ListenEn
     const line = rawLine.trim();
     if (!/^LISTEN\b/i.test(line)) continue;
     const parts = line.split(/\s+/);
-    // LISTEN <recv-q> <send-q> <local-addr:port> <peer-addr:port> users:(...)
     const localIdx = parts.findIndex(part => part.endsWith(portSuffix) || part.endsWith(`]:${port}`));
     if (localIdx < 0) continue;
     const usersIdx = line.indexOf("users:(");
@@ -232,11 +216,6 @@ export function parseListenEntriesFromSs(output: string, port: number): ListenEn
   return [...entries.values()];
 }
 
-/**
- * Parse `lsof -nP -iTCP:<port> -sTCP:LISTEN` output (without -t), keeping each
- * distinct PID/address pair. The NAME column is the last address token, optionally
- * followed by `(LISTEN)`; skip the header and nonnumeric PIDs. Exported for tests.
- */
 export function parseListenEntriesFromLsof(output: string, port: number): ListenEntry[] {
   const entries = new Map<string, ListenEntry>();
   const portSuffix = `:${port}`;
@@ -336,10 +315,6 @@ export function scanListenEntries(port: number): ListenEntryScan {
   }
 }
 
-/**
- * Scan for PIDs currently LISTENing on `port`.
- * Distinguishes probe failure (`ok: false`) from a successful empty result.
- */
 export function scanListenPids(port: number): ListenPidScan {
   const scan = scanListenEntries(port);
   if (!scan.ok) return { ok: false, error: scan.error };
@@ -362,7 +337,6 @@ export function scanListenPidsForAddress(port: number, address = "127.0.0.1"): L
   return { ok: true, pids: [...pids] };
 }
 
-/** Bind a stamp-less runtime to a unique listener at its recorded address and port. */
 export async function ownsLegacyStopBind(port: number, pid: number, address: string): Promise<boolean> {
   const want = bareListenAddress(address);
   const wildcard = want === "0.0.0.0" || want === "::";
@@ -447,6 +421,82 @@ async function runOwnerLookup(file: string, args: string[], timeoutMs: number): 
   return stdout;
 }
 
+// Apple network_cmds' single -v format (print_socket_stats_data). These complete
+// kernel statistics delimit a named owner even when the command name contains whitespace.
+const DARWIN_OWNER_STATS_HEADER = "state options gencnt flags flags1 usecnt rtncnt fltrs";
+const DARWIN_OWNER_STATS = /^[0-9a-f]{5,8} [0-9a-f]{8} [0-9a-f]{16} [0-9a-f]{8} [0-9a-f]{8} -?\d+ -?\d+ [0-9a-f]{6,8}$/i;
+const DARWIN_SHORT_OWNER_STATS = /^(?:0x[0-9a-f]{4,8} 0x[0-9a-f]{8}|[0-9a-f]{5,8} [0-9a-f]{8})$/i;
+const DARWIN_TCP_STATES = new Set(["CLOSED", "LISTEN", "SYN_SENT", "SYN_RCVD", "ESTABLISHED", "CLOSE_WAIT",
+  "FIN_WAIT_1", "CLOSING", "LAST_ACK", "FIN_WAIT_2", "TIME_WAIT"]);
+
+function hasDarwinEndpoint(field: string): boolean {
+  // netstat may abbreviate the host portion of an IPv6 address. The port suffix is still printed in full.
+  const dot = field.lastIndexOf(".");
+  if (dot <= 0) return false;
+  const host = field.slice(0, dot);
+  const port = field.slice(dot + 1);
+  const zone = host.indexOf("%");
+  const address = zone < 0 ? host : host.slice(0, zone);
+  return (host === "*" || isIPv4(host) || (address.includes(":") && /^[\da-f:.]+$/i.test(address)))
+    && (port === "*" || (/^\d{1,5}$/.test(port) && Number(port) <= 65535));
+}
+
+/**
+ * Owners of the exact `127.0.0.1:port` (or IPv4-mapped) LISTEN socket in macOS
+ * `netstat -anv -p tcp`, or null when the table cannot prove ownership (#9272).
+ *
+ * The kernel table replaces `lsof`, which stalls on filesystem metadata while a removable
+ * volume is busy and pushed the tunnel-owner check past its deadline. The owner column is
+ * found by header (`process:pid` on current macOS, `pid` on older releases) and read by
+ * counting the fixed trailing columns from the end, because process names may contain
+ * spaces. Every row must be complete before a matching owner or an absent listener can be reported.
+ */
+export function parseDarwinIpv4LoopbackListenPids(output: string, port: number): number[] | null {
+  if (!output.endsWith("\n")) return null;
+  const lines = output.split(/\r?\n/);
+  const headerIndex = lines.findIndex(line => /^\s*Proto\s/.test(line));
+  if (headerIndex < 0) return null;
+  const preamble = lines.slice(0, headerIndex).join("\n").trim();
+  if (preamble && preamble !== "Active Internet connections (including servers)") return null;
+  const header = lines[headerIndex]!.replace("Local Address", "Local_Address")
+    .replace("Foreign Address", "Foreign_Address").trim().split(/\s+/);
+  const ownerColumn = header.findIndex(name => name === "process:pid" || name === "pid");
+  if (ownerColumn < 0 || header.slice(0, 6).join(" ") !== "Proto Recv-Q Send-Q Local_Address Foreign_Address (state)") return null;
+  const plainPid = header[ownerColumn] === "pid";
+  const counters = header.slice(6, ownerColumn).join(" ");
+  if (counters !== "rhiwat shiwat" && counters !== "rxbytes txbytes rhiwat shiwat") return null;
+  // Older numeric layouts label the use count "usscnt" in the heading.
+  const statsFields = header.slice(ownerColumn + 1);
+  const statsHeader = (plainPid ? statsFields.map(name => name === "usscnt" ? "usecnt" : name) : statsFields).join(" ");
+  const shortStats = plainPid && statsHeader === "epid state options";
+  const extendedHeader = plainPid ? `epid ${DARWIN_OWNER_STATS_HEADER}` : DARWIN_OWNER_STATS_HEADER;
+  if (!shortStats && statsHeader !== extendedHeader) return null;
+  const trailing = header.length - 1 - ownerColumn;
+  const wanted = new Set([`127.0.0.1.${port}`, `::ffff:127.0.0.1.${port}`]);
+  const pids = new Set<number>();
+  for (const line of lines.slice(headerIndex + 1)) {
+    const row = line.trim();
+    if (!row) continue;
+    const fields = row.split(/[ \t]+/);
+    if (!/^tcp(?:4|6|46)?$/.test(fields[0]!) || fields.length < header.length
+      || !/^\d+$/.test(fields[1]!) || !/^\d+$/.test(fields[2]!)
+      || !hasDarwinEndpoint(fields[3]!) || !hasDarwinEndpoint(fields[4]!)
+      || (!DARWIN_TCP_STATES.has(fields[5]!) && !/^-?\d+$/.test(fields[5]!))
+      || !fields.slice(6, ownerColumn).every(field => /^\d+$/.test(field))) return null;
+    const last = fields.length - 1 - trailing;
+    if (plainPid && (last !== ownerColumn || !/^\d+$/.test(fields[last + 1]!))) return null;
+    const stats = fields.slice(last + (plainPid ? 2 : 1)).join(" ");
+    if (!(shortStats ? DARWIN_SHORT_OWNER_STATS : DARWIN_OWNER_STATS).test(stats)) return null;
+    const owner = fields[last]!;
+    const pid = Number((plainPid ? /^(\d+)$/ : /:(\d+)$/).exec(owner)?.[1]);
+    if (!Number.isSafeInteger(pid)) return null;
+    if (!wanted.has(fields[3]!.toLowerCase()) || fields[5] !== "LISTEN") continue;
+    if (pid < 1) return null;
+    pids.add(pid);
+  }
+  return [...pids];
+}
+
 export type LoopbackOwnerLookupResult = {
   kind: "match" | "mismatch" | "lookup_error" | "deadline";
   elapsedMs: number;
@@ -512,9 +562,10 @@ async function inspectListener(
     }
     const run = io.run ?? runOwnerLookup;
     if (platform === "darwin") {
-      const stdout = await run("/usr/sbin/lsof", ["-nP", "-a", `-iTCP@127.0.0.1:${port}`, "-sTCP:LISTEN", "-t"], OWNER_LOOKUP_TIMEOUT_MS);
-      const pids = new Set(stdout.split(/\r?\n/).map(line => Number(line.trim())).filter(pid => Number.isSafeInteger(pid) && pid > 0));
-      return pids.size === 1 && pids.has(expectedPid);
+      const stdout = await run("/usr/sbin/netstat", ["-anv", "-p", "tcp"], OWNER_LOOKUP_TIMEOUT_MS);
+      const pids = parseDarwinIpv4LoopbackListenPids(stdout, port);
+      if (pids === null) throw new Error("unrecognized netstat TCP table");
+      return pids.length === 1 && pids[0] === expectedPid;
     }
     if (platform === "win32") {
       const netstat = `${process.env.SystemRoot ?? "C:\\Windows"}\\System32\\netstat.exe`;
@@ -537,11 +588,8 @@ async function inspectListener(
     matches => matches ? "match" as const : "mismatch" as const,
     error => {
       const failure = error as {
-        killed?: boolean; signal?: string | null; code?: unknown; stdout?: unknown; stderr?: unknown;
+        killed?: boolean; signal?: string | null; code?: unknown;
       } | null;
-      // lsof exits 1 with no output when no socket matches its selectors.
-      if (platform === "darwin" && failure?.code === 1 && !failure.killed
-        && failure.signal == null && failure.stdout === "" && failure.stderr === "") return "mismatch" as const;
       // execFile's timeout kills with SIGTERM; other spawn/exit/buffer errors are lookup failures.
       return failure?.killed === true && failure.signal === "SIGTERM" && failure.code === null
         ? "deadline" as const : "lookup_error" as const;
@@ -560,16 +608,9 @@ export async function ownsIpv4LoopbackListener(
   return (await inspectIpv4LoopbackListener(port, expectedPid, io)).kind === "match";
 }
 
-/**
- * Wait until `port` can bind.
- * Never kills a process unless `killOcxHolders === true` and either
- * `onlyKillPids` is a non-empty allowlist or `killAllOcxOnPort` is set — then
- * revalidates immediately before each kill.
- * Never overrides a rejected ocx verifier result. Never drops TCP rows while a
- * rejected live or protected ocx listener owns the port, or when the scan failed.
- * A denied `mayMutateFn` ends the wait: no kill or TCP-row drop may run under
- * an authority that no longer holds.
- */
+// Wait until `port` can bind. Never kills a process unless `killOcxHolders === true` and either
+// `onlyKillPids` is a non-empty allowlist or `killAllOcxOnPort` is set — then revalidates
+// immediately before each kill.
 export async function reclaimListenPort(
   port: number,
   hostname = "127.0.0.1",

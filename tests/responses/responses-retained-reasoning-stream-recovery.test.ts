@@ -102,7 +102,7 @@ function poolAccount(): ReturnType<typeof spyOn> {
   saveCodexAccountCredential("pool-a", {
     accessToken: "shared-test-token-a",
     refreshToken: "pool-a-refresh-token",
-    expiresAt: Date.now() + 300_000,
+    expiresAt: Date.now() + 60 * 60_000,
     chatgptAccountId: "workspace-a",
   });
   return spyOn(authContextModule, "resolveCodexAuthContext").mockResolvedValue({
@@ -138,8 +138,6 @@ describe("retained native reasoning rejected inside a stream", () => {
         authSpy.mockRestore();
       }
       expect(outbound).toHaveLength(3);
-      // The model switch was allowed to carry the ciphertext; the refusal removes it for the
-      // single rebuild only.
       expect(outbound[1]).toContain(BLOB);
       expect(outbound[2]).not.toContain(BLOB);
     });

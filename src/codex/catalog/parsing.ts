@@ -1,13 +1,12 @@
 import type { VendorContextInference } from "./vendor-context";
-import type { MultiAgentMode } from "../../types/multi-agent";
+import type { MultiAgentMode, MultiAgentModelMode } from "../../types/multi-agent";
 export type { MultiAgentMode } from "../../types/multi-agent";
-import { retainedNativeInheritanceTemplate } from "./native-template";
+import { multiAgentModelModeMatcher } from "../../config/multi-agent-surface";
 export { findSupportedNativeTemplate } from "./native-template";
 import { isCodexControlPlaneModel } from "../control-plane-models";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, dirname } from "node:path";
 import { atomicWriteFile, getConfigDir, loadConfig, ultraFastTierEnabled, websocketsEnabled } from "../../config";
 import {
   activeCodexConfigPath,
@@ -31,7 +30,6 @@ import { filterCursorConfiguredModelsByLiveDiscovery } from "../../adapters/curs
 import { fetchCursorUsableModels } from "../../adapters/cursor/live-models";
 import { isCanonicalOpenAiForwardProvider, OPENAI_API_PROVIDER_ID, OPENAI_CODEX_PROVIDER_ID } from "../../providers/openai-tiers";
 import {
-  COMBO_NAMESPACE,
   comboModelId,
   getCombo,
   listComboIds,
@@ -42,30 +40,35 @@ import { providerDestinationResolvedError } from "../../lib/destination-policy";
 import { redactSecretString } from "../../lib/redact";
 import upstreamModelsSnapshot from "../data/upstream-models.json";
 
-
 import { NATIVE_OPENAI_CONTEXT_OVERRIDES, SUPPORTED_NATIVE_OPENAI_SLUGS, UPSTREAM_NATIVE_ENTRIES, hasNativeOpenAiCapabilityMetadata, nativeMultiAgentVersion, nativeOpenAiAutoCompactTokenLimit, nativeOpenAiConfiguredContextLimit, nativeOpenAiContextWindow, nativeOpenAiMaxInputTokens, type NativeContextLimitsInput } from "./metadata";
 import { clampAutoCompactTokenLimit } from "../../providers/auto-compact-budget";
+import { applyNativeCompactionBudget } from "./native-compaction";
 import { trustedAccountBoundNativeCatalogSlug } from "./account-models";
 import { CODEX_NATIVE_ALIAS_CATALOG_KIND } from "./kinds";
-import { hasComboRoutedOriginMarker, hasOcxRoutedAuthorship } from "./ownership";
+import { hasComboRoutedOriginMarker } from "./ownership";
 import { NATIVE_GPT6_ASTRA_MODEL } from "./native-models";
 import { recordOwnedConfigPath } from "../../lib/config-ownership";
+import {
+  catalogBackupPathFor,
+  ensureStrictCatalogFields,
+  isNativeOpenAiEntry,
+  legacyCatalogBackupPath,
+  readCatalog,
+  readCatalogBackup,
+} from "./catalog-read";
 
-export function legacyCatalogBackupPath(): string {
-  return join(getConfigDir(), "catalog-backup.json");
-}
+export {
+  catalogBackupPathFor,
+  ensureAutoCompactTokenLimit,
+  ensureStrictCatalogFields,
+  findNativeTemplate,
+  isNativeOpenAiEntry,
+  legacyCatalogBackupPath,
+  parseCatalogJson,
+  readCatalog,
+  readCatalogBackup,
+} from "./catalog-read";
 
-export function catalogBackupPathFor(catalogPath: string): string {
-  const normalized = process.platform === "win32" ? resolve(catalogPath).toLowerCase() : resolve(catalogPath);
-  const id = createHash("sha256").update(normalized).digest("hex").slice(0, 16);
-  return join(getConfigDir(), `catalog-backup-${id}.json`);
-}
-
-/**
- * Active-home path resolution now lives in `../paths`, next to the constants it
- * falls back to. It is re-exported here so existing importers keep working; new
- * code that only needs a path should import from `../paths` directly.
- */
 export {
   samePath,
   activeCodexHome,
@@ -100,14 +103,11 @@ export interface CatalogModel {
    * which carries no CatalogModel, so a configured displayName can never override a native name.
    */
   displayName?: string;
-  /**
-   * Display-only Codex catalog `description` override, honored for combo rows only (#7229).
-   * Unset keeps the generated "Routed via opencodex → …" text; a set value stamps the row with
-   * the ownership marker in ./ownership so removal and template selection still recognize it.
-   */
   description?: string;
   owned_by?: string;
+  agyThoughtLevels?: import("../../adapters/agy-acp/options").AgyThoughtLevels;
   reasoningEfforts?: string[];
+  configuredPersistentReasoning?: boolean;
   supportsReasoning?: boolean;
   supportsThinkingToggle?: boolean;
   supportsReasoningEffort?: boolean;
@@ -130,14 +130,14 @@ export interface CatalogModel {
   inputModalities?: string[];
   /** Provider opted into parallel tool calls (OcxProviderConfig.parallelToolCalls). */
   parallelToolCalls?: boolean;
+  /** Routed Responses web-search shape derived from the exact model compatibility policy. */
+  webSearchToolType?: "text";
   /**
    * This routed row is an explicitly configured account-native alias on the canonical ChatGPT
    * forward provider. It may inherit pinned native Codex metadata without changing its wire id.
    */
   codexForwardNativeCapabilityAlias?: boolean;
-  /** Whether Codex may send Responses text.verbosity for this routed model. */
   supportsVerbosity?: boolean;
-  /** Whether this exact routed model has a verified OpenAI-compatible service tier. */
   supportsServiceTier?: boolean;
   /** Captured eligible service-tier wire explicitly maps ultrafast to ultrafast. */
   supportsUltraFastTier?: boolean;
@@ -146,24 +146,9 @@ export interface CatalogModel {
   /** Optional provider-specific copy for the advertised Fast tier. */
   fastTierDescription?: string;
   supportsReasoningSummaries?: boolean;
-  /**
-   * Codex tool calling mode for this routed model.
-   * "code_mode_only" (default) sets entry.tool_mode = "code_mode_only".
-   * "shell" leaves tool_mode unset so Codex declares top-level shell tools (exec_command).
-   */
   codexToolMode?: "code_mode_only" | "shell";
   /** Normalized upstream capability names retained for management/API consumers (#485 follow-up). */
   capabilities?: string[];
-  /**
-   * This row is listed but cannot currently serve a request (#1711). Today the only value is
-   * "no_credit", set when every usable target has positive quota-exhaustion evidence.
-   *
-   * It is NOT visibility. The row stays `visibility: "list"` on purpose: the issue explicitly
-   * rejects hiding, and Codex Desktop only understands "list" and "hide" anyway, so hiding would
-   * be the one outcome the reporter asked not to have. An OpenCodex-aware consumer greys the
-   * entry; the native picker ignores the field, which is the honest limit of what a custom
-   * catalog field can do.
-   */
   quotaInactiveReason?: "no_credit";
   /**
    * Discovered per-token cost class for this routed model (#3666). "free" means the provider's
@@ -177,7 +162,6 @@ export interface CatalogModel {
    * serializes it into the Codex catalog, and it never affects routing or visibility.
    */
   pricingStatus?: "free" | "paid";
-  /** OpenCodex-only catalog ownership marker; Codex ignores the serialized extension field. */
   catalogKind?: typeof CODEX_CUSTOM_MODEL_CATALOG_KIND | typeof CODEX_PROVIDER_MODEL_CATALOG_KIND;
 }
 
@@ -188,18 +172,9 @@ export type RawCatalog = { models?: RawEntry[]; [k: string]: unknown };
 export const JAWCODE_CATALOG_AUGMENT_PROVIDERS = new Set(["opencode-go", "deepseek"]);
 
 export const ROUTED_MODEL_COMPATIBILITY_EXCLUSIONS = new Set([
-  // Issue #82: Zen Go /models advertises HY3, but Console Go rejects it as outside the lite list.
   "opencode-go/hy3-preview",
-  // Issue #2330: OpenCode Go models absent from current documentation or returning terminal HTTP 400 errors.
   "opencode-go/mimo-v2-omni",
   "opencode-go/mimo-v2-pro",
-  /*
-   * These third-party exclusions originated in the superseded V4 Pro retirement plan.
-   * First-party service continues (api-docs.deepseek.com/updates/); these gateway routes
-   * remain excluded pending provider-specific verification. Live discovery can reintroduce
-   * a model removed from a static registry, so these exclusions act on the routed catalog.
-   */
-  "opencode-go/deepseek-v4-pro",
   "command-code/deepseek-deepseek-v4-pro",
   "commandcode/deepseek-deepseek-v4-pro",
   "orcarouter/deepseek-deepseek-v4-pro",
@@ -228,11 +203,18 @@ export function isMediaGenerationModelId(id: string): boolean {
   return MEDIA_GEN_ID_RE.test(id);
 }
 
-/**
- * Gemini image-capable chat models produce inline images within text responses
- * via the Responses API. Explicit allowlist only — a broad `/gemini/ && /image/`
- * heuristic resurrects standalone media-gen IDs (e.g. gemini-3-pro-image).
- */
+function openAiBaseModelId(id: string): string {
+  return id.startsWith("ft:") ? id.slice(3).split(":", 1)[0]! : id;
+}
+
+export function isOpenAiResponsesCatalogModel(id: string): boolean {
+  const base = openAiBaseModelId(id);
+  if (!base || isMediaGenerationModelId(base)) return false;
+  if (/^(?:text-embedding|(?:text|omni)-moderation|whisper|tts|gpt-(?:audio|realtime|live|transcribe|translate)|csam-classifier)(?:-|$)/i.test(base)) return false;
+  if (/^gpt-4o(?:-mini)?-(?:transcribe|tts|audio|realtime|search-preview)(?:-|$)/i.test(base)) return false;
+  return !/^(?:(?:text-)?(?:ada|babbage|curie|davinci)|gpt-3[.]5-turbo-instruct|gpt-5-search-api)(?:-|$)/i.test(base);
+}
+
 const GEMINI_IMAGE_CHAT_MODEL_IDS = new Set([
   "gemini-3.1-flash-image",
   "gemini-2.0-flash-preview-image-generation",
@@ -246,14 +228,9 @@ function isGeminiImageChatModel(id: string): boolean {
 export function shouldExposeRoutedModel(model: CatalogModel): boolean {
   if (isRoutedModelCompatibilityExcluded(`${model.provider}/${model.id}`)) return false;
   if (isGeminiImageChatModel(model.id)) return true;
-  return !isMediaGenerationModelId(model.id);
+  return !isMediaGenerationModelId(model.provider === OPENAI_API_PROVIDER_ID ? openAiBaseModelId(model.id) : model.id);
 }
 
-/**
- * Read the configured auto-review model from the root of Codex's config.toml (issue #1225).
- * Stamped onto catalog entries as `auto_review_model_override` during sync so the auto-review
- * subagent uses the operator's chosen model across catalog regenerations.
- */
 export function readConfiguredAutoReviewModel(): string | null {
   try {
     const configPath = activeCodexConfigPath();
@@ -265,19 +242,6 @@ export function readConfiguredAutoReviewModel(): string | null {
   return null;
 }
 
-/**
- * Read the root `model` pin from Codex's config.toml (issue #4646).
- *
- * Codex starts every new session on this id, and nothing in opencodex checks that the id is one
- * the proxy actually exposes: the pin lives in Codex's config, while exposure is decided here by
- * `disabledModels`, provider `selectedModels`, and account entitlements. When the two disagree
- * every turn fails and no surface says why, which is what the `ocx doctor` section added for
- * #4646 reports.
- *
- * Read-only, and deliberately the same shape and the same swallow-and-return-null error policy as
- * `readConfiguredAutoReviewModel` above: a diagnostic must degrade to "unknown" on an unreadable
- * or absent config rather than throw out of the surface that called it.
- */
 export function readConfiguredDefaultModel(): string | null {
   try {
     const configPath = activeCodexConfigPath();
@@ -289,43 +253,9 @@ export function readConfiguredDefaultModel(): string | null {
   return null;
 }
 
-export function parseCatalogJson(raw: string): RawCatalog | null {
-  try {
-    const cat = JSON.parse(raw);
-    return (cat && Array.isArray(cat.models)) ? cat : null;
-  } catch { return null; }
-}
-
-export function readCatalog(path: string): RawCatalog | null {
-  try {
-    if (!existsSync(path)) return null;
-    return parseCatalogJson(readFileSync(path, "utf-8"));
-  } catch { return null; }
-}
-
-export function findNativeTemplate(catalog: RawCatalog | null): RawEntry | null {
-  return catalog?.models?.find(
-    m => typeof m.slug === "string"
-      && !m.slug.includes("/")
-      && "base_instructions" in m
-      && m.opencodex_catalog_kind !== CODEX_NATIVE_ALIAS_CATALOG_KIND
-      && m.owned_by !== COMBO_NAMESPACE
-      && !hasOcxRoutedAuthorship(m),
-  ) ?? retainedNativeInheritanceTemplate(catalog);
-}
-
 /** Does this row already carry an `ultrafast` tier the operator put there themselves? */
-/**
- * Read the opt-in from the live config, ONCE per catalog build.
- *
- * `deriveEntry` and its call sites are pure `RawEntry -> RawEntry` transforms with no
- * config parameter, so the flag is resolved here rather than threaded through all of them.
- * It is memoized because `normalizeRoutedCatalogEntry` runs per entry in a sync loop, and
- * `loadConfig()` chmods the config dir, hardens three secrets, reads the file and runs a
- * full Zod parse — doing that once per catalog row would be a real cost for one boolean.
- * Callers holding a config still pass `opts.ultraFastTier` explicitly, which bypasses this
- * entirely and is what the tests do. A read failure means OFF, matching `.catch(false)`.
- */
+// `deriveEntry` and its call sites are pure `RawEntry -> RawEntry` transforms with no config
+// parameter, so the flag is resolved here rather than threaded through all of them.
 let ultraFastOptInCache: { value: boolean; at: number } | null = null;
 const ULTRA_FAST_OPT_IN_TTL_MS = 5_000;
 
@@ -387,8 +317,6 @@ function retainOnlyUltraFastTier(entry: RawEntry): void {
   if (keptSpeeds.length > 0) entry.additional_speed_tiers = keptSpeeds;
   else delete entry.additional_speed_tiers;
 
-  // A default of `priority` on a row that now only offers ultrafast would name a tier the
-  // row no longer carries.
   if (String(entry.service_tier ?? "").trim().toLowerCase() !== "ultrafast") delete entry.service_tier;
   if (String(entry.default_service_tier ?? "").trim().toLowerCase() !== "ultrafast") {
     delete entry.default_service_tier;
@@ -418,21 +346,6 @@ export function normalizeServiceTiers(entry: RawEntry): RawEntry {
     });
   }
   return entry;
-}
-
-export function ensureAutoCompactTokenLimit(entry: RawEntry): RawEntry {
-  if (
-    typeof entry.context_window === "number"
-    && entry.context_window > 0
-    && typeof entry.auto_compact_token_limit !== "number"
-  ) {
-    entry.auto_compact_token_limit = Math.floor(entry.context_window * 0.9);
-  }
-  return entry;
-}
-
-export function isNativeOpenAiEntry(entry: RawEntry): boolean {
-  return typeof entry.slug === "string" && !entry.slug.includes("/");
 }
 
 /**
@@ -489,111 +402,21 @@ export function applyNativeOpenAiContextOverride(entry: RawEntry, limits?: Nativ
     ? entry.context_window
     : undefined;
   if (effectiveContext !== undefined) {
-    const derivedAutoCompactTokenLimit = nativeOpenAiAutoCompactTokenLimit(nativeSlug, limits);
-    // Only trust a retained threshold that still describes THIS window. When sync corrects the
-    // window, the old number is an artifact of the old one: a 115_200 limit retained from a
-    // 128k row would pin a corrected 272k model to 42% of its real window and compact every
-    // long turn early. Lower-is-policy still holds whenever the window is unchanged.
+    const configured = typeof limits === "object" ? limits.modelAutoCompactTokenLimits?.[nativeSlug] : undefined;
+    const hardLimits = typeof limits === "object" && configured !== undefined
+      ? { ...limits, modelAutoCompactTokenLimits: {} } : limits;
+    const derived = nativeOpenAiAutoCompactTokenLimit(nativeSlug, hardLimits);
     const retainedDescribesCurrentContext = incomingContextWindow === undefined
       || incomingContextWindow === effectiveContext;
-    const retainedAutoCompactTokenLimit = retainedDescribesCurrentContext
-      && isNativeOpenAiEntry(entry)
-      && typeof entry.auto_compact_token_limit === "number"
-      && Number.isSafeInteger(entry.auto_compact_token_limit)
-      && entry.auto_compact_token_limit > 0
-      ? entry.auto_compact_token_limit
-      : undefined;
-    // A smaller threshold retained from Codex is policy evidence too. Configuration may
-    // lower it further, but catalog sync must never replace it with a larger default.
-    const loweringAutoCompactTokenLimit = retainedAutoCompactTokenLimit === undefined
-      ? derivedAutoCompactTokenLimit
-      : derivedAutoCompactTokenLimit === undefined
-        ? retainedAutoCompactTokenLimit
-        : Math.min(retainedAutoCompactTokenLimit, derivedAutoCompactTokenLimit);
-    entry.auto_compact_token_limit = clampAutoCompactTokenLimit(
+    // nativeSlug already restricts this operation to bare and trusted selector rows.
+    const retained = retainedDescribesCurrentContext ? entry : undefined;
+    const ceiling = clampAutoCompactTokenLimit(
       effectiveContext,
       nativeOpenAiMaxInputTokens(nativeSlug, limits) ?? override?.maxInputTokens,
-      loweringAutoCompactTokenLimit,
+      derived,
     );
+    applyNativeCompactionBudget(entry, retained, effectiveContext, ceiling, derived === undefined ? undefined : configured);
   }
-}
-
-/** Normalize a row for Codex's catalog parser, stripping native eligibility from routed rows unless explicitly preserved. */
-export function ensureStrictCatalogFields(
-  entry: RawEntry,
-  options: { preserveExactInputModalities?: boolean; isRouted?: boolean; preserveNativeAccessPrograms?: boolean } = {},
-): RawEntry {
-  if (entry.shell_type === "default" || entry.shell_type === "local" || entry.shell_type === "shell_command") {
-    entry.shell_type = "unified_exec";
-  }
-  if (typeof entry.node_repl_disabled !== "boolean") entry.node_repl_disabled = false;
-  if (typeof entry.node_repl_auto_review_required !== "boolean") entry.node_repl_auto_review_required = false;
-  if (typeof entry.include_plugin_usage_instructions !== "boolean") entry.include_plugin_usage_instructions = false;
-  if (typeof entry.include_apps_usage_instructions !== "boolean") entry.include_apps_usage_instructions = true;
-  if (typeof entry.supports_reasoning_summaries !== "boolean") entry.supports_reasoning_summaries = false;
-  if (typeof entry.default_reasoning_summary !== "string") entry.default_reasoning_summary = "none";
-  if (typeof entry.support_verbosity !== "boolean") entry.support_verbosity = true;
-  // A row that has declared it does NOT support verbosity must not also ship a default for the
-  // control it just disowned: Codex seeds its picker from `default_verbosity`, so leaving the
-  // strict-fields fallback in place re-creates the dead toggle the explicit opt-out removed.
-  // Scoped to an explicit `false`, so rows that never declare a capability keep the default.
-  if (entry.support_verbosity === false) delete entry.default_verbosity;
-  else if (typeof entry.default_verbosity !== "string") entry.default_verbosity = "low";
-  if (typeof entry.apply_patch_tool_type !== "string") entry.apply_patch_tool_type = "freeform";
-  if (!entry.truncation_policy || typeof entry.truncation_policy !== "object" || Array.isArray(entry.truncation_policy)) {
-    entry.truncation_policy = { mode: "tokens", limit: 10000 };
-  }
-  if (typeof entry.supports_parallel_tool_calls !== "boolean") entry.supports_parallel_tool_calls = true;
-  if (typeof entry.supports_image_detail_original !== "boolean") entry.supports_image_detail_original = false;
-  if (!Array.isArray(entry.experimental_supported_tools)) entry.experimental_supported_tools = [];
-  if (!Array.isArray(entry.input_modalities) && !options.preserveExactInputModalities) {
-    entry.input_modalities = ["text"];
-  }
-  // Codex parses `input_modalities` as a closed enum. One out-of-enum value (zenmux advertises
-  // "video") makes its config loader reject the entire catalog, which takes down plugins, apps and
-  // MCP servers — not just that model. Normalize at the single point every entry passes through,
-  // because provider metadata, jawcode metadata and effort sync each write this field.
-  if (Array.isArray(entry.input_modalities)) {
-    const accepted = entry.input_modalities.filter(value =>
-      value === "text" || value === "image" || value === "audio");
-    // Never leave it empty: an entry with no modality at all is worse than a text-only one.
-    entry.input_modalities = accepted.length > 0 ? accepted : ["text"];
-  }
-  const contextWindow = typeof entry.context_window === "number" && entry.context_window > 0 ? entry.context_window : 128000;
-  entry.context_window = contextWindow;
-  if (
-    typeof entry.max_context_window !== "number"
-    || entry.max_context_window <= 0
-    || ((options.isRouted === true || (!isNativeOpenAiEntry(entry)
-      && trustedAccountBoundNativeCatalogSlug(entry) === undefined)) && entry.max_context_window > contextWindow)
-  ) {
-    entry.max_context_window = contextWindow;
-  }
-  if (typeof entry.effective_context_window_percent !== "number") entry.effective_context_window_percent = 95;
-  // Unknown compatibility is not an incompatibility marker. Codex compares hashes only
-  // when both turns supply one; a synthetic value forces native/routed switches to compact
-  // even below the token limit. Keep authoritative strings and represent unknown as null.
-  if (typeof entry.comp_hash !== "string") entry.comp_hash = null;
-  // Routed rows must not carry NATIVE eligibility metadata. `deriveEntry` deep-clones a
-  // native template and deletes a fixed denylist, so these eligibility fields survive onto rows backed
-  // by unrelated provider credentials — advertising ChatGPT plan eligibility for a model
-  // that never touches a ChatGPT account (#2813).
-  //
-  // This lives here rather than only in `normalizeRoutedCatalogEntry` because that runs on
-  // freshly derived rows only. Degraded-provider and foreign routed rows are preserved
-  // from disk and reach the merge through this function alone, so sanitizing there would
-  // leave already-contaminated rows contaminated forever.
-  if (options.isRouted === true) {
-    entry.supported_in_api = true;
-    // Exact Codex-forward aliases still use a ChatGPT credential and may retain their native
-    // source metadata. Other routed rows cannot claim that account's access programs.
-    if (!options.preserveNativeAccessPrograms) delete entry.available_access_programs;
-    delete entry.available_in_plans;
-    delete entry.minimal_client_version;
-    delete entry.availability_nux;
-    delete entry.upgrade;
-  }
-  return ensureAutoCompactTokenLimit(entry);
 }
 
 export interface MultiAgentModeOptions {
@@ -613,6 +436,7 @@ export interface MultiAgentModeOptions {
    * legitimate user- or provider-preserved pin, so the non-destructive read wins.
    */
   nativeDefaults?: ReadonlyMap<string, string | null>;
+  modelModes?: ReadonlyMap<string, MultiAgentModelMode>;
 }
 
 /** Catalog rows that run on the ChatGPT backend (encrypt v2 child tasks). */
@@ -668,12 +492,34 @@ export function applyRoutedCodexToolMode(
  *
  * `"v2-plaintext"` stamps every row v2, ChatGPT-native rows included -- the mode is
  * the plaintext-delivery opt-in, so no native/routed split applies.
+ *
+ * `modelModes` then replaces the pin on each row it names. The pre-override value is
+ * recorded like any forced stamp, so removing an entry under `"default"` restores the row.
  */
 export function applyMultiAgentMode(
   entries: RawEntry[],
   mode: MultiAgentMode,
   v2FeatureEnabled = false,
   options: MultiAgentModeOptions = {},
+): RawEntry[] {
+  applyGlobalMultiAgentMode(entries, mode, v2FeatureEnabled, options);
+  if (options.modelModes === undefined || options.modelModes.size === 0) return entries;
+  const modeOf = multiAgentModelModeMatcher(options.modelModes);
+  for (const entry of entries) {
+    const modelMode = typeof entry.slug === "string" ? modeOf(entry.slug) : undefined;
+    if (modelMode === undefined) continue;
+    recordMultiAgentOrigin(entry);
+    // The plaintext literal is an OpenCodex mode, never a value Codex validates.
+    entry.multi_agent_version = modelMode === "v1" ? "v1" : "v2";
+  }
+  return entries;
+}
+
+function applyGlobalMultiAgentMode(
+  entries: RawEntry[],
+  mode: MultiAgentMode,
+  v2FeatureEnabled: boolean,
+  options: MultiAgentModeOptions,
 ): RawEntry[] {
   if (mode === "v2" && options.keepNativeChatGptOnV1 === true) {
     for (const entry of entries) {
@@ -689,7 +535,12 @@ export function applyMultiAgentMode(
       // A forced mode recorded what this row carried before it was overwritten; returning
       // to default consumes that record whichever branch below decides the row.
       const origin = takeMultiAgentOrigin(entry);
-      if (options.preserveDefaultMultiAgentVersion?.(entry)) continue;
+      if (options.preserveDefaultMultiAgentVersion?.(entry)) {
+        // A preserved row keeps its own value, which is the one recorded before any stamp.
+        if (typeof origin === "string") entry.multi_agent_version = origin;
+        else if (origin === null) delete entry.multi_agent_version;
+        continue;
+      }
       const slug = typeof entry.slug === "string" ? entry.slug : "";
       const nativeAlias = entry.opencodex_catalog_kind === CODEX_NATIVE_ALIAS_CATALOG_KIND;
       const routedNativeSlug = slug.startsWith(`${OPENAI_CODEX_PROVIDER_ID}/`)
@@ -702,10 +553,6 @@ export function applyMultiAgentMode(
         : undefined;
       const accountBoundNativeSlug = trustedAccountBoundNativeCatalogSlug(entry);
       const nativeLookupSlug = accountBoundNativeSlug ?? slug;
-      // The baseline is built from bare native slugs only, so "absent from the
-      // baseline" is not evidence about a routed row — it is guaranteed. Only a
-      // native row can carry a pin the baseline legitimately failed to mention;
-      // a routed row keeps the documented default-mode normalization.
       const isNativeCatalogEntry = accountBoundNativeSlug !== undefined || !slug.includes("/");
       const hasNativeDefault = !nativeAlias
         && codexForwardCapabilityAlias === undefined
@@ -781,7 +628,7 @@ export function normalizeRoutedCatalogEntry(
   entry: RawEntry,
   parallelToolCalls = false,
   toolMode?: "code_mode_only" | "shell" | string,
-  opts?: { ultraFastTier?: boolean },
+  opts?: { ultraFastTier?: boolean; webSearchToolType?: "text" },
 ): RawEntry {
   delete entry.model_messages;
   delete entry.tool_mode;
@@ -801,16 +648,8 @@ export function normalizeRoutedCatalogEntry(
   // in a single thread). Nothing re-applies the field from provider metadata during this step, so
   // the row leaves this normalization without it.
   delete entry.supports_experimental_context;
-  /*
-   * Tier metadata is stripped from routed rows because a row cloned from a native template
-   * would otherwise hand a third-party provider OpenAI's tiers.
-   *
-   * The opt-in carves out exactly one case: an `ultrafast` the OPERATOR put in their own
-   * catalog. #3429's reporter added it by hand and watched a regeneration delete it every
-   * time. Preserving what they wrote is not the same as advertising a tier — upstream
-   * publishes only `priority`, and synthesizing an ultrafast row is what PR #2994 was
-   * closed for. So this keeps a supplied tier and still never invents one.
-   */
+  // Tier metadata is stripped from routed rows because a row cloned from a native template would
+  // otherwise hand a third-party provider OpenAI's tiers.
   const keepUltraFast = (opts?.ultraFastTier ?? ultraFastTierOptIn()) && entryDeclaresUltraFast(entry);
   if (!keepUltraFast) {
     delete entry.additional_speed_tiers;
@@ -824,26 +663,15 @@ export function normalizeRoutedCatalogEntry(
   // Explicit provider/model metadata is re-applied after this normalization step.
   delete entry.supports_reasoning_summaries;
   const isCursorEntry = typeof entry.slug === "string" && entry.slug.startsWith("cursor/");
-  // `supports_search_tool` selects Codex's deferred tool-discovery surface; it is not the hosted
-  // web-search capability. Routed rows also carry tool_mode=code_mode_only (below), and under code
-  // mode DEFERRED MCP tools remain callable through exec's `tools` global / ALL_TOOLS without any
-  // tool_search round-trip (upstream codex-rs code_mode suite; live canary 2026-08-13: routed
-  // kimi/k3 called tools.mcp__node_repl__js → isError:false). Stamping false here instead forces
-  // every MCP declaration into exec.description — a measured 2.7x turn-1 payload regression
-  // (96,699 → 258,929 chars; devlog/_plan/260813_tool_catalog_deferral/010). So every routed
-  // code-mode row advertises deferred discovery. Cursor still omits hosted web-search metadata below,
-  // but disabling this separate exposure bit can inflate `exec` past Cursor's 120 KB wire cap (#1830).
+  // Cursor still omits hosted web-search metadata below, but disabling this separate exposure bit
+  // can inflate `exec` past Cursor's 120 KB wire cap.
   if (isCursorEntry) {
     delete entry.web_search_tool_type;
   } else {
-    entry.web_search_tool_type = "text_and_image";
+    entry.web_search_tool_type = opts?.webSearchToolType ?? "text_and_image";
   }
   entry.supports_search_tool = true;
   // Cursor's transport already serializes overlapping tool calls into atomic Responses tool events.
-  // Advertising parallel calls lets Codex send the same native capability bit it sends for OpenAI.
-  // Opt-in providers (OcxProviderConfig.parallelToolCalls, e.g. xAI) advertise it too: the
-  // openai-chat adapter stops forcing parallel_tool_calls:false and the buffered stream parser
-  // assembles multi-call turns (devlog/_plan/260709_parallel_tool_calls).
   entry.supports_parallel_tool_calls = isCursorEntry || parallelToolCalls === true;
   return ensureStrictCatalogFields(entry, { isRouted: true });
 }
@@ -868,16 +696,6 @@ export function catalogModelSupportsReasoningSummaries(modelId: string): boolean
   return values.size === 1 ? values.values().next().value : undefined;
 }
 
-/**
- * Resolve the generated jawcode metadata row for a provider/model pair.
- *
- * Exported because it is the SECOND source of real capability assertions:
- * `applyCatalogMetadata` writes context/modalities from it without ever
- * touching a `CatalogModel`, so the routing-evidence provenance stamp in
- * `applyCatalogModelMetadata` has to consult the same table. Both callers share
- * this one lookup rather than duplicating the resolve/case-fold rules, which is
- * what keeps the serialized entry and its provenance from drifting apart.
- */
 export function generatedModelMetadata(provider: string, modelId: string) {
   const jawcodeProvider = resolveMetadataProvider(provider);
   if (!jawcodeProvider) return undefined;
@@ -907,11 +725,6 @@ export function filterSupportedNativeSlugs(models: RawEntry[]): string[] {
   return models
     .filter(m => typeof m.slug === "string" && !(m.slug as string).includes("/") && m.visibility === "list" && SUPPORTED_NATIVE_OPENAI_SLUGS.has(m.slug as string))
     .map(m => m.slug as string);
-}
-
-export function readCatalogBackup(catalogPath: string): RawCatalog | null {
-  return readCatalog(catalogBackupPathFor(catalogPath))
-    ?? (isDefaultCatalogPath(catalogPath) ? readCatalog(legacyCatalogBackupPath()) : null);
 }
 
 export function catalogHasRoutedEntries(catalog: RawCatalog | null): boolean {

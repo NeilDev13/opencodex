@@ -124,7 +124,6 @@ describe("terminal guard", () => {
   });
 
   test("passes a completion summary that suggests a next step to the user after tool results", () => {
-    // A closing summary often hands the user a follow-up. Nudging it re-runs the finished tools.
     const request = parsed("Fix the failing test in calc.py");
     request.context.messages.push(
       { role: "assistant", content: [{ type: "toolCall", id: "call_1", name: "exec_command", arguments: {} }], timestamp: 2 },
@@ -266,8 +265,6 @@ describe("terminal guard", () => {
     expect(actual.at(-1)).toMatchObject({ usage: { inputTokens: 30, outputTokens: 5, totalTokens: 35, providerCredits: 0.05 } });
   });
 
-  // #8877: every leg re-sends the whole conversation, and clients size their context window from
-  // the terminal's usage, so a caller that meters the hidden legs gets them apart from it.
   test("hands re-asked legs to onHiddenUsage and keeps only the final leg's usage on the terminal", async () => {
     const hidden: unknown[] = [];
     const actual: AdapterEvent[] = [];
@@ -339,8 +336,6 @@ describe("terminal guard", () => {
     expect(actual.at(-1)).toMatchObject({ type: "done", usage: { inputTokens: 10, outputTokens: 2 } });
   });
 
-  // #8452 credits split the same way as tokens: the caller meters the hidden leg's reading and the
-  // terminal keeps the final leg's, so neither side counts a reading twice.
   test("onHiddenUsage takes the re-asked leg's credit reading apart from the final leg's", async () => {
     const hidden: unknown[] = [];
     const actual: AdapterEvent[] = [];
@@ -363,8 +358,6 @@ describe("terminal guard", () => {
     expect(actual.at(-1)).toEqual({ type: "done", usage: { inputTokens: 20, outputTokens: 3, providerCredits: 0.01 } });
   });
 
-  // #8841 refuses a second Chat work announcement. That terminal is an error, so it keeps the
-  // summed usage like any failed terminal and nothing is handed to onHiddenUsage.
   test("a repeated Chat announcement fails with the summed usage and nothing hidden", async () => {
     const hidden: unknown[] = [];
     const actual: AdapterEvent[] = [];
@@ -407,7 +400,6 @@ describe("terminal guard", () => {
       ...Array.from({ length: 50 }, () => ({ type: "heartbeat" }) as AdapterEvent),
     ];
     const request = parsed("继续检查");
-    // The guard must not let liveness markers change what the continuation decides or sends.
     expect(analyzeTerminalTurn(request, padded).assistantText)
       .toBe(analyzeTerminalTurn(request, clean).assistantText);
     // Compare the CONTENT of the two rebuilds, not their wall-clock stamps. Each call reads the
@@ -560,6 +552,124 @@ describe("terminal guard", () => {
   });
 });
 
+describe("Codex browser completion", () => {
+  const marker = '::browser-complete{title="Checked the preview"}';
+  const text = (value: string): AdapterEvent => ({ type: "text_delta", text: value });
+  const done: AdapterEvent = { type: "done", stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 2 } };
+  const browserRequest = () => {
+    const request = parsed("Quel est le résultat ?");
+    request.context.messages.push({
+      role: "toolResult", toolCallId: "call_1", toolName: "mcp__cua_repl__js", content: "ok", isError: false, timestamp: 2,
+    });
+    return request;
+  };
+  async function run(first: AdapterEvent[], next = [text("Réponse."), done], request = browserRequest(),
+    inboundWire: "responses" | "chat" | "anthropic" = "responses") {
+    const requests: OcxParsedRequest[] = [];
+    const output: AdapterEvent[] = [];
+    for await (const event of guardTerminalEventStream({
+      parsed: request, adapterName: "anthropic", inboundWire,
+      firstEvents: (async function* () { yield* first; })(),
+      continuation: parsed => { requests.push(parsed); return (async function* () { yield* next; })(); },
+    })) output.push(event);
+    return { output, requests };
+  }
+
+  test("preserves signed updates and asks for an answer after fragmented browser commentary", async () => {
+    const update: AdapterEvent = { type: "text_delta", phase: "commentary", text: "a".repeat(300), anthropicThinkingSignature: "sig" };
+    const { output, requests } = await run([update, ...Array.from(marker, text), { type: "heartbeat" }, text("\n"), done]);
+    expect(requests).toHaveLength(1);
+    expect(requests[0]?.context.messages.at(-2)).toMatchObject({
+      role: "assistant", content: [
+        { type: "thinking", thinking: update.text, signature: "sig" }, { type: "text", text: marker + "\n" },
+      ],
+    });
+    expect(output.filter(e => e.type === "assistant_boundary")).toHaveLength(1);
+    expect(output.at(-2)).toEqual(text("Réponse."));
+  });
+
+  test("an inline answer can start on either side of any delta boundary", async () => {
+    const answer = "Le résultat est prêt.";
+    const message = marker + "\n\n" + answer;
+    for (let split = 1; split < message.length; split++) {
+      const { output, requests } = await run([text(message.slice(0, split)), text(message.slice(split)), done]);
+      expect(requests).toHaveLength(0);
+      expect(buildResponseJSON(output, "claude-opus-5-5").output).toMatchObject([
+        { phase: "commentary", content: [{ text: marker }] },
+        { phase: "final_answer", content: [{ text: answer }] },
+      ]);
+    }
+  });
+
+  test("a repeated marker or empty continuation fails once with both legs metered", async () => {
+    for (const next of [[text(marker), done], [done]]) {
+      const { output, requests } = await run([text(marker), done], next);
+      expect(requests).toHaveLength(1);
+      expect(output.some(e => e.type === "done")).toBe(false);
+      expect(output.at(-1)).toMatchObject({
+        type: "error", code: "terminal_continuation_failed", usage: { inputTokens: 20, outputTokens: 4 },
+      });
+    }
+  });
+
+  test.each([[2, 3, 5], [2, undefined, undefined]])(
+    "a browser re-ask that ends without an answer keeps a charge only when both sent legs reported one (%s, %s)",
+    async (first, second, total) => {
+      const charged = (input: number | undefined): AdapterEvent => ({ type: "done", stopReason: "end_turn", usage: {
+        inputTokens: 10, outputTokens: 2,
+        ...(input === undefined ? {} : { providerCredits: input, providerCost: { input, output: 0, cacheRead: 0, cacheWrite: 0 } }),
+      } });
+      let sends = 0;
+      const output: AdapterEvent[] = [];
+      for await (const event of guardTerminalEventStream({
+        parsed: browserRequest(), adapterName: "anthropic", inboundWire: "responses",
+        firstEvents: (async function* () { yield text(marker); yield charged(first); })(),
+        continuation: () => (async function* () { sends++; yield text(marker); yield charged(second); })(),
+        continuationSends: () => sends,
+      })) output.push(event);
+      expect(sends).toBe(1);
+      const terminal = output.at(-1) as Extract<AdapterEvent, { type: "error" }>;
+      expect(terminal).toMatchObject({ type: "error", code: "terminal_continuation_failed", usage: { inputTokens: 20, outputTokens: 4 } });
+      expect(terminal.usage?.providerCost).toEqual(total === undefined ? undefined : { input: total, output: 0, cacheRead: 0, cacheWrite: 0 });
+    },
+  );
+
+  test("leaves examples, old browser turns, and other client protocols alone", async () => {
+    const prior = browserRequest();
+    prior.context.messages.push({ role: "user", content: "Show me the marker.", timestamp: 3 });
+    for (const request of [prior, parsed("Show me the marker.")]) {
+      expect((await run([text(marker), done], undefined, request)).output).toEqual([text(marker), done]);
+    }
+    for (const wire of ["chat", "anthropic"] as const) {
+      expect((await run([text(marker), done], undefined, browserRequest(), wire)).output).toEqual([text(marker), done]);
+    }
+    for (const value of ["Example: " + marker, "`" + marker + "`", "::browser-complete{title=", '{"title":"Checked"}']) {
+      expect((await run([text(value), done])).output).toEqual([text(value), done]);
+    }
+  });
+
+  test("does not rebuild a partial browser turn after signed progress exceeds retention", async () => {
+    const { output, requests } = await run([
+      { type: "text_delta", phase: "commentary", text: "Progress", anthropicThinkingSignature: "s".repeat(65_536) },
+      text(marker), done,
+    ]);
+    expect(requests).toHaveLength(0);
+    expect(output.at(-1)).toMatchObject({ type: "error", code: "terminal_continuation_failed" });
+  });
+
+  test("a tool call or non-end_turn stop never triggers a browser continuation", async () => {
+    for (const stopReason of ["max_tokens", "pause_turn", "refusal", "stop_sequence"]) {
+      const { output, requests } = await run([text(marker), { ...done, stopReason }]);
+      expect(requests).toHaveLength(0);
+      expect(output.at(-1)).toMatchObject({ type: "done", stopReason });
+    }
+    const tool: AdapterEvent = { type: "tool_call_start", name: "exec_command", id: "call_2" };
+    const { output, requests } = await run([text(marker), tool, { type: "tool_call_end" }, done]);
+    expect(requests).toHaveLength(0);
+    expect(output).toContainEqual(tool);
+  });
+});
+
 describe("terminal guard bounded retention", () => {
   const announcement: AdapterEvent = { type: "text_delta", text: "Let me check." };
   const done: AdapterEvent = { type: "done", usage: { inputTokens: 10, outputTokens: 2 } };
@@ -599,7 +709,6 @@ describe("terminal guard bounded retention", () => {
           events.push(done);
           const { actual, requests } = await run(events, adapterName);
           expect(requests).toHaveLength(count === 1_024 ? 1 : 0);
-          // Each input content event reaches the consumer unchanged, even beyond the cap.
           for (let i = 0; i < count; i += 1) expect(actual[i]).toBe(events[i]);
           expect(actual.filter(event => event.type === "done")).toHaveLength(1);
         });
@@ -683,7 +792,6 @@ describe("terminal guard bounded retention", () => {
           expect(requests).toHaveLength(0);
           expect(actual).toHaveLength(events.length);
           for (let i = 0; i < events.length - 1; i += 1) expect(actual[i]).toBe(events[i]);
-          // Terminal usage is preserved through the existing shallow-copy path.
           expect(actual.at(-1)).toEqual(done);
         });
       }
@@ -917,13 +1025,43 @@ describe("terminal guard lifecycle and accounting", () => {
 });
 
 
-test.each([[undefined, 3], [2, undefined]])("terminal guard marks missing attempt credits incomplete: %s %s", async (first, second) => {
-  const usage = (credits: number | undefined) => credits === undefined ? undefined : { inputTokens: 1, outputTokens: 1, providerCredits: credits };
+test.each([[2, 3, 5], [undefined, 3, undefined], [2, undefined, undefined]])(
+  "terminal re-ask merges complete charges and omits partial charges (%s, %s)", async (first, second, total) => {
+    const usage = (input: number | undefined) => input === undefined ? undefined : {
+      inputTokens: 1, outputTokens: 1, providerCredits: input, providerCost: { input, output: 0, cacheRead: 0, cacheWrite: 0 },
+    };
+    const actual: AdapterEvent[] = [];
+    for await (const event of guardTerminalEventStream({
+      parsed: parsed("请检查这个问题并修复代码"), adapterName: "anthropic",
+      firstEvents: (async function* () { yield { type: "text_delta", text: "我接下来会修改相关文件。" } as AdapterEvent; yield { type: "done", usage: usage(first) } as AdapterEvent; })(),
+      continuation: () => (async function* () { yield { type: "tool_call_start", id: "call_1", name: "exec_command" } as AdapterEvent; yield { type: "done", usage: usage(second) } as AdapterEvent; })(),
+    })) actual.push(event);
+    const terminal = actual.at(-1) as Extract<AdapterEvent, { type: "done" }>;
+    expect(terminal.usage?.providerCredits).toBe(total ?? -1);
+    expect(terminal.usage?.providerCost).toEqual(total === undefined ? undefined
+      : { input: total, output: 0, cacheRead: 0, cacheWrite: 0 });
+  },
+);
+
+test.each([false, true])("a lazy re-ask owes a charge reading only after it sends (sent: %s)", async sent => {
+  const usage = { inputTokens: 1, outputTokens: 1, providerCredits: 2,
+    providerCost: { input: 2, output: 0, cacheRead: 0, cacheWrite: 0 } };
+  let sends = 0;
   const actual: AdapterEvent[] = [];
   for await (const event of guardTerminalEventStream({
     parsed: parsed("请检查这个问题并修复代码"), adapterName: "anthropic",
-    firstEvents: (async function* () { yield { type: "text_delta", text: "我接下来会修改相关文件。" } as AdapterEvent; yield { type: "done", usage: usage(first) } as AdapterEvent; })(),
-    continuation: () => (async function* () { yield { type: "tool_call_start", id: "call_1", name: "exec_command" } as AdapterEvent; yield { type: "done", usage: usage(second) } as AdapterEvent; })(),
+    firstEvents: (async function* (): AsyncGenerator<AdapterEvent> {
+      yield { type: "text_delta", text: "我接下来会修改相关文件。" };
+      yield { type: "done", usage };
+    })(),
+    continuation: () => (async function* (): AsyncGenerator<AdapterEvent> {
+      if (sent) sends++;
+      yield { type: "error", message: "fixture refusal" };
+    })(),
+    continuationSends: () => sends,
   })) actual.push(event);
-  expect((actual.at(-1) as Extract<AdapterEvent, { type: "done" }>).usage?.providerCredits).toBe(-1);
+  const terminal = actual.at(-1) as Extract<AdapterEvent, { type: "error" }>;
+  expect(terminal).toMatchObject({ type: "error", usage: { inputTokens: 1, outputTokens: 1 } });
+  expect(terminal.usage?.providerCredits).toBe(sent ? -1 : 2);
+  expect(terminal.usage?.providerCost).toEqual(sent ? undefined : usage.providerCost);
 });

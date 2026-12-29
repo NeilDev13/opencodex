@@ -51,7 +51,7 @@ describe("observed Claude Code identity", () => {
     const userAgent = "claude-cli/2.1.296 (external, sdk-ts)";
     const clientIdentity = captureAnthropicClientIdentity(new Headers({ ...observed, "User-Agent": userAgent }));
     const betas = ["per-turn-control-2026-07-01", "advisor-tool-2026-03-01", "inline-tools-2026-09-15",
-      "prompt-caching-scope-2026-01-05", "mid-conversation-system-2026-04-07"];
+      "prompt-caching-scope-2026-01-05", "mid-conversation-system-2026-04-07", "mid-conversation-system-clear-at-2026-08-21"];
     const output_config = { effort: "high" };
     const built = buildAnthropicMessagesPassthroughRequest(provider, "m", { ...body, output_config }, undefined,
       { clientIdentity, callerAnthropicBeta: betas.join(",") });
@@ -176,7 +176,6 @@ describe("native Claude system preamble", () => {
       const before = JSON.stringify(system);
       const clientIdentity = captureAnthropicClientIdentity(new Headers(observed));
       const built = buildAnthropicMessagesPassthroughRequest(provider, "m", { ...body, system }, undefined, { clientIdentity });
-      // Order and markers survive; the TTL-less marker takes the first-party 1h default.
       expect(JSON.parse(built.body).system).toEqual([
         system[0], system[1], { ...system[2], cache_control: { type: "ephemeral", ttl: "1h" } },
       ]);

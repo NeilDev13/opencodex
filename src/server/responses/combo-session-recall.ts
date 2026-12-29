@@ -1,7 +1,9 @@
 /** Process-local recall of the last completed combo response on an explicit session lane. */
 import { getCombo, targetKey } from "../../combos/types";
+import { resolveComboTargetProvider } from "../../combos/target-provider";
 import { captureConfigGeneration, type GenerationContext } from "../../lib/state-store-sweeper";
 import type { OcxComboDefaultEffort, OcxConfig, OcxComboTarget } from "../../types";
+import { generationAlreadyReconciled } from "../../lib/generation-fence";
 
 /** The effort a JEV decision set for a lane's turn; `null` is its explicit no-effort choice. */
 export interface ComboTurnEffort {
@@ -12,7 +14,6 @@ interface ComboRecallEntry {
   comboId: string;
   target: Pick<OcxComboTarget, "provider" | "model">;
   routeIdentity?: string;
-  /** The resolved model that served the turn, which a continuation's model lock keeps. */
   servingModel?: string;
   responseModel: string;
   at: number;
@@ -47,10 +48,6 @@ function deleteEntry(lane: string): boolean {
   return true;
 }
 
-/**
- * Forget a lane whose target can no longer serve, unless a fresh entry still decides its continuation: a
- * quota-only turn's pin or the serving model a model lock keeps.
- */
 function forgetUnusableEntry(lane: string, entry: ComboRecallEntry): void {
   if ((!entry.routeIdentity && !entry.servingModel) || Date.now() - entry.at >= RECALL_TTL_MS) deleteEntry(lane);
 }
@@ -118,16 +115,11 @@ export function rememberComboForLane(
   }
 }
 
-/**
- * The quota-only Combo that answered the lane's last Combo turn while the lane is fresh, whether or not its
- * target can still serve. Only a quota-only turn records its route identity.
- */
 export function quotaOnlyComboForLane(lane: string | undefined): string | undefined {
   const entry = lane ? recall.get(lane) : undefined;
   return entry?.routeIdentity && Date.now() - entry.at < RECALL_TTL_MS ? entry.comboId : undefined;
 }
 
-/** The resolved model that served the lane's last turn for `comboId` while the lane is fresh, whether or not its target can still serve. */
 export function servingModelForLane(lane: string | undefined, comboId: string): string | undefined {
   const entry = lane ? recall.get(lane) : undefined;
   return entry?.comboId === comboId && Date.now() - entry.at < RECALL_TTL_MS ? entry.servingModel : undefined;
@@ -142,9 +134,8 @@ export function recallComboForLane(
   const entry = recall.get(lane);
   if (!entry) return undefined;
   const combo = getCombo(config, entry.comboId);
-  const provider = config.providers[entry.target.provider];
+  const provider = resolveComboTargetProvider(config, entry.target).provider;
   if (entry.orphaned || Date.now() - entry.at >= RECALL_TTL_MS
-    || !Object.hasOwn(config.providers, entry.target.provider)
     || !provider || provider.disabled === true
     || !combo?.targets.some(target => targetKey(target) === targetKey(entry.target))) {
     forgetUnusableEntry(lane, entry);
@@ -153,11 +144,6 @@ export function recallComboForLane(
   return entry.responseModel === model ? entry.comboId : undefined;
 }
 
-/**
- * The concrete target that completed the lane's last turn for `comboId`, under the same
- * freshness and ownership rules as `recallComboForLane`. A lane answered by another combo, or
- * whose target left the combo or was disabled, recalls nothing.
- */
 export function recallComboTargetForLane(
   config: OcxConfig,
   lane: string | undefined,
@@ -171,10 +157,6 @@ export function recallComboTargetForLane(
   return target;
 }
 
-/**
- * `recallComboTargetForLane` without forgetting a lane whose target can no longer serve, so a
- * caller that refuses the continuation finds the same Combo on the next attempt.
- */
 export function peekComboTargetForLane(
   config: OcxConfig,
   lane: string | undefined,
@@ -183,9 +165,8 @@ export function peekComboTargetForLane(
   const entry = lane ? recall.get(lane) : undefined;
   if (!entry || entry.comboId !== comboId) return undefined;
   const combo = getCombo(config, entry.comboId);
-  const provider = config.providers[entry.target.provider];
+  const provider = resolveComboTargetProvider(config, entry.target).provider;
   if (entry.orphaned || Date.now() - entry.at >= RECALL_TTL_MS
-    || !Object.hasOwn(config.providers, entry.target.provider)
     || !provider || provider.disabled === true
     || !combo?.targets.some(target => targetKey(target) === targetKey(entry.target))) return undefined;
   return {
@@ -195,11 +176,6 @@ export function peekComboTargetForLane(
   };
 }
 
-/**
- * The effort a JEV decision set for the lane's turn, when `target` is the one that completed it.
- * Freshness and ownership are `recallComboTargetForLane`'s job: a tool-loop pin reads this only
- * for the target that call just returned, in the same synchronous turn.
- */
 export function recallComboTurnEffortForLane(
   lane: string | undefined,
   comboId: string,
@@ -225,7 +201,7 @@ export function sweepExpiredComboRecall(now: number): number {
 }
 
 export function reconcileComboRecall(context: GenerationContext): number {
-  if (context.generation <= lastReconciledGeneration) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   lastReconciledGeneration = context.generation;
   liveOwners = {
     comboIds: new Set(context.comboIds),

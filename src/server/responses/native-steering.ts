@@ -2,8 +2,9 @@ import { isSteeringMutableSetting, validSteeringSettings } from "./native-steeri
 import type { NativeSteeringReplayObserver } from "./native-steering-replay";
 import { createHash } from "node:crypto";
 import { CODEX_WS_ID_MAX_BYTES, CodexWsCorrelation } from "./codex-ws-correlation";
-import { codexWsCreateFrameExceedsLimit } from "./codex-ws-wire";
+import { codexWsFrameExceedsMessageLimit } from "./codex-ws-wire";
 import { checkOutboundBodySize } from "./outbound-body-guard";
+import { steeringOutputType } from "../../responses/client-tool-items";
 
 export const MAX_NATIVE_STEERS = 32;
 export const MAX_NATIVE_STEERING_RESPONSES = 128;
@@ -12,6 +13,7 @@ export const NATIVE_STEERING_TOOL_WAIT_MS = 30 * 60_000;
 
 type Frame = Record<string, unknown>;
 type Send = (frame: Frame) => void;
+type PrepareContinuation = (frame: Frame) => () => void;
 
 /** Narrow JSON object envelopes while excluding arrays and null. */
 function record(value: unknown): value is Frame {
@@ -37,7 +39,6 @@ export class NativeSteeringError extends Error {
   constructor(readonly code: string, message: string) { super(message); this.name = "NativeSteeringError"; }
 }
 
-/** Validate the narrow public steer envelope, not the much wider create schema. */
 export function validateSteeringFrame(frame: Frame): void {
   const fail = () => { throw new NativeSteeringError("invalid_input", "Steering requires user-only input and a previous_response_id; extra envelope fields are not supported."); };
   if (frame.type !== "response.steer" || !validId(frame.previous_response_id)
@@ -71,12 +72,7 @@ function outputRequirement(item: unknown): Frame | undefined {
     if (!validId(item.id)) throw new Error("Native steering approval identity is invalid");
     return { type: "mcp_approval_response", approval_request_id: item.id };
   }
-  const types: Record<string, string> = {
-    function_call: "function_call_output", custom_tool_call: "custom_tool_call_output",
-    local_shell_call: "local_shell_call_output", shell_call: "shell_call_output",
-    computer_call: "computer_call_output", apply_patch_call: "apply_patch_call_output",
-  };
-  const type = Object.hasOwn(types, item.type) ? types[item.type] : undefined;
+  const type = steeringOutputType(item.type);
   if (!type) return;
   if (!validId(item.call_id)) throw new Error("Native steering tool-call identity is invalid");
   return { type, call_id: item.call_id };
@@ -86,18 +82,16 @@ function outputRequirement(item: unknown): Frame | undefined {
 function matchesRequirement(item: Frame, stub: Frame): boolean {
   // The wire may label a required result with its tool name, but the ordinary
   // function/custom output schema identifies the result by call_id, not name.
+  // A local_shell_call advertises local_shell_call_output. codex-rs answers it with
+  // function_call_output, and that is the same saved result.
   return Object.entries(stub).every(([key, value]) =>
-    key === "name" && item[key] === undefined || stable(item[key]) === stable(value));
+    (key === "name" && item[key] === undefined)
+    || (key === "type" && value === "local_shell_call_output" && item.type === "function_call_output")
+    || stable(item[key]) === stable(value));
 }
 
-/**
- * One downstream turn owns one dedicated native upstream socket, including all
- * automatic successors and required-input continuations. Never registered by a
- * caller-supplied response ID in global state; never lent to another account.
- *
- * Opt-in single-lane implementation. Continuations may supply saved tool results and new user messages
- * and validated generation overrides, but cannot change routing or tools. General new turns still use normal dispatch.
- */
+// One downstream turn owns one dedicated native upstream socket, including all automatic successors
+// and required-input continuations.
 export class NativeSteeringChannel {
   readonly kind = "steering" as const;
   normalizeContinuation?: (frame: Frame) => Frame;
@@ -105,6 +99,7 @@ export class NativeSteeringChannel {
   replayFactory?: () => NativeSteeringReplayObserver;
   private replay?: NativeSteeringReplayObserver;
   private send?: Send;
+  private prepareContinuation?: PrepareContinuation;
   private onFailure?: (error: Error) => void;
   private timer?: ReturnType<typeof setTimeout>;
   private timerDeadline?: number;
@@ -140,28 +135,26 @@ export class NativeSteeringChannel {
       throw new NativeSteeringError("outbound_body_too_large", "Native steering frame exceeds the configured upstream body limit.");
     }
   }
-  /** Report whether native dispatch ever bound a physical connection to this owner. */
   get attached(): boolean { return this.everAttached; }
-  /** Report whether ordered terminal handling has finished the native chain. */
   get ended(): boolean { return this.finished; }
-  /** Count unacknowledged or accepted submissions that still own the response chain. */
   get hasOutstanding(): boolean {
     return [...this.parents.values()].some(parent => parent.unacknowledged.length > 0 || parent.accepted.size > 0);
   }
-  /** Report whether the server has requested a saved-result continuation. */
   get awaitingContinuation(): boolean { return this.pendingParent !== undefined; }
 
-  /** Bind only after native credentials have been selected and admission passed. */
-  attach(send: Send, onFailure: (error: Error) => void): () => void {
+  attach(send: Send, onFailure: (error: Error) => void, prepareContinuation?: PrepareContinuation): () => void {
     if (this.send || this.currentId) throw new Error("native steering transport already owned");
     this.replay = this.replayFactory?.();
     this.everAttached = true;
     this.finished = false;
     this.send = send;
+    this.prepareContinuation = prepareContinuation;
     this.onFailure = onFailure;
     return () => {
       if (this.send !== send) return;
       this.send = undefined;
+      this.prepareContinuation = undefined;
+      this.transportMessageLimit = undefined;
       this.onFailure = undefined;
       this.clearTimer();
       this.idleDeadline = undefined;
@@ -236,15 +229,25 @@ export class NativeSteeringChannel {
     }, Math.max(0, deadline - performance.now()));
     this.timer.unref?.();
   }
-  /** Check the live owner and byte limit before journaling and sending one control. */
+  private transportMessageLimit?: number;
+  setTransportMessageLimit(bytes: number | undefined): void { this.transportMessageLimit = bytes; }
+
   private liveSend(frame: Frame): void {
-    if (!this.send || this.finished) throw new NativeSteeringError("steering_not_supported", "No active native WebSocket steering transport; this route may be disabled or using HTTP fallback.");
-    if (codexWsCreateFrameExceedsLimit(JSON.stringify(frame))) throw new NativeSteeringError("invalid_input", "Native steering frame exceeds the upstream byte limit.");
+    const send = this.send;
+    if (!send || this.finished) throw new NativeSteeringError("steering_not_supported", "No active native WebSocket steering transport; this route may be disabled or using HTTP fallback.");
+    // A continuation can omit pinned fields or include client-only stream. Only the
+    // exchange knows its serialized size. Ordinary steers go upstream unchanged.
+    const dispatch = frame.type === "response.create" ? this.prepareContinuation?.(frame) : undefined;
+    if (!dispatch && codexWsFrameExceedsMessageLimit(JSON.stringify(frame), this.transportMessageLimit)) {
+      throw new NativeSteeringError("invalid_input", "Native steering frame exceeds the upstream byte limit.");
+    }
     const rollback = this.replay?.submitted(frame);
-    try { this.send(frame); } catch (error) { rollback?.(); throw error; }
+    try {
+      if (dispatch) dispatch();
+      else send(frame);
+    } catch (error) { rollback?.(); throw error; }
   }
 
-  /** Send user-only input to this connection's active response under the pending cap. */
   steer(frame: Frame): void {
     validateSteeringFrame(frame);
     if (!this.send || this.finished) { this.liveSend(frame); return; }
@@ -256,7 +259,6 @@ export class NativeSteeringChannel {
     if ([...this.parents.values()].reduce((n, p) => n + p.unacknowledged.length + p.accepted.size, 0) >= MAX_NATIVE_STEERS) {
       throw new NativeSteeringError("too_many_pending_steers", "The native steering pending-submission limit was reached.");
     }
-    // Count before send: fake transports, and some runtimes, deliver synchronously.
     const submission = { deadline: performance.now() + NATIVE_STEERING_WAIT_MS };
     target.unacknowledged.push(submission);
     this.armTimer();
@@ -282,7 +284,6 @@ export class NativeSteeringChannel {
     this.advertisedBytes += bytes;
   }
 
-  /** Returns false only when an ordinary create may use normal dispatch. */
   continue(frame: Frame): boolean {
     if (this.finished || !this.send) return false;
     this.assertTimely();
@@ -292,8 +293,6 @@ export class NativeSteeringChannel {
       return false;
     }
     if (this.continuationSent) throw new NativeSteeringError("duplicate_continuation", "A required-input continuation was already sent for this parent.");
-    // The client is allowed to return saved results before response.steer.pending.
-    // In that case only calls actually advertised by this response authorize it.
     const required = this.pendingParent ? this.required : [...this.advertised.values()];
     if (!required.length) throw new NativeSteeringError("steering_continuation_required", "Wait for the automatic successor or server-identified required input.");
     if (frame.stream_id !== this.lane || frame.generate === false) throw new NativeSteeringError("invalid_input", "The continuation must use the same WebSocket lane and generate a response.");

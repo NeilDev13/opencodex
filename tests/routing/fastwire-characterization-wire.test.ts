@@ -183,8 +183,6 @@ describe("FastWire characterization: unclassified support matrix", () => {
 });
 
 describe("FastWire characterization: exact-model Chat tier forwarding", () => {
-  // FastWire #1886 B1 capability semantic migration: exact capability no longer grants
-  // permission to forward a caller's foreign Chat tier.
   test.each(["flex", "turbo-x"])(
     "exact model true drops foreign caller tier %s without chatServiceTier",
     async callerTier => {
@@ -379,7 +377,6 @@ describe("FastWire characterization: rawBody observation point", () => {
 
 describe("FastWire characterization: known bugs", () => {
   test("characterization: native chat passthrough honors exact-model false", () => {
-    // FastWire #1886 native-chat policy fix: exact-model false now strips the caller tier.
     const provider: OcxProviderConfig = {
       adapter: "openai-chat",
       baseUrl: "https://native-chat.example.test/v1",
@@ -405,7 +402,6 @@ describe("FastWire characterization: known bugs", () => {
   });
 
   test("characterization: chat-to-responses conversion preserves service_tier", () => {
-    // FastWire #1886 chat-tier-copy bug-fix unit flips the A0 known-bug characterization.
     const body = chatCompletionsToResponsesBody({
       model: "model",
       messages: [{ role: "user", content: "ping" }],
@@ -413,4 +409,11 @@ describe("FastWire characterization: known bugs", () => {
     });
     expect(body.service_tier).toBe("priority");
   });
+});
+
+test("OpenAI default sentinel is dropped unless Fast is forced; other destinations retain it", async () => {
+  const official = { ...supportedResponsesProvider(), baseUrl: "https://api.openai.com/v1" };
+  expect((await driveResponses({ provider: official, callerTier: "default" })).outboundBody).not.toHaveProperty("service_tier");
+  expect((await driveResponses({ provider: official, callerTier: "default", fastMode: true })).outboundBody.service_tier).toBe("priority");
+  expect((await driveResponses({ provider: supportedResponsesProvider(), callerTier: "default" })).outboundBody.service_tier).toBe("default");
 });

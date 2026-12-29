@@ -1,16 +1,7 @@
 /**
- * Keyless CC-Switch provider configuration importer (preview, selective apply, and journaled restore).
- *
- * Security & privacy boundary:
- * - Structural non-secret projection: projects values ONLY from an explicit allowlist of non-secret
- *   metadata fields (id, app_type, baseUrl, wire adapter, defaultModel); source bytes are scanned
- *   transiently while secret fields, free-text names, and TOML comments are skipped at the byte
- *   level (never decoded into strings, written, or logged) and transient buffers are zeroed in finally.
- * - Enforces a narrow URL path grammar and identifier/model syntax checks as defense in depth.
- * - Source files are opened read-only with O_NOFOLLOW | O_NONBLOCK, descriptor-verified, and
- *   refused if an active SQLite -wal/-journal sidecar is non-empty.
- * - Apply and restore run only while the proxy is stopped, under the service ownership lease and
- *   the shared config mutation lock, with a durable streaming journal for rollback.
+ * Keyless CC-Switch provider configuration importer (preview, selective apply, and journaled
+ * restore). Source files are opened read-only with O_NOFOLLOW | O_NONBLOCK, descriptor-verified, and
+ * refused if an active SQLite -wal/-journal sidecar is non-empty.
  */
 import { createHash, randomUUID } from "node:crypto";
 import {
@@ -586,10 +577,7 @@ export function hasOrCannotVerifyOAuthAccounts(name: string): boolean {
   }
 }
 
-/**
- * Exhaustive check that no setting in OcxConfig references the given provider name before
- * --restore deletes it. Runs inside the mutatePersistedConfig callback on every rebase attempt.
- */
+/** Exhaustive check that no setting in OcxConfig references the given provider name before --restore deletes it. */
 export function isProviderReferencedInConfig(config: OcxConfig, name: string): boolean {
   if (config.defaultProvider === name) return true;
   if (Object.keys(config.providers ?? {}).length <= 1) return true;
@@ -603,6 +591,7 @@ export function isProviderReferencedInConfig(config: OcxConfig, name: string): b
 
   const startsWithPrefix = (v: unknown): boolean => typeof v === "string" && v.trim().startsWith(prefix);
   if (startsWithPrefix(config.claudeCode?.classifierModel)) return true;
+  if (startsWithPrefix(config.claudeCode?.classifierStage1)) return true;
   if ((config.claudeCode?.classifierFallbacks ?? []).some(startsWithPrefix)) return true;
   if (config.subagentModelFallbackByModel) {
     for (const [k, list] of Object.entries(config.subagentModelFallbackByModel)) {
@@ -628,6 +617,7 @@ export function isProviderReferencedInConfig(config: OcxConfig, name: string): b
     }
   }
   for (const keyEntry of config.apiKeys ?? []) {
+    // Budget providers and models are references too; the rewrite probe above counts them.
     if ((keyEntry.allowedProviders ?? []).includes(name)) return true;
     if ((keyEntry.allowedModels ?? []).some(startsWithPrefix)) return true;
   }

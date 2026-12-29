@@ -1,10 +1,20 @@
+import { applyJevQuotaPacing, createPacedDispatchGuard, createPacingDispatchObserver } from "./jev-quota-pacing-apply";
 import { codexAccountEgressRoute } from "../../codex/account-egress";
 import { conversationStateAccountId, releaseRequestOwnedMainOnOutcome, isKeyedRequestOwnedMain } from "../../codex/request-owned-affinity";
 import { CodexInstallationIdUnavailableError } from "../../codex/installation-id";
-import { captureAccountAutoPauseAttempt, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
+import { captureAccountAutoPauseAttempt, wasAccountAutoPaused, wasPermanentAccountRefusal } from "../../oauth/account-auto-pause";
 import type { OcxConfig, OcxProviderConfig, OcxParsedRequest } from "../../types";
 import type { CodexAuthContext, CodexAuthPolicyConfig } from "../../codex/auth-context";
 import type { CodexUpstreamOutcome } from "../../codex/routing";
+import type { CodexUpstreamOutcomeMeta } from "../../codex/routing/cooldown-math";
+import { isRequestOwnedAffinityKey } from "../../codex/request-owned-affinity-key";
+import { codexQuotaScopeForModel, getCodexQuotaHealthSnapshot, isHealthAccountAdmissible } from "../../codex/routing/health-store";
+import {
+  bindThreadAffinity,
+  getThreadAffinity,
+  isThreadAffinityExpired,
+  isThreadAffinityGenerationLive,
+} from "../../codex/routing/thread-affinity";
 import {
   recordCodexUpstreamOutcome,
   computeQuotaCooldown,
@@ -13,7 +23,13 @@ import {
 import { claimMainQuotaDispatchForWs, isMainQuotaDispatchLive, renewMainQuotaDispatchForAttempt, type MainQuotaDispatch } from "../../codex/main-account-cache";
 import type { CodexWsQuotaObserver } from "./codex-ws-metadata";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
+import {
+  codexCollisionIdentityMatchesAny,
+  codexPoolAccountCollisionIdentity,
+  type CodexCollisionIdentity,
+} from "../../codex/collision-identity";
 import { isCodexAccountGenerationLive } from "../../codex/account-store";
+import { codexQuotaRotationScope, containsCodexResponseOutput } from "../../codex/quota-rejection";
 import { codexFailureWindowOutcomeMeta } from "../../codex/routing/failure-window";
 import { applyAccountQuotaFromUpstreamHeaders as applyCapturedCodexQuota } from "../../codex/quota";
 import type { RouteResult } from "../../router";
@@ -24,17 +40,18 @@ import {
 } from "../../codex/upstream-host-health";
 import { safeOriginLabel, fetchWithHeaderTimeout, providerFetch } from "./fetch-helpers";
 import type { AdapterRequest } from "../../adapters/base";
-import { classifyPoolRecoveryDispatch } from "../../routing/probe-lease";
+import { acquirePoolAccountMoveBurstSlot, classifyPoolRecoveryDispatch, type BurstMoveLease } from "../../routing/probe-lease";
 import { transientRetryPolicyFor } from "../../providers/key-failover";
 import { formatErrorResponse } from "../../bridge";
 import { readBoundedResponseBody } from "../../lib/bounded-body";
 import { upstreamErrorMessageFromPayload, isRateLimitOrQuotaFailureMessage } from "../../lib/errors";
-import { isNonReplayableResponse, isTransientUpstreamStatus, SendBudgetExhaustedError } from "../../lib/upstream-retry";
+import { isNonReplayableResponse, isAutomaticReplayBlocked, hasUpstreamReplayRefusal, isReplayRefusalResponse, replayRefusalBodyCode, isTransientUpstreamStatus, retainPacedRetryResponse, SendBudgetExhaustedError } from "../../lib/upstream-retry";
 import { applyClaudeBridgePoolSession } from "../claude-bridge-pool-session";
 import {
   codexWsPreOutputRefusalHold,
   codexWsPreOutputRefusalOutcomeRecorded,
   isCodexWsPreOutputRefusal,
+  isCodexWsPreludeProjection,
   noteCodexWsPreOutputRefusalOutcome,
   restoreCodexWsPreOutputRefusal,
   type CodexWsPreOutputRefusalHold,
@@ -57,8 +74,10 @@ import { resolveAdapter, resolveWireProtocolOverride } from "../adapter-resolve"
 import { codexAccountSelectionForTurn } from "../lifecycle";
 import { isNativeMainTrafficBlocked } from "../../codex/native-profile-startup";
 import { MAIN_CODEX_ACCOUNT_ID } from "../../codex/main-account";
-import { slugsEquivalent } from "../../providers/slug-codec";
+import { bindCodexDaybreakWire, isCodexDaybreakAlias, requestsNativeDaybreak } from "./codex-daybreak-wire";
+import { CodexDaybreakSelectionError, daybreakEligibleAccounts } from "../../codex/daybreak-model-choice";
 import {
+  callerCodexCollisionIdentity,
   callerCodexWorkspaceAccountId,
   codexProbeLeaseId,
   codexTransientProbeGrant,
@@ -74,13 +93,12 @@ import {
   headersForCodexAuthContext,
   applyCodexAuthContextToProvider,
   stripCodexRuntimeProviderFields,
-  createCodexAuthDispatchGuard,
   CodexPoolAccountCreditsOffError,
 } from "../../codex/auth-context";
 import { ACCOUNT_GATED_NATIVE_OPENAI_MODELS } from "../../codex/catalog/native-models";
 import { createBoundedSameTargetRecovery, hasWorkflowSendObserver, isRequestExecutionBudget } from "../../lib/request-execution-budget";
 import type { SingleUseDispatchPermit } from "../../lib/request-execution-budget";
-import { codexRouteCredentialOwnership, restoreResponsesClientMetadata, type CodexCredentialOwnershipOptions } from "./core-auth";
+import { codexRouteCredentialOwnership, readPool401, restoreResponsesClientMetadata, type CodexCredentialOwnershipOptions } from "./core-auth";
 import { bindRouteReasoningReplayScope } from "./core-replay";
 import {
   conversationStateBindingFromAuth,
@@ -98,6 +116,7 @@ import { codexAuthContextLogLabel } from "../../codex/account-label";
 import { reserveWorkflowSend, workflowSendCeilingReached } from "../../lib/workflow-budget";
 import { currentWorkflowBudgetPolicy } from "../../lib/workflow-budget-config";
 import type { ResponsesTerminalStatus } from "../../bridge";
+import type { CodexWsCooldownTurn } from "./codex-ws-cooldown";
 
 export function sidecarOutcomeRecorder(
   config: OcxConfig,
@@ -125,9 +144,18 @@ export function codexLogAccountId(authCtx: CodexAuthContext): string | null {
   return authCtx.kind === "pool" || authCtx.kind === "main-pool" ? authCtx.accountId : null;
 }
 
-/** The route of the pool account this auth context sends with (`codexAccounts[].egress`), if it has one. */
 export function codexPoolAccountEgressRoute(config: OcxConfig, authCtx: CodexAuthContext) {
   return codexAccountEgressRoute(config, codexLogAccountId(authCtx));
+}
+
+/** The selected pool account partition plus its configured egress, when available. */
+export function codexPoolAccountRoute(config: OcxConfig, authCtx: CodexAuthContext) {
+  const accountId = codexLogAccountId(authCtx);
+  if (!accountId) return undefined;
+  return codexAccountEgressRoute(config, accountId) ?? {
+    id: accountId,
+    scope: `codexAccounts.${accountId}.egress`,
+  };
 }
 
 export function isFixedCodexAccount(authCtx: CodexAuthContext): boolean {
@@ -189,7 +217,11 @@ export function subscriptionPreOutputRefusalHold(
   }
   if (usesCodexForwardPoolAuth(authCtx, provider) || (authCtx.kind === "main"
     && isCanonicalOpenAiForwardProvider(provider) && transientRetryPolicyFor(provider))) {
-    return codexWsPreOutputRefusalHold(connectMs);
+    const policy = transientRetryPolicyFor(provider);
+    const configuredHoldMaxMs = provider.transientRetryOn5xx?.enabled === false
+      ? undefined
+      : provider.transientRetryOn5xx?.holdMaxMs;
+    return codexWsPreOutputRefusalHold(connectMs, undefined, policy?.holdMaxMs ?? configuredHoldMaxMs);
   }
   return undefined;
 }
@@ -209,11 +241,6 @@ export class PoolPreOutputRefusals {
     return response;
   };
 
-  /**
-   * One owner per exceptional exit of the initial ladder. A caller abort or a local budget refusal
-   * during the backoff leaves the transport-failure path writing no account health, so the refusal
-   * already observed is recorded here; any other exception keeps that path as its single writer.
-   */
   recordOnLocalExit(
     error: unknown,
     aborted: boolean,
@@ -226,10 +253,6 @@ export class PoolPreOutputRefusals {
     recordCodexPreOutputRefusalOutcome(config, authCtx, provider, this.last, modelId);
   }
 
-  /**
-   * Called right after the Pool block on every recovery pass: a projection that survived the ladder
-   * and the account move becomes the original event stream before any later reader sees it.
-   */
   restore(response: Response): Response {
     this.outcomeRecorded = isCodexWsPreOutputRefusal(response) && codexWsPreOutputRefusalOutcomeRecorded(response);
     return restoreCodexWsPreOutputRefusal(response);
@@ -240,7 +263,6 @@ export class PoolPreOutputRefusals {
 // A recovery that can publish either of two physical attempts binds the proof to the published head.
 const publishedMainQuotaDispatches = new WeakMap<Response, MainQuotaDispatch | null>();
 
-/** Bind the quota proof of the attempt whose head `published` carries; none means no proof. */
 export function bindPublishedMainQuotaDispatch(published: Response, dispatch: MainQuotaDispatch | undefined): void {
   publishedMainQuotaDispatches.set(published, dispatch ?? null);
 }
@@ -311,24 +333,6 @@ export function normalizeCodexUnsupportedModelDetail(value: string): string {
   return value.trim().replace(/\s+/gu, " ").toLocaleLowerCase("en-US");
 }
 
-
-/**
- * The model id an authenticated Codex refusal names, or `undefined` when the body is not that
- * refusal.
- *
- * Extracted rather than string-compared so the caller can learn WHICH model was refused. The
- * route and the wire can legitimately disagree: `applyCodexAccountGatedWireNormalization`
- * rewrites `gpt-daybreak-blue-latest` to `gpt-5.6-sol` before dispatch, so upstream names the
- * model it was actually sent. Building the expected sentence from `route.modelId` alone made
- * that comparison fail for the one model that is still account-gated, which silently disabled
- * both the alternate-account retry and the same-account ladder built for exactly that case.
- *
- * Accept the HTTP `detail` envelope and the `error.message` envelope emitted by the
- * WebSocket refused-create projection. Both must match the whole sentence, whitespace-collapsed
- * and case-folded, with nothing before or after it. Competing envelopes are ambiguous. No prose is
- * inferred and no other 400 shape is admitted, because a 400 is also what a malformed request
- * earns and that must never read as an entitlement fact.
- */
 export function codexUnsupportedModelFromDetail(
   status: number,
   bodyText: string,
@@ -338,6 +342,7 @@ export function codexUnsupportedModelFromDetail(
     const payload = JSON.parse(bodyText) as unknown;
     if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
     const record = payload as Record<string, unknown>;
+    if (containsCodexResponseOutput(record)) return undefined;
     const hasDetail = Object.hasOwn(record, "detail");
     const hasError = Object.hasOwn(record, "error");
     if (hasDetail === hasError) return undefined;
@@ -346,6 +351,7 @@ export function codexUnsupportedModelFromDetail(
       const error = record.error;
       if (!error || typeof error !== "object" || Array.isArray(error)) return undefined;
       const fields = error as Record<string, unknown>;
+      if (containsCodexResponseOutput(fields)) return undefined;
       if ([fields.type, fields.code].some(value => value != null && typeof value !== "string")) return undefined;
       detail = fields.message;
     }
@@ -358,29 +364,25 @@ export function codexUnsupportedModelFromDetail(
   }
 }
 
-
-/**
- * The refused model id when this response is the exact unsupported-model refusal for this
- * request, read from a bounded clone.
- *
- * Same admission rules {@link shouldRetryCodexPoolAccountModel400} always applied, which is now
- * a predicate over this: a truncated or non-display-safe body proves nothing and is refused.
- * Returning the id lets the caller record the denial against the model upstream actually named.
- */
+// The refused model id when this response is the exact unsupported-model refusal for this request,
+// read from a bounded clone.
 export async function codexPoolAccountModel400Denial(
   response: Response,
   modelId: string,
   signal?: AbortSignal,
   wireModelId?: string,
 ): Promise<string | undefined> {
-  if (response.status !== 400) return undefined;
-  // A response that must not be sent again cannot open an alternate-account retry either. The
-  // reset helper marks the answer to a spent operator replacement this way, and that turn may
-  // already have run on the first send. Same rule as the quota and transient ladders below.
-  if (isNonReplayableResponse(response)) return undefined;
+  if (isAutomaticReplayBlocked(response)) return undefined;
+  return observeCodexPoolAccountModel400Denial(response, modelId, signal, wireModelId);
+}
+
+export async function observeCodexPoolAccountModel400Denial(
+  response: Response, modelId: string, signal?: AbortSignal, wireModelId?: string,
+): Promise<string | undefined> {
+  if (response.status !== 400 || isReplayRefusalResponse(response)) return undefined;
   try {
     const body = await readBoundedResponseBody(response.clone(), { signal });
-    if (!body.displaySafe || body.truncated) return undefined;
+    if (!body.displaySafe || body.truncated || replayRefusalBodyCode(body.text)) return undefined;
     return isAllowListedCodexAccountModel400(response.status, body.text, modelId, wireModelId)
       ? codexUnsupportedModelFromDetail(response.status, body.text)
       : undefined;
@@ -442,9 +444,6 @@ export async function shouldRetryCodexPoolAccountQuota(
   // body carries no quota evidence either, but the marker is the contract, not the prose.
   if (isNonReplayableResponse(response)) return false;
   if (response.status === 402 || response.status === 429) {
-    // The response does not identify the organization or project whose quota was exhausted.
-    // Resolve the alternate before deciding whether its known workspace identity proves that an
-    // organization-scoped retry would be futile. Until then, preserve the broad #584 behaviour.
     void signal;
     return true;
   }
@@ -476,35 +475,17 @@ export async function shouldRetryCodexScopedQuotaOnAlternate(
   return code === undefined || code === "project_spend_limit_exceeded";
 }
 
-
-/**
- * A pre-stream upstream 5xx another Codex account may still be able to serve.
- *
- * `server_is_overloaded` is the shape this exists for. The ChatGPT backend refuses in a few
- * hundred milliseconds, the body carries no quota evidence, and nothing in that exchange is
- * account health — so the pool keeps choosing the same account and every request fails on it
- * while the other accounts sit idle. That is what an operator sees as the pool refusing to move.
- *
- * The status stays exactly as upstream sent it. `classifyCodexUpstreamOutcome` maps 5xx to the
- * transient class, so the account earns an ordinary failure streak and `upstreamFailoverThreshold`
- * decides when it is soft-avoided, rather than a quota cooldown it never earned.
- *
- * Deliberately narrow. {@link isNonReplayableResponse} still refuses: a post-send WebSocket
- * gateway status means the body already reached the origin, so sending it from a second account
- * could duplicate a turn the origin may still be running. A 5xx whose body confirms quota is not
- * routed here either — {@link shouldRetryCodexPoolAccountQuota} classifies that one first and
- * carries the cooldown with it.
- *
- * A WebSocket refusal reaches this predicate only as the opt-in pre-output projection (#6969): the
- * upstream itself ended the turn with a structured 5xx while nothing but empty lifecycle frames had
- * been relayed. It carries no non-replayable marker because nothing could have been observed.
- */
+/** A pre-stream upstream 5xx another Codex account may still be able to serve. */
 export function shouldRetryCodexPoolAccountTransient(response: Response): boolean {
   return !isNonReplayableResponse(response) && isTransientUpstreamStatus(response.status);
 }
 
 
+export const CODEX_POOL_TRAVERSAL_MAX_ACCOUNTS = 4;
+export const CODEX_POOL_TRAVERSAL_ADMISSION_MS = 30_000;
+
 export interface CodexPoolAccountRetryArgs {
+  traversal?: { visited: Set<string>; identities: CodexCollisionIdentity[]; deadline: number; accountRejected: boolean };
   /** Sanitized caller input, before any selected Pool credential was materialized. */
   callerAuthHeaders: Headers;
   config: OcxConfig;
@@ -535,20 +516,14 @@ export interface CodexPoolAccountRetryArgs {
     workflowRootId?: string;
     /** Compact recovery keeps client metadata even on adapters that do not forward by default. */
     compactionRecoveryKind?: "compaction-v1" | "compaction-v2";
+    codexWsCooldown?: CodexWsCooldownTurn;
   };
   firstAuthCtx: Extract<CodexAuthContext, { kind: "pool" | "main-pool" }>;
   firstResponse: Response;
   outcomeStatus: number;
   /** Remaining physical sends under the explicit provider total, if configured. */
   configuredSendsRemaining?: number;
-  /**
-   * Forbid resolving a DIFFERENT account for this retry.
-   *
-   * Set when a stored Pool 401 already spent this logical request's account budget on its own
-   * refresh and replay. The same-account gated-model retry above stays available, because it
-   * sends to the account that was already paying; only the alternate-account resolution below is
-   * out of budget.
-   */
+  /** Forbid resolving a DIFFERENT account for this retry. */
   sameAccountOnly?: boolean;
   upstream: AbortController;
   connectMs: number;
@@ -574,7 +549,7 @@ export type CodexPoolAccountRetryResult =
     upstreamResponse: Response;
     selectedForwardHeaders: Headers;
   }
-  | { kind: "no-alternate" }
+  | { kind: "no-alternate"; upstreamResponse?: Response }
   | {
     kind: "transport";
     error: unknown;
@@ -606,59 +581,13 @@ export async function resolveCodexRetryModelEntitlements(
 }
 
 
-export const CODEX_ACCOUNT_GATED_CANONICAL_WIRE_MODELS: ReadonlyMap<string, string> = new Map([
-  // The authenticated catalog currently advertises Daybreak Blue, while successful responses
-  // identify the serving model as gpt-5.6-sol. Sending the selector itself is shard-dependent:
-  // live traffic can receive the exact unsupported-model 400 repeatedly from the same entitled
-  // account. Keep Daybreak as the admission/catalog identity, but use the stable serving id on
-  // the credential-bearing wire after entitlement selection has completed.
-  ["gpt-daybreak-blue-latest", "gpt-5.6-sol"],
-]);
-
-
-export function codexAccountGatedCanonicalWireModel(modelId: string): string | undefined {
-  const exact = CODEX_ACCOUNT_GATED_CANONICAL_WIRE_MODELS.get(modelId);
-  if (exact) return exact;
-  for (const [selector, wireModel] of CODEX_ACCOUNT_GATED_CANONICAL_WIRE_MODELS) {
-    if (slugsEquivalent(modelId, selector)) return wireModel;
-  }
-  return undefined;
-}
-
-
-export function applyCodexAccountGatedWireNormalization(parsed: OcxParsedRequest, route: RouteResult, logCtx?: RequestLogContext): void {
-  if (!isCanonicalOpenAiForwardProvider(route.provider)) return;
-  const wireModel = codexAccountGatedCanonicalWireModel(route.modelId);
-  if (!wireModel) return;
-
-  if (logCtx) {
-    logCtx.preserveResolvedModelFromRoute = true;
-    delete logCtx.resolvedModel;
-    logCtx.wireModel = wireModel;
-  }
-  parsed.modelId = wireModel;
-  if (!parsed._rawBody || typeof parsed._rawBody !== "object") return;
-  const raw = parsed._rawBody as Record<string, unknown>;
-  raw.model = wireModel;
-  // Daybreak's authenticated catalog does not advertise retention support, and the upstream
-  // rejects this optional Codex hint before model execution. Removing it preserves request
-  // semantics while avoiding an otherwise terminal pre-stream 400.
-  delete raw.prompt_cache_retention;
-}
-
-
-/**
- * Workspace-denial evidence for a 403, read from the upstream body.
- *
- * #1789: a valid K12 credential gets 403 `codex_workspace_access_denied` on a routed prompt.
- * Without this the account is quarantined for reauthentication, which cannot fix a workspace
- * grant and loops forever. Fails closed: an unreadable body keeps the historical handling.
- */
-export async function codexDenialOutcomeMeta(response: Response): Promise<{ denial?: "workspace" | "entitlement" }> {
+/** Keep an ambiguous HTTP 403 request-local while retaining the WebSocket prelude policy. */
+export async function codexDenialOutcomeMeta(response: Response): Promise<Pick<CodexUpstreamOutcomeMeta, "denial">> {
   if (response.status !== 403) return {};
   const { classifyCodexPreStreamRejection } = await import("../../codex/quota-rejection");
-  const rejection = await classifyCodexPreStreamRejection(response);
-  return rejection.denial ? { denial: rejection.denial } : {};
+  const { denial } = await classifyCodexPreStreamRejection(response);
+  if (denial) return { denial };
+  return isCodexWsPreludeProjection(response) ? {} : { denial: "ambiguous" };
 }
 
 
@@ -676,12 +605,6 @@ export function codexQuotaOutcomeMeta(response: Response): {
   };
 }
 
-
-/**
- * A reset timestamp describes a quota window, not an explicit instruction to
- * stop using the whole account. A combo may therefore try a later model in the
- * same request, while Retry-After and headerless quota failures remain blocking.
- */
 export function shouldDeferCodexResetDerivedCooldown(response: Response, enabled?: boolean): boolean {
   return enabled === true
     && (response.status === 429 || response.status === 402)
@@ -689,10 +612,26 @@ export function shouldDeferCodexResetDerivedCooldown(response: Response, enabled
 }
 
 
-/**
- * One bounded alternate-account retry for Codex pool auth. Used for allow-listed
- * model-400 and for pre-stream 429/402 quota failures (#584).
- */
+function recordWrappedCodexQuotaOutcome(
+  config: OcxConfig,
+  authCtx: Extract<CodexAuthContext, { kind: "pool" | "main-pool" }>,
+  firstResponse: Response,
+  outcomeStatus: number,
+  modelId: string,
+): void {
+  if (outcomeStatus === firstResponse.status || (outcomeStatus !== 429 && outcomeStatus !== 402)) return;
+  recordCodexUpstreamOutcome(config, authCtx.accountId, outcomeStatus, {
+    ...codexQuotaOutcomeMeta(firstResponse),
+    ...codexFailureWindowOutcomeMeta(authCtx),
+    threadId: authCtx.affinityKey,
+    modelId,
+    probeLeaseId: codexProbeLeaseId(authCtx),
+    probeQuotaScope: codexProbeQuotaScope(authCtx),
+    transientProbe: codexTransientProbeGrant(authCtx),
+    writerGeneration: authCtx.writerGeneration,
+  });
+}
+
 export async function retryCodexPoolOnAlternateAccount(
   args: CodexPoolAccountRetryArgs,
 ): Promise<CodexPoolAccountRetryResult> {
@@ -702,6 +641,14 @@ export async function retryCodexPoolOnAlternateAccount(
   } = args;
   const inboundWire = options.inboundWire ?? "responses";
   const entitlementResolver = options.resolveCodexModelEntitlements ?? resolveCodexModelEntitlements;
+  const traversal = args.traversal;
+  if (traversal) {
+    traversal.visited.add(firstAuthCtx.accountId);
+    const firstIdentity = codexPoolAccountCollisionIdentity(config, firstAuthCtx.accountId, firstAuthCtx);
+    if (firstIdentity && !codexCollisionIdentityMatchesAny(firstIdentity, traversal.identities)) {
+      traversal.identities.push(firstIdentity);
+    }
+  }
   let retryAuthCtx: CodexAuthContext | undefined;
   // A transient 5xx must record even when this request cannot move: the ordinary terminal
   // recorder only fires for an OK event-stream body, so a pre-stream refusal would otherwise
@@ -729,23 +676,15 @@ export async function retryCodexPoolOnAlternateAccount(
   // terminal recorder sees only that wire status and would misclassify it as transient,
   // leaving the exhausted account immediately selectable next turn.
   const recordWrappedQuotaOutcome = (): void => {
-    if (outcomeStatus === firstResponse.status || (outcomeStatus !== 429 && outcomeStatus !== 402)) return;
-    recordCodexUpstreamOutcome(config, firstAuthCtx.accountId, outcomeStatus, {
-      ...codexQuotaOutcomeMeta(firstResponse),
-      ...codexFailureWindowOutcomeMeta(firstAuthCtx),
-      threadId: firstAuthCtx.affinityKey,
-      modelId: route.modelId,
-      probeLeaseId: codexProbeLeaseId(firstAuthCtx),
-      probeQuotaScope: codexProbeQuotaScope(firstAuthCtx),
-      transientProbe: codexTransientProbeGrant(firstAuthCtx),
-      writerGeneration: firstAuthCtx.writerGeneration,
-    });
+    recordWrappedCodexQuotaOutcome(config, firstAuthCtx, firstResponse, outcomeStatus, route.modelId);
   };
-  if (args.configuredSendsRemaining === 0) {
+  if (args.configuredSendsRemaining === 0 || (traversal && (traversal.visited.size >= CODEX_POOL_TRAVERSAL_MAX_ACCOUNTS || Date.now() >= traversal.deadline))) {
     recordWrappedQuotaOutcome();
     recordUnmovedTransientOutcome();
     return { kind: "no-alternate" };
   }
+  const nativeBlue = !isCodexDaybreakAlias(route.modelId) && requestsNativeDaybreak(route.provider, parsed._rawBody);
+  const daybreak = nativeBlue || isCodexDaybreakAlias(route.modelId);
   if (outcomeStatus === 400 && ACCOUNT_GATED_NATIVE_OPENAI_MODELS.has(route.modelId)) {
     invalidateCodexModelEntitlementsForAccount(firstAuthCtx.accountId);
     let refreshed;
@@ -760,7 +699,9 @@ export async function retryCodexPoolOnAlternateAccount(
       releaseCodexAuthContextProbeLease(firstAuthCtx);
       throw error;
     }
-    if (entitledCodexAccountIdsForModel(refreshed, route.modelId)?.has(firstAuthCtx.accountId)) {
+    const refreshedGrants = daybreak ? daybreakEligibleAccounts(refreshed, parsed.modelId, nativeBlue)
+      : entitledCodexAccountIdsForModel(refreshed, route.modelId);
+    if (refreshedGrants?.has(firstAuthCtx.accountId)) {
       // The authenticated roster still grants this exact model. Retry on the same account:
       // upstream shards can briefly disagree during a gated-model rollout, but a pre-stream 400
       // proves no output was committed and keeps this replay bounded.
@@ -769,7 +710,7 @@ export async function retryCodexPoolOnAlternateAccount(
   }
   // Exact account selectors may retry the same confirmed account above, but must never resolve
   // an alternate. Quota failures and a refreshed entitlement miss remain terminal.
-  if (!retryAuthCtx && (firstAuthCtx.fixedAccount || args.sameAccountOnly === true)) {
+  if (!retryAuthCtx && (firstAuthCtx.fixedAccount || config.activeCodexAccountPinned === firstAuthCtx.accountId || args.sameAccountOnly === true)) {
     recordUnmovedTransientOutcome();
     return { kind: "no-alternate" };
   }
@@ -784,20 +725,19 @@ export async function retryCodexPoolOnAlternateAccount(
     recordUnmovedTransientOutcome();
     return { kind: "no-alternate" };
   }
-  // An account move is the guarded profile's fourth send and draws the single shared
-  // final-recovery reserve. Nothing bounded it per request before: `excludeAccountId` excludes
-  // only the account that just failed, and the caller's recovery loop can return here after the
-  // alternate fails too, so one request could walk the pool an account at a time. The permit is
-  // consumed immediately before the physical send, so a resolution that finds no alternate
-  // costs nothing.
   const executionBudget = isRequestExecutionBudget(args.options.sendBudget)
     ? args.options.sendBudget
     : undefined;
   let accountMovePermit: SingleUseDispatchPermit | undefined;
   if (!retryAuthCtx && executionBudget) {
+    const accountRejection = traversal?.accountRejected && executionBudget.policy.accountRejectionTraversal === true;
+    const routeKey = `${route.providerName}|${route.modelId}`;
+    // A transport may already have reported the initial send numerically.
+    // Seed its target so the first move observes explicit transition limits.
+    executionBudget.bindPrepaidTarget?.(routeKey);
     const decision = executionBudget.reserveDispatch({
-      sendClass: "account-failover",
-      targetKey: `${route.providerName}|${route.modelId}|alternate-account`,
+      sendClass: accountRejection ? "account-rejection" : "account-failover",
+      targetKey: accountRejection ? routeKey : `${routeKey}|alternate-account|${traversal?.visited.size ?? 1}`,
       freshRetrySpend: args.configuredSendsRemaining !== undefined,
     });
     if (!decision.allowed) {
@@ -814,11 +754,15 @@ export async function retryCodexPoolOnAlternateAccount(
         config,
         "pool",
         {
+          serviceTier: parsed.options.jevQuotaPacing ? undefined : parsed.options.serviceTier,
           excludeAccountId: firstAuthCtx.accountId,
+          excludeAccountIds: traversal?.visited,
+          excludeIdentities: traversal?.identities,
           signal: options.abortSignal,
           admission: options.admission,
           codexAuthPolicy: options.codexAuthPolicy,
           modelId: route.modelId,
+          ...(daybreak ? { daybreakSelection: { model: parsed.modelId, native: nativeBlue } } : {}),
           requestScopedMainCredential: codexRouteCredentialOwnership(callerAuthHeaders, config, {
             provider: route.provider, codexAccountMode: "pool",
           }, options).requestScopedMainCredential,
@@ -866,6 +810,19 @@ export async function retryCodexPoolOnAlternateAccount(
     return { kind: "no-alternate" };
   }
 
+  const retryIdentity = retryAuthCtx.kind === "main"
+    ? callerCodexCollisionIdentity(callerAuthHeaders)
+    : codexPoolAccountCollisionIdentity(config, retryAuthCtx.accountId, retryAuthCtx);
+  if (retryAuthCtx !== firstAuthCtx && traversal
+    && ((retryAuthCtx.accountId && traversal.visited.has(retryAuthCtx.accountId))
+      || codexCollisionIdentityMatchesAny(retryIdentity, traversal.identities))) {
+    recordWrappedQuotaOutcome();
+    recordUnmovedTransientOutcome();
+    accountMovePermit?.release();
+    releaseCodexAuthContextProbeLease(retryAuthCtx);
+    return { kind: "no-alternate" };
+  }
+
   if (
     (outcomeStatus === 429 || outcomeStatus === 402)
     && !await shouldRetryCodexScopedQuotaOnAlternate(
@@ -890,7 +847,7 @@ export async function retryCodexPoolOnAlternateAccount(
   // The scope classification above reads the rejection body asynchronously, so the
   // request may have been cancelled while it ran. Re-check before the send below
   // mutates routing state or spends the alternate on a caller that is gone.
-  if (options.abortSignal?.aborted) {
+  if (options.abortSignal?.aborted || (traversal && Date.now() >= traversal.deadline)) {
     recordWrappedQuotaOutcome();
     recordUnmovedTransientOutcome();
     accountMovePermit?.release();
@@ -990,12 +947,20 @@ export async function retryCodexPoolOnAlternateAccount(
   }
   let request;
   try {
+    bindCodexDaybreakWire(retryAdapter, retryProvider, route.modelId, retryAuthCtx, options.admission?.source === "bearer", nativeBlue);
+    // A moved account has its own quota history: choose the tier again before rebuilding.
+    applyJevQuotaPacing(parsed, { provider: retryProvider, modelId: route.modelId }, retryAuthCtx, Date.now(), config, retryHeaders, options.codexAuthPolicy);
     request = await retryAdapter.buildRequest(parsed, {
       headers: retryHeaders,
       providerName: route.providerName,
       translatorBudget: options.translatorBudget,
     });
   } catch (error) {
+    if (error instanceof CodexDaybreakSelectionError) {
+      accountMovePermit?.release();
+      releaseCodexAuthContextProbeLease(retryAuthCtx);
+      return { kind: "no-alternate" };
+    }
     if (!(error instanceof CodexInstallationIdUnavailableError)) throw error;
     accountMovePermit?.release();
     releaseCodexAuthContextProbeLease(firstAuthCtx);
@@ -1010,7 +975,7 @@ export async function retryCodexPoolOnAlternateAccount(
   // upstream shards even while the authenticated roster continues to grant the model. Permit
   // seven additional same-account sends (eight total including the original), re-checking the
   // exact allow-listed body and fresh entitlement before every later send. Alternate-account and
-  // quota recovery retain their historical one-send bound.
+  // quota recovery each send once per invocation.
   //
   // The ladder replays to the SAME account, so it must reserve under the same target key the
   // other legs use. Folding the account id in made every rung read as a target change, which
@@ -1024,6 +989,10 @@ export async function retryCodexPoolOnAlternateAccount(
   const workflowObserved = sameAccountRecovery?.workflowCountObserved
     ?? (executionBudget && hasWorkflowSendObserver(executionBudget));
   const claimRetrySend = (permit?: SingleUseDispatchPermit): boolean => {
+    if (traversal && retryAuthCtx !== firstAuthCtx && Date.now() >= traversal.deadline) {
+      permit?.release();
+      return false;
+    }
     const workflowPolicy = currentWorkflowBudgetPolicy();
     // Legacy permits cannot refund after use(). Check the root first, then use the permit
     // and reserve the root in this same synchronous turn. A failed permit claims no root
@@ -1051,20 +1020,51 @@ export async function retryCodexPoolOnAlternateAccount(
     sealCredentialRefusal(logCtx, firstResponse.status, moveRecovery);
   }
   let upstreamResponse = firstResponse;
+  const claimAtPhysicalDispatch = daybreak && isCanonicalOpenAiForwardProvider(retryProvider);
+  // Confirmed quota moves whose first account is already cooled get a separate per-destination
+  // allowance of 3 unanswered moves (later requests wait for that answer). Model 400s, deferred
+  // combo cooldowns, and transient 5xx storms stay on the shared recovery ratio window (#4701).
+  const quotaBurstMoveEligible = (outcomeStatus === 429 || outcomeStatus === 402)
+    && !deferFirstOutcome
+    && movedAccount;
   try {
     while (true) {
+      let burstLease: BurstMoveLease | undefined;
       // Only an account move can draw the final-recovery reserve and the pool-wide recovery window.
       if (accountMovePermit) {
-        // The pool-wide recovery window is consulted BEFORE the request-local permit is used.
-        // `reserveDispatch` charges at reservation time and `release()` is the only way back, so
-        // using the permit first and refusing afterwards would spend a send the request never
-        // made. An account move is recovery traffic like any other: one request's own budget
-        // cannot see that a thousand other requests are moving at the same moment, which is
-        // precisely the amplification this window exists to bound (#4701).
-        //
-        // A refusal here is not a new failure mode: "no alternate was available" is already the
-        // outcome when the pool has nowhere to move this request to, and it is handled.
-        if (!classifyPoolRecoveryDispatch("retry").admitted) {
+        // The pool-wide recovery window (or per-destination quota burst allowance) is consulted
+        // BEFORE the request-local permit is used. `reserveDispatch` charges at reservation time
+        // and `release()` is the only way back, so using the permit first and refusing afterwards
+        // would spend a send the request never made.
+        if (quotaBurstMoveEligible) {
+          const destinationKey = retryAuthCtx.accountId ?? "__caller_main__";
+          const burst = await acquirePoolAccountMoveBurstSlot(destinationKey, {
+            signal: upstream.signal,
+            deadlineAt: traversal?.deadline,
+          });
+          if (!burst.admitted) {
+            accountMovePermit.release();
+            accountMovePermit = undefined;
+            releaseCodexAuthContextProbeLease(retryAuthCtx);
+            recordUnmovedTransientOutcome();
+            return { kind: "no-alternate" };
+          }
+          burstLease = burst.lease;
+          const destinationCooledWhileWaiting = (retryAuthCtx.kind === "pool" || retryAuthCtx.kind === "main-pool")
+            && !retryAuthCtx.probeLeaseId
+            && getCodexQuotaHealthSnapshot(retryAuthCtx.accountId, retryAuthCtx.quotaScope, Date.now())?.cooldownUntil !== undefined;
+          if (upstream.signal.aborted
+            || (traversal && Date.now() >= traversal.deadline)
+            || destinationCooledWhileWaiting) {
+            burstLease.settle("neutral");
+            burstLease = undefined;
+            accountMovePermit.release();
+            accountMovePermit = undefined;
+            releaseCodexAuthContextProbeLease(retryAuthCtx);
+            recordUnmovedTransientOutcome();
+            return { kind: "no-alternate" };
+          }
+        } else if (!classifyPoolRecoveryDispatch("retry").admitted) {
           accountMovePermit.release();
           accountMovePermit = undefined;
           // The alternate context was resolved and will not send. Hand back whatever recovery
@@ -1080,6 +1080,7 @@ export async function retryCodexPoolOnAlternateAccount(
           freshRetrySpend: true,
         }) : undefined;
       if (rung && !rung.allowed) {
+        burstLease?.settle("neutral");
         if (retrySendCount > 0) break;
         releaseCodexAuthContextProbeLease(retryAuthCtx);
         return { kind: "no-alternate" };
@@ -1087,28 +1088,43 @@ export async function retryCodexPoolOnAlternateAccount(
       const permit = accountMovePermit ?? (rung?.allowed ? rung.permit : undefined);
       accountMovePermit = undefined;
       try {
+        let budgetRefusal: SendBudgetExhaustedError | undefined;
         const dispatch = async (): Promise<Response | undefined> => {
           // Spend admission must see the credential the retry will use. Restore the original
           // label if admission refuses, while leaving that original response readable.
-          const previousLabel = logCtx.accountLogLabel;
           const sendingLabel = codexAuthContextLogLabel(retryAuthCtx, config);
-          logCtx.accountLogLabel = sendingLabel;
-          try {
-            if (!claimRetrySend(permit)) return undefined;
-          } finally { logCtx.accountLogLabel = previousLabel; }
-          await upstreamResponse.body?.cancel().catch(() => undefined);
+          const claim = (): boolean => {
+            const previousLabel = logCtx.accountLogLabel;
+            logCtx.accountLogLabel = sendingLabel;
+            try { return claimRetrySend(permit); }
+            finally { logCtx.accountLogLabel = previousLabel; }
+          };
+          if (claimAtPhysicalDispatch) {
+            upstreamResponse = await retainPacedRetryResponse(upstreamResponse, upstream.signal);
+          } else {
+            if (!claim()) return undefined;
+            await upstreamResponse.body?.cancel().catch(() => undefined);
+          }
           return await fetchWithHeaderTimeout(
             request.url,
             { method: request.method, headers: request.headers, body: request.body },
             upstream.signal,
             connectMs,
             stream,
-            providerFetch(retryProvider, options.codexWsRuntimeIdentity, { account: () => codexPoolAccountEgressRoute(config, retryAuthCtx),
+            providerFetch(retryProvider, options.codexWsRuntimeIdentity, { account: () => codexPoolAccountRoute(config, retryAuthCtx),
+              codexWsCooldown: options.codexWsCooldown,
               httpOnly,
               providerName: route.providerName,
               modelId: route.modelId,
               onPhysicalDispatch: body => {
                 upstream.signal.throwIfAborted();
+                if (claimAtPhysicalDispatch) {
+                  if (!claim()) {
+                    budgetRefusal = new SendBudgetExhaustedError();
+                    throw budgetRefusal;
+                  }
+                  void upstreamResponse.body?.cancel().catch(() => undefined);
+                }
                 args.onPhysicalSend?.(request, body);
                 logCtx.accountLogLabel = sendingLabel;
                 if (retrySendCount === 0) {
@@ -1133,11 +1149,14 @@ export async function retryCodexPoolOnAlternateAccount(
                   noteProviderAttemptSend(logCtx, route.providerName, retryProvider, logCtx.usageLogInputTokens, moveRecovery);
                 }
               },
+              onWireSend: createPacingDispatchObserver(config, { provider: retryProvider, modelId: route.modelId },
+                { authCtx: retryAuthCtx }, parsed, () => request),
               preOutputRefusalHold: args.preOutputRefusalHold,
               accountAutoPause: (name, provider, headers) => captureAccountAutoPauseAttempt(name, provider, { config, codex: retryAuthCtx }, headers),
               onCodexWsQuota: codexWsQuotaObserver(retryAuthCtx, retryProvider, route.modelId),
               beforeDispatch: isCanonicalOpenAiForwardProvider(retryProvider)
-                ? createCodexAuthDispatchGuard(retryAuthCtx, options.codexAuthPolicy ?? config, route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
+                ? createPacedDispatchGuard(parsed, request, retryAuthCtx, options.codexAuthPolicy ?? config,
+                  route.modelId, options.admission, options.visionDescribeTerminal === true) : undefined,
             }),
             // Credential-bearing forward send: never follow a redirect into a
             // dead-host rejection after the credential was seen (#914).
@@ -1146,42 +1165,53 @@ export async function retryCodexPoolOnAlternateAccount(
         };
         // Keep the physical producer open through the fetch; use() without its executor span
         // closes it immediately and loses the selected start before a credential rebind.
-        const response = permit?.execute ? await permit.execute(dispatch) : await dispatch();
+        const response = await (permit?.execute ? permit.execute(dispatch) : dispatch()).catch(error => {
+          if (budgetRefusal && error === budgetRefusal) return undefined;
+          throw error;
+        });
         if (!response) {
+          burstLease?.settle("neutral");
           if (retrySendCount > 0) break;
           releaseCodexAuthContextProbeLease(retryAuthCtx);
           recordUnmovedTransientOutcome();
-          return { kind: "no-alternate" };
+          return { kind: "no-alternate", upstreamResponse };
         }
+        burstLease?.settle(response.ok ? "healthy" : "failed");
         upstreamResponse = response;
       } catch (error) {
+        burstLease?.settle(upstream.signal.aborted ? "neutral" : "failed");
         // Only the forward send is a transport boundary. Entitlement resolver throws below are
         // deliberately outside this catch so programming errors retain their original path.
+        if (claimAtPhysicalDispatch) await upstreamResponse.body?.cancel().catch(() => undefined);
         return { kind: "transport", error, authCtx: retryAuthCtx };
       } finally {
+        burstLease?.settle("neutral");
         permit?.release();
       }
       retrySendCount += 1;
       args.onResponse?.(upstreamResponse, retryAuthCtx, request);
+      await readPool401(retryAuthCtx, upstreamResponse, upstream.signal);
       // The alternate account can refuse the same model, and that refusal is evidence about the
       // account that produced it. Read BEFORE the ladder's own break, so the ordinary
       // single-retry path -- every flagship model, which is the #4906 case -- records it too
       // rather than only the gated ladder below. Without this the pool learns nothing from a
       // refusal and the next request repeats the same selection.
-      const retryModelDenial = await codexPoolAccountModel400Denial(
+      await hasUpstreamReplayRefusal(upstreamResponse, upstream.signal, { requireCompleteBody: true });
+      const retryModelDenial = await observeCodexPoolAccountModel400Denial(
         upstreamResponse,
         route.modelId,
         options.abortSignal,
         parsed.modelId,
       );
-      if (retryModelDenial !== undefined) {
+      if (retryModelDenial !== undefined && (retryAuthCtx.kind !== "main-pool"
+        || (retryAuthCtx.mainQuotaDispatch && isMainQuotaDispatchLive(retryAuthCtx.mainQuotaDispatch)))) {
         recordCodexModelDenialEvidence(
           retryAuthCtx.accountId,
           retryModelDenial,
           retryAuthCtx.kind === "pool" ? retryAuthCtx.generation : undefined,
         );
       }
-      if (!retrySameConfirmedAccount || retrySendCount >= maxRetrySends) break;
+      if (isAutomaticReplayBlocked(upstreamResponse) || !retrySameConfirmedAccount || retrySendCount >= maxRetrySends) break;
       // Caller-owned main is an alternate-account replay and can never enter the bounded
       // same-stored-account 400 loop above. Keep that invariant explicit for the account-id reads.
       if (retryAuthCtx.kind === "main") break;
@@ -1201,7 +1231,9 @@ export async function retryCodexPoolOnAlternateAccount(
         releaseCodexAuthContextProbeLease(retryAuthCtx);
         throw error;
       }
-      if (!entitledCodexAccountIdsForModel(refreshed, route.modelId)?.has(retryAuthCtx.accountId)) break;
+      const grants = daybreak ? daybreakEligibleAccounts(refreshed, parsed.modelId, nativeBlue)
+        : entitledCodexAccountIdsForModel(refreshed, route.modelId);
+      if (!grants?.has(retryAuthCtx.accountId)) break;
     }
   } finally {
     request.releaseBodyObservation?.();
@@ -1220,6 +1252,13 @@ export async function retryCodexPoolOnAlternateAccount(
     // still need the first account for its next target.
     recordFirstOutcome();
   }
+  bindCodexRescuingAccount({
+    firstAuthCtx,
+    retryAuthCtx,
+    outcomeStatus,
+    succeeded: upstreamResponse.ok,
+    modelId: route.modelId,
+  });
   return {
     kind: "retried",
     authCtx: retryAuthCtx,
@@ -1227,6 +1266,38 @@ export async function retryCodexPoolOnAlternateAccount(
     upstreamResponse,
     selectedForwardHeaders: retryHeaders,
   };
+}
+
+/**
+ * Keep the conversation on the stored Pool account that rescued a 429 or 402 move.
+ * Binds only when no live binding already exists for this thread and matching quota scope
+ * (never overwriting a concurrent or independent-scope binding), and never for caller-owned
+ * `main` credentials or request-owned affinity keys.
+ */
+export function bindCodexRescuingAccount(args: {
+  firstAuthCtx: CodexAuthContext;
+  retryAuthCtx: CodexAuthContext;
+  outcomeStatus: number;
+  succeeded: boolean;
+  modelId?: string;
+  now?: number;
+}): void {
+  const { firstAuthCtx, retryAuthCtx, outcomeStatus, succeeded, modelId } = args;
+  if (!succeeded || (outcomeStatus !== 429 && outcomeStatus !== 402)) return;
+  if (retryAuthCtx.kind !== "pool" && retryAuthCtx.kind !== "main-pool") return;
+  if (firstAuthCtx.kind !== "pool" && firstAuthCtx.kind !== "main-pool") return;
+  if (retryAuthCtx.fixedAccount || firstAuthCtx.accountId === retryAuthCtx.accountId) return;
+  const threadId = firstAuthCtx.affinityKey ?? retryAuthCtx.affinityKey;
+  if (!threadId || isRequestOwnedAffinityKey(threadId)) return;
+  const firstScope = firstAuthCtx.quotaScope;
+  const retryScope = retryAuthCtx.quotaScope ?? codexQuotaScopeForModel(modelId);
+  if (firstScope !== undefined && retryScope !== firstScope) return;
+  const now = args.now ?? Date.now();
+  if (retryAuthCtx.kind === "pool" && !isCodexAccountGenerationLive(retryAuthCtx.accountId, retryAuthCtx.generation)) return;
+  if (!isHealthAccountAdmissible(retryAuthCtx.accountId, retryAuthCtx.writerGeneration)) return;
+  const existing = getThreadAffinity(threadId, retryScope);
+  if (existing && !isThreadAffinityExpired(existing, now) && isThreadAffinityGenerationLive(existing)) return;
+  bindThreadAffinity(threadId, retryAuthCtx.accountId, now, retryScope);
 }
 
 
@@ -1267,20 +1338,16 @@ export function codexForwardTerminalOutcomeRecorder(
       });
       return;
     }
-    // status === "completed" or "failed": use the semantic HTTP status derived
-    // from the terminal SSE error payload (httpStatusFromTerminalError in
-    // request-log inspection) instead of collapsing every non-completed terminal
-    // to 502. A 400 invalid_request_error must not soft-avoid the account or
-    // rebind threads — only genuine transport/5xx failures should trigger
-    // transient health recording.
-    // httpStatusOverride: the combo WS path inspects SSE payloads into the parent
-    // logCtx, but this recorder closes over the child logCtx. The caller passes
-    // the parent's terminalHttpStatus so the semantic status is not lost.
+    // status === "completed" or "failed": use the semantic HTTP status derived from the terminal SSE
+    // error payload (httpStatusFromTerminalError in request-log inspection) instead of collapsing
+    // every non-completed terminal to 502.
     const outcome = status === "completed"
       ? 200
       : (quotaStatus ?? httpStatusOverride ?? logCtx?.terminalHttpStatus ?? 502);
     recordCodexUpstreamOutcome(config, authCtx.accountId, outcome, {
       ...windowMeta,
+      ...((outcome === 429 || outcome === 402) && logCtx?.terminalResetAt !== undefined
+        ? { resetAt: logCtx.terminalResetAt } : {}),
       threadId: authCtx.affinityKey,
       fixedAccount: authCtx.fixedAccount,
       modelId,
@@ -1294,4 +1361,104 @@ export function codexForwardTerminalOutcomeRecorder(
       ...(authCtx.kind === "pool" ? { credentialGeneration: authCtx.generation } : {}),
     });
   };
+}
+
+export interface CodexPoolTraversalState {
+  visited: Set<string>;
+  identities: CodexCollisionIdentity[];
+  deadline: number;
+}
+
+export async function rotateCodexPoolOnRefusals(args: {
+  traversal: CodexPoolTraversalState;
+  upstreamResponse: Response;
+  authCtx: CodexAuthContext;
+  callerAuthHeaders: Headers;
+  config: OcxConfig;
+  route: RouteResult;
+  parsed: OcxParsedRequest;
+  logCtx: RequestLogContext;
+  options: CodexPoolAccountRetryArgs["options"];
+  codex401ReplayKind: string | null | undefined;
+  configuredSendsRemaining: () => number | undefined;
+  upstream: AbortController;
+  connectMs: number;
+  stream: boolean;
+  httpOnly: boolean;
+  preOutputRefusalHold: () => CodexWsPreOutputRefusalHold | undefined;
+  observeModelDenial: (response: Response, authCtx: Extract<CodexAuthContext, { kind: "pool" | "main-pool" }>) => Promise<unknown>;
+  onPhysicalSend: CodexPoolAccountRetryArgs["onPhysicalSend"];
+  onResponse: CodexPoolAccountRetryArgs["onResponse"];
+  onRetried: (retry: Extract<CodexPoolAccountRetryResult, { kind: "retried" }>) => void;
+}): Promise<{ kind: "done"; upstreamResponse: Response } | { kind: "transport"; authCtx: CodexAuthContext; error: unknown }> {
+  let upstreamResponse = args.upstreamResponse;
+  let authCtx = args.authCtx;
+  while (!isReplayRefusalResponse(upstreamResponse) && usesCodexForwardPoolAuth(authCtx, args.route.provider)) {
+    let poolRetryOutcome: number | undefined;
+    const model400Denial = await args.observeModelDenial(upstreamResponse, authCtx);
+    if (wasAccountAutoPaused(upstreamResponse)) {
+      poolRetryOutcome = upstreamResponse.status;
+    } else if (model400Denial !== undefined) {
+      poolRetryOutcome = 400;
+    } else if (!authCtx.fixedAccount && await shouldRetryCodexPoolAccountQuota(upstreamResponse, args.options.abortSignal)) {
+      // Pre-stream only: once SSE has begun, mid-stream quota stays terminal.
+      // ChatGPT sometimes wraps quota exhaustion in a generic 5xx. Normalize only
+      // body-confirmed cases to quota evidence so cooldown and rotation both apply.
+      poolRetryOutcome = upstreamResponse.status >= 500 ? 429 : upstreamResponse.status;
+    } else if (!authCtx.fixedAccount && shouldRetryCodexPoolAccountTransient(upstreamResponse)) {
+      // A plain transient 5xx the same-account retry layer could not absorb. Keep the real
+      // status so it records as transient rather than quota.
+      poolRetryOutcome = upstreamResponse.status;
+    }
+
+    const quotaRotationScope = poolRetryOutcome !== undefined
+      ? await codexQuotaRotationScope(upstreamResponse, args.options.abortSignal, poolRetryOutcome) : undefined;
+    if (poolRetryOutcome !== undefined && quotaRotationScope !== "non_account" && !isAutomaticReplayBlocked(upstreamResponse)) {
+      // A stored Pool replay precludes an account move. The gated-model ladder may continue
+      // on the same confirmed account.
+      const storedReplaySpent = args.codex401ReplayKind === "stored" && !wasAccountAutoPaused(upstreamResponse);
+      const previousPoolAccountId = authCtx.accountId;
+      const traversableRefusal = model400Denial !== undefined || quotaRotationScope === "account";
+      const retry = await retryCodexPoolOnAlternateAccount({
+        traversal: { ...args.traversal, accountRejected: traversableRefusal },
+        callerAuthHeaders: args.callerAuthHeaders,
+        config: args.config,
+        route: args.route,
+        parsed: args.parsed,
+        logCtx: args.logCtx,
+        options: args.options,
+        firstAuthCtx: authCtx,
+        firstResponse: upstreamResponse,
+        outcomeStatus: poolRetryOutcome,
+        configuredSendsRemaining: args.configuredSendsRemaining(),
+        sameAccountOnly: storedReplaySpent,
+        upstream: args.upstream,
+        connectMs: args.connectMs,
+        stream: args.stream,
+        httpOnly: args.httpOnly,
+        preOutputRefusalHold: args.preOutputRefusalHold(),
+        onPhysicalSend: args.onPhysicalSend,
+        onResponse: args.onResponse,
+      });
+      if (retry.kind === "no-alternate" && retry.upstreamResponse) upstreamResponse = retry.upstreamResponse;
+      if (retry.kind === "transport") return { kind: "transport", authCtx: retry.authCtx, error: retry.error };
+      if (retry.kind === "retried") {
+        authCtx = retry.authCtx;
+        upstreamResponse = retry.upstreamResponse;
+        args.onRetried(retry);
+        if (traversableRefusal && retry.authCtx.accountId !== previousPoolAccountId
+          && args.traversal.visited.size < CODEX_POOL_TRAVERSAL_MAX_ACCOUNTS && Date.now() < args.traversal.deadline
+          && !isAutomaticReplayBlocked(upstreamResponse)
+          && (await shouldRetryCodexPoolAccountModel400(upstreamResponse, args.route.modelId, args.options.abortSignal, args.parsed.modelId)
+            || (await codexQuotaRotationScope(upstreamResponse, args.options.abortSignal)) === "account")) continue;
+      }
+    } else if (poolRetryOutcome !== undefined) {
+      // A 5xx-wrapped quota refusal whose rotation is vetoed (e.g. non_account or
+      // replay-blocked) must still record the normalized quota outcome before delivery
+      // observes only the raw 5xx wire status.
+      recordWrappedCodexQuotaOutcome(args.config, authCtx, upstreamResponse, poolRetryOutcome, args.route.modelId);
+    }
+    break;
+  }
+  return { kind: "done", upstreamResponse };
 }

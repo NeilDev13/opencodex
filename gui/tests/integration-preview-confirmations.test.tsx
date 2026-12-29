@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
 import ConsequenceDialog from "../src/pages/integrations/ConsequenceDialog";
 import IntegrationPlanDetails from "../src/pages/integrations/IntegrationPlanDetails";
 import RestoreDialog from "../src/pages/integrations/RestoreDialog";
-import { bindingFor, IntegrationApiError, type IntegrationMutationPlan, type IntegrationPlanBinding } from "../src/pages/integrations/integration-api";
+import { bindingFor, IntegrationApiError, previewIntegrationMutation, type IntegrationMutationPlan, type IntegrationPlanBinding } from "../src/pages/integrations/integration-api";
 
 const copy = {
   titleKey: "integrations.dialog.apply.title" as const,
@@ -35,21 +36,15 @@ function plan(fingerprint: string, path = "providers.opencodex"): IntegrationMut
   };
 }
 
+let dom: DomHarness;
 let windowValue: Window;
 let container: HTMLElement;
 let root: Root | null;
-const previous = new Map<string, unknown>();
 
 beforeEach(() => {
-  windowValue = new Window({ url: "http://localhost/#integrations" });
-  container = windowValue.document.createElement("div") as unknown as HTMLElement;
-  windowValue.document.body.appendChild(container as unknown as Node);
-  for (const key of ["window", "document", "navigator", "localStorage", "sessionStorage", "fetch"] as const) {
-    previous.set(key, Reflect.get(globalThis, key));
-    Object.defineProperty(globalThis, key, { configurable: true, value: Reflect.get(windowValue, key) });
-  }
-  previous.set("IS_REACT_ACT_ENVIRONMENT", Reflect.get(globalThis, "IS_REACT_ACT_ENVIRONMENT"));
-  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, value: true });
+  dom = installDom({ url: "http://localhost/#integrations", windowGlobals: ["sessionStorage", "fetch"], createHost: true });
+  windowValue = dom.window;
+  container = dom.host;
   root = createRoot(container);
 });
 
@@ -62,9 +57,8 @@ async function waitFor(predicate: () => boolean): Promise<void> {
 }
 
 afterEach(async () => {
-  if (root) await act(async () => { root?.unmount(); root = null; });
-  for (const [key, value] of previous) Object.defineProperty(globalThis, key, { configurable: true, value });
-  previous.clear();
+  await dom.teardown(root);
+  root = null;
 });
 
 test("plan details render a semantic safe-path list without surrounding private values", async () => {
@@ -76,6 +70,35 @@ test("plan details render a semantic safe-path list without surrounding private 
   expect(list).not.toBeNull();
   expect(list?.querySelector("code")?.textContent).toBe("providers.opencodex");
   expect(container.textContent).not.toContain(privateCanary);
+});
+
+test.each([
+  ["disable", "copilot_linked_sessions", "Delete the sessions that use this provider before disabling it. Archived sessions still count."],
+  ["apply", "copilot_active_models", "Archive the active sessions that use the models this change would remove, then try again."],
+  ["disable", "copilot_unsafe_settings", "OpenCodex cannot safely back up the existing provider settings. Leave them unchanged."],
+  ["disable", "unsafe", "The client configuration cannot be changed safely. Repair or replace the file before trying again."],
+] as const)("a Copilot %s preview with %s explains the refusal and blocks confirmation", async (operation, refusalReason, message) => {
+  const preview = {
+    ...plan(`p1:${"3".repeat(32)}`),
+    clientId: "github-copilot-app",
+    operation,
+    state: "current",
+    changes: [],
+    canApply: false,
+    willChange: false,
+    refusalReason,
+  };
+  Object.defineProperty(globalThis, "fetch", { configurable: true, value: async () => Response.json(preview) });
+  const parsed = await previewIntegrationMutation("", "github-copilot-app", operation);
+  await act(async () => {
+    root?.render(
+      <LanguageProvider>
+        <ConsequenceDialog copy={copy} plan={parsed} onClose={() => {}} onConfirm={() => {}} />
+      </LanguageProvider>,
+    );
+  });
+  expect(container.querySelector(".integration-plan")?.textContent).toContain(message);
+  expect(container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")?.disabled).toBe(true);
 });
 
 test("a missing provider store names the document to create instead of the generic refusal", async () => {
@@ -312,6 +335,37 @@ test("restore retains confirmDrift when stale drift becomes non-drift", async ()
     operation: "restore",
     planFingerprint: `p1:${"8".repeat(32)}`,
   });
+});
+
+test.each(["none", "drift"] as const)("Copilot restore with %s foreign edits describes only row backups", async foreignEdit => {
+  const preview = {
+    ...plan(`p1:${"5".repeat(32)}`),
+    clientId: "github-copilot-app",
+    operation: "restore",
+    state: "current",
+    foreignEdit,
+  };
+  Object.defineProperty(globalThis, "fetch", { configurable: true, value: async () => Response.json(preview) });
+  await act(async () => {
+    root?.render(
+      <LanguageProvider>
+        <RestoreDialog
+          apiBase=""
+          row={{
+            opId: "op-copilot", clientId: "github-copilot-app", kind: "apply",
+            at: "2026-09-20T00:00:00.000Z", configPath: "~/.copilot/data.db",
+            snapshot: "stored", undoable: true, deletable: false,
+          }}
+          onClose={() => {}}
+          onRestored={() => {}}
+        />
+      </LanguageProvider>,
+    );
+  });
+  await waitFor(() => container.querySelector<HTMLButtonElement>(".modal-actions .btn-primary")?.disabled === false);
+  expect(container.querySelector(".modal-desc")?.textContent).toBe(
+    "OpenCodex backs up and restores only the managed provider and model rows. It does not back up or replace the SQLite database (data.db).",
+  );
 });
 
 test("restore preview can be cancelled and aborts a late read", async () => {

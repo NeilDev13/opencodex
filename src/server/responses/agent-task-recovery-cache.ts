@@ -23,7 +23,7 @@ interface RecoveryCacheEntry {
   expiryTimer: ReturnType<typeof setTimeout> | null;
 }
 
-interface RecoveryFlight {
+export interface RecoveryFlight {
   controller: AbortController;
   promise: Promise<AgentTaskRecoveryResolution>;
   waiters: number;
@@ -104,7 +104,7 @@ function startRecoveryFlight(
   return flight;
 }
 
-async function waitForRecoveryFlight(
+export async function waitForRecoveryFlight(
   flight: RecoveryFlight,
   abortSignal?: AbortSignal,
 ): Promise<AgentTaskRecoveryResolution> {
@@ -179,7 +179,6 @@ export function agentTaskRecoveryCacheSnapshotForTests(): { entries: number; byt
   return { entries: RECOVERY_CACHE.size, bytes: recoveryCacheBytes };
 }
 
-/** Read an existing recovery without starting a request or extending its lifetime. */
 export function cachedAgentTaskRecovery(key: string): string | null {
   const entry = RECOVERY_CACHE.get(key);
   if (!entry) return null;

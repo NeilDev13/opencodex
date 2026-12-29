@@ -1,9 +1,3 @@
-/**
- * GetChatMessage request shape and failure mapping, each pinned by a live
- * Cognition measurement: the system prompt rides request #2, a failed tool
- * result sets ChatMessagePrompt #9, Gemini tool schemas lose type arrays, and
- * an oversized history's opaque invalid_argument becomes context_length_exceeded.
- */
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,6 +59,29 @@ describe("system prompt channel", () => {
     const buf = build([{ role: "system", content: "ONLY" }]);
     expect((topFields(buf).find((f) => f.num === 2)!.value as Buffer).length).toBe(0);
     expect(prompts(buf).map(text)).toEqual(["<system>\nONLY\n</system>"]);
+  });
+
+  test("preserves ordered image captions and Unicode text in a single prompt", () => {
+    const history: ChatHistoryItem[] = [{
+      role: "user",
+      content: [
+        { type: "text", text: "比较两张图" },
+        { type: "image", mimeType: "image/png", base64Data: "YQ==", caption: "第一张 🐈" },
+        { type: "text", text: "请指出不同" },
+        { type: "image", mimeType: "image/jpeg", base64Data: "Yg==" },
+      ],
+    }];
+    const before = structuredClone(history);
+    const ps = prompts(build(history));
+    expect(ps).toHaveLength(1);
+    expect(text(ps[0]!)).toBe("比较两张图\n请指出不同");
+    const images = ps[0]!.filter((f) => f.num === 10);
+    expect(images.map((f) => [...iterFields(f.value as Buffer)]
+      .map((part) => [part.num, (part.value as Buffer).toString("utf8")]))).toEqual([
+      [[1, "YQ=="], [2, "image/png"], [3, "第一张 🐈"]],
+      [[1, "Yg=="], [2, "image/jpeg"]],
+    ]);
+    expect(history).toEqual(before);
   });
 
   test("#2 stays present and empty with no system text", () => {

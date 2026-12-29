@@ -3,18 +3,24 @@ import { supportsDesktopPicker } from "../desktop-picker-platform";
 import type { OcxConfig } from "../../types";
 import { getConfigDir, withConfigDirHardeningSettled } from "../../config/paths";
 import { claudeConfigDir } from "../auth-detect";
+import { claudeSettingsFree } from "./settings-change";
 import type { DesktopPickerController } from "../desktop-picker";
 import type { ClaudeFirstPartyDesired } from "../first-party-settings";
-import { classifyInterceptClient, interceptRouteFor } from "./client-class";
+import {
+  classifyInterceptClient,
+  interceptRouteFor,
+  isExplicitRoutedAliasModel,
+  shouldRouteRemoteDesktopAsCli,
+} from "./client-class";
 import { createCliCatalogProvider } from "./cli-picker";
 import { CLAUDE_INTERCEPT_HOSTS, isBrowserConnect, startConnectProxy, type ConnectProxyHandle } from "./connect-proxy";
-import { startClaudeInterceptListener } from "./listener";
+import { startClaudeInterceptListener, type ClaudeInterceptListenerOptions } from "./listener";
 import { claudeInterceptCaCertPath, ensureLocalInterceptCaForStartup, issueLocalInterceptLeaf } from "./local-ca";
 import { discardPickerCaKey } from "./picker-ca";
 import { preparePersistentPickerAuthority } from "./picker-ca-startup";
 import type { PickerCaStore } from "./picker-ca-store";
 import type { PickerRouteInput } from "./picker-models";
-import { CLAUDE_INTERCEPT_PORT_OFFSET, claudeInterceptEnabled, claudeInterceptProxyPort, claudePickerProxyPort } from "./port-policy";
+import { claudeInterceptConfigured, claudeInterceptProxyPort, claudePickerProxyPort } from "./port-policy";
 import { createPickerRuntime, pickerDesired, type CreatePickerRuntimeOptions, type PickerRuntime } from "./picker-runtime";
 import type { SecurityRunner } from "./picker-trust";
 import { ensureClaudeInterceptProxyToken, readClaudeInterceptProxyToken } from "./proxy-auth";
@@ -44,7 +50,7 @@ const PICKER_AUTHORITY_ERROR_CODES = new Set([
   "picker_ca_unsupported_platform",
 ]);
 
-export { CLAUDE_INTERCEPT_PORT_OFFSET, claudeInterceptEnabled, claudeInterceptProxyPort, claudePickerProxyPort } from "./port-policy";
+export { CLAUDE_INTERCEPT_PORT_OFFSET, claudeInterceptConfigured, claudeInterceptEnabled, claudeInterceptProxyPort, claudePickerProxyPort, isLinkedChildConfig } from "./port-policy";
 
 export type ClaudeInterceptOutcome = { ok: true; state: ClaudeInterceptState } | { ok: false; reason: "disabled" | "client_role" | "ephemeral_port" | "port_in_use" | "stopped" | "failed"; port?: number; message?: string };
 
@@ -65,10 +71,28 @@ export interface ClaudeInterceptHandle<T = undefined> extends ClaudeInterceptSta
 let activeState: ClaudeInterceptState | null = null;
 let activePicker: PickerRuntime | null = null;
 let activeController: DesktopPickerController | null = null;
+let activeRemoteProxyPort: number | null = null;
+let activeRemoteProxyStart: (() => Promise<number>) | null = null;
 
 /** Live intercept endpoints, or `null` when the pair is not running in this process. */
 export function getClaudeInterceptState(): ClaudeInterceptState | null {
   return activeState;
+}
+
+/** The restricted CONNECT listener used only by reverse SSH tunnels, when one is bound. */
+export function getClaudeRemoteProxyPort(): number | null {
+  return activeRemoteProxyPort;
+}
+
+/** Lazily bind the restricted remote listener; null means no live intercept owns or could bind one. */
+export async function ensureClaudeRemoteProxy(): Promise<number | null> {
+  if (!activeRemoteProxyStart) return null;
+  try {
+    return await activeRemoteProxyStart();
+  } catch {
+    // The owning intercept stopped mid-bind or the bind failed; callers degrade to "unavailable".
+    return null;
+  }
 }
 
 /** The running picker runtime, or `null` when picker mode is not wired in this process. */
@@ -81,10 +105,6 @@ export function getClaudePickerController(): DesktopPickerController | null {
   return activeController;
 }
 
-/**
- * Persist `claudeCode.intercept.picker` through the field-scoped writer and adopt the committed
- * subtree into the live config, so a later whole-config save neither reverts nor re-applies it.
- */
 export async function createPickerPreferenceWriter(live: OcxConfig): Promise<(value: boolean) => boolean> {
   const { adoptPersistedClaudeCode, mutatePersistedConfig } = await import("../../config");
   return value => {
@@ -113,14 +133,16 @@ export interface StartClaudeInterceptOptions<T> {
   config: OcxConfig;
   /** Bound public port; the derived proxy port is offset from it. */
   publicPort: number;
-  /**
-   * Port the operator asked for. `0` (ephemeral) gives the derived proxy port no stable value
-   * to write into `settings.json`, so intercept stays off unless `intercept.port` is explicit.
-   */
   requestedPort?: number;
   dispatch: (req: Request, server: Server<T>) => Promise<Response>;
   /** Live first-party intent; absent preserves router behavior. */
   desiredClients?: () => ClaudeFirstPartyDesired;
+  /** Optional override for per-request routing (e.g. linked Child native-passthrough split). */
+  routeRequest?: ClaudeInterceptListenerOptions<T>["routeRequest"];
+  /** Optional host env override (tests); defaults to process.env for headless Linux detection. */
+  hostEnv?: Readonly<Record<string, string | undefined>>;
+  /** Optional upstream fetch override (tests). */
+  fetchImpl?: typeof fetch;
   maxRequestBodySize?: number;
   configDir?: string;
   /** Routes for Desktop's Code-tab picker. Picker mode is wired only when this is given. */
@@ -144,19 +166,39 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
   // start, even when the intercept or the picker is off, so an upgrade with the picker disabled
   // does not keep the key of a CA that may still be trusted. Failure here must not block startup.
   try { discardPickerCaKey(options.configDir ?? getConfigDir()); } catch { /* retried on the next start */ }
-  if (!claudeInterceptEnabled(options.config)) return null;
+  if (!claudeInterceptConfigured(options.config)) return null;
   const explicitPort = typeof options.config.claudeCode?.intercept?.port === "number";
   if (options.requestedPort === 0 && !explicitPort) return null;
+  const proxyPort = claudeInterceptProxyPort(options.config, options.publicPort);
+  const pickerPort = claudePickerProxyPort(options.config, options.publicPort);
+  if (proxyPort === null || pickerPort === null) return null;
   const configDir = options.configDir ?? getConfigDir();
   const ca = await ensureLocalInterceptCaForStartup(configDir);
   const startProxy = options.startProxy ?? startConnectProxy;
   const authToken = await withConfigDirHardeningSettled(configDir, () => ensureClaudeInterceptProxyToken(configDir));
   const leaf = issueLocalInterceptLeaf(ca, CLAUDE_INTERCEPT_HOSTS);
+  const routeRequest = options.routeRequest ?? (options.desiredClients ? async (req: Request, peekModel: () => Promise<string | null>) => {
+    const client = classifyInterceptClient(req.headers.get("user-agent"));
+    const desired = options.desiredClients!();
+    const routeRemoteDesktopAsCli = shouldRouteRemoteDesktopAsCli(
+      options.config,
+      options.pickerPlatform ?? process.platform,
+      options.hostEnv ?? process.env,
+    );
+    const decision = interceptRouteFor(client, desired, { routeRemoteDesktopAsCli });
+    if (decision === "router") return "router";
+    // Rescue explicit OpenCodex routed aliases from SSH-spawned remote Desktop sessions
+    // so they never leak to api.anthropic.com (400/404) while native models keep desktop isolation.
+    if (client === "desktop" && desired.cli && isExplicitRoutedAliasModel(await peekModel())) {
+      return "router";
+    }
+    return "relay-native";
+  } : undefined);
   const listener = startClaudeInterceptListener<T>({
     leaf,
     dispatch: options.dispatch,
-    ...(options.desiredClients ? { route: (req: Request) =>
-      interceptRouteFor(classifyInterceptClient(req.headers.get("user-agent")), options.desiredClients!()) } : {}),
+    ...(routeRequest ? { routeRequest } : {}),
+    ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
     // The CLI's /model catalog (cli-picker.ts): wired from the routes alone, never from Desktop picker state.
     ...(options.loadPickerRoutes && options.desiredClients ? { cliCatalog: createCliCatalogProvider({
       configDir, loadRoutes: options.loadPickerRoutes, desiredClients: options.desiredClients,
@@ -166,7 +208,7 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
   });
   let proxy: ConnectProxyHandle;
   try {
-    proxy = await startProxy(claudeInterceptProxyPort(options.config, options.publicPort), {
+    proxy = await startProxy(proxyPort, {
       interceptPort: listener.port!,
       // A real apply may recreate a missing token while this listener remains live.
       // Read current validated authority per CONNECT; absent/invalid means deny, not mint.
@@ -174,13 +216,35 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
     });
   } catch (error) {
     await listener.stop(true);
-    throw new ClaudeInterceptProxyBindError(error, claudeInterceptProxyPort(options.config, options.publicPort));
+    throw new ClaudeInterceptProxyBindError(error, proxyPort);
   }
+  let remoteProxy = null as ConnectProxyHandle | null;
+  let remoteProxyInflight = null as Promise<ConnectProxyHandle> | null;
+  let stopped = false;
+  const startRemoteProxy = async (): Promise<number> => {
+    if (remoteProxy) return remoteProxy.port;
+    if (stopped) throw new Error("Claude intercept stopped");
+    remoteProxyInflight ??= startProxy(0, {
+      interceptPort: listener.port!,
+      authToken: () => readClaudeInterceptProxyToken(configDir),
+      allowedTargets: CLAUDE_INTERCEPT_HOSTS.map(host => `${host}:443`),
+    }).then(async bound => {
+      if (stopped) {
+        await bound.close();
+        throw new Error("Claude intercept stopped");
+      }
+      remoteProxy = bound;
+      if (activeRemoteProxyStart === startRemoteProxy) activeRemoteProxyPort = bound.port;
+      return bound;
+    }).finally(() => { remoteProxyInflight = null; });
+    return (await remoteProxyInflight).port;
+  };
   // Publish only a successfully bound endpoint, using the handle's actual port. A failed
   // fixed-port bind leaves settings untouched; an ephemeral test binder never publishes :0
   // or a probed port another process can steal. Only stale, owned env blocks are rewritten.
   try {
     // Fresh admission after the bind await: a nested CLAUDE_CONFIG_DIR shares the config-root flight.
+    await claudeSettingsFree(claudeConfigDir());
     await withConfigDirHardeningSettled(claudeConfigDir(), () =>
       migrateClaudeInterceptSettings(buildClaudeInterceptEnv(proxy.port, claudeInterceptCaCertPath(configDir), authToken)));
   } catch (error) {
@@ -192,7 +256,6 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
   let pickerProxy = null as ConnectProxyHandle | null;
   let controller = null as DesktopPickerController | null;
   let pickerProxyLive = false;
-  let stopped = false;
   let pickerReason: ClaudeInterceptState["pickerReason"] = null;
   let pickerFailurePort: number | undefined;
   try {
@@ -264,7 +327,6 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
       if (picker) {
         const runtime = picker;
         const interceptPort = listener.port!;
-        const pickerPort = claudePickerProxyPort(options.config, options.publicPort);
         const bindPickerProxy = async (): Promise<void> => {
           if (stopped || pickerProxyLive) return;
           try {
@@ -293,8 +355,6 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
             pickerReason = null;
             pickerFailurePort = undefined;
           } catch (error) {
-            // Picker mode is optional: a busy port leaves the intercept pair running without it.
-            // The selected profile row survives; a dormant enable can retry after the port is free.
             pickerReason = error && typeof error === "object" && "code" in error && error.code === "EADDRINUSE" ? "port_in_use" : "failed";
             if (pickerReason === "port_in_use") pickerFailurePort = pickerPort;
             console.warn(`⚠ Claude Desktop picker proxy could not start: ${error instanceof Error ? error.message : String(error)}`);
@@ -359,6 +419,8 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
   activeState = state;
   activePicker = pickerProxyLive ? picker : null;
   activeController = controller;
+  activeRemoteProxyPort = null;
+  activeRemoteProxyStart = startRemoteProxy;
   const ownPicker = picker;
   const ownController = controller;
   return {
@@ -372,9 +434,15 @@ export async function startClaudeIntercept<T>(options: StartClaudeInterceptOptio
       if (activeState === state) activeState = null;
       if (activePicker === ownPicker) activePicker = null;
       if (activeController === ownController) activeController = null;
+      if (activeRemoteProxyStart === startRemoteProxy) {
+        activeRemoteProxyStart = null;
+        activeRemoteProxyPort = null;
+      }
       pickerProxyLive = false;
       await ownPicker?.stop();
       await pickerProxy?.close();
+      try { await remoteProxyInflight; } catch { /* stop won the lazy-bind race */ }
+      await remoteProxy?.close();
       await proxy.close();
       await listener.stop(true);
     },

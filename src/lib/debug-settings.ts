@@ -1,13 +1,8 @@
-/**
- * Runtime-controllable debug flags.
- * Provider debug: `ocx debug provider on|off|status|reset|logs [-f]` (or OCX_DEBUG=1 on start).
- * Usage capture: `ocx debug usage on|off|status|reset|logs [-f]` (or OPENCODEX_USAGE_DEBUG=1).
- * Injection log: `ocx debug injection on|off|status|reset` (or OCX_INJECTION_DEBUG=1) —
- * multi-agent guidance-injection console lines, default OFF.
- * Claude inbound capture: `ocx debug claude on|off|status|reset` (or OCX_CLAUDE_DEBUG=1) —
- * allowlist-scalar ring of inbound Anthropic request metadata, default OFF.
- * `/api/debug` and `ocx debug` override env defaults without restart.
- */
+import {
+  disarmCursorClientToolTrace,
+  getCursorClientToolTraceView,
+  type CursorClientToolTraceView,
+} from "../adapters/cursor/client-tool-trace";
 
 export const DEBUG_ENV = {
   debug: "OCX_DEBUG",
@@ -28,6 +23,7 @@ export interface DebugSettingsView {
   claude: boolean;
   runtimeOverride: Partial<Record<DebugFlag, boolean>>;
   env: Record<DebugFlag, boolean>;
+  cursorClientToolTrace: CursorClientToolTraceView;
 }
 
 const runtimeOverride: Partial<Record<DebugFlag, boolean>> = {};
@@ -80,6 +76,7 @@ export function getDebugSettings(): DebugSettingsView {
       injection: envFlag(DEBUG_ENV.injection),
       claude: envFlag(DEBUG_ENV.claude),
     },
+    cursorClientToolTrace: getCursorClientToolTraceView(),
   };
 }
 
@@ -99,6 +96,7 @@ export function clearDebugSettings(): DebugSettingsView {
   for (const key of ["debug", "usage", "injection", "claude"] as const) {
     delete runtimeOverride[key];
   }
+  disarmCursorClientToolTrace();
   return getDebugSettings();
 }
 

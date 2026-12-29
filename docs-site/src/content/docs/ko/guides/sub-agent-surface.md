@@ -37,9 +37,9 @@ v2 로스터의 경우 적합성은 세 가지 상태로 나뉩니다. `"v2"`로
 
 ## `spawn_agent`가 광고하는 모델
 
-Codex는 `spawn_agent` 도구 설명에 모델을 최대 5개까지 나열하며, 그 목록은 Codex가 직접 고릅니다. 선택기에 보이는 카탈로그 행을 `priority` 오름차순으로 정렬한 뒤 앞의 5개를 가져옵니다. **Subagents** 페이지의 로스터(`subagentModels`)는 로스터 순서대로 소속 모델에 가장 낮은 priority(계정 셀렉터가 없으면 `0`~`4`)를 주는 방식으로만 이 목록에 영향을 줍니다. 목록을 로스터로 제한하지는 않습니다.
+Codex는 `spawn_agent` 도구 설명에 모델을 최대 16개(Codex 0.171 이전은 5개)까지 나열하며, 그 목록은 Codex가 직접 고릅니다. 선택기에 보이는 카탈로그 행을 `priority` 오름차순으로 정렬한 뒤 앞의 16개를 가져옵니다. **Subagents** 페이지의 로스터(`subagentModels`)는 로스터 순서대로 소속 모델에 가장 낮은 priority(계정 셀렉터가 없으면 `0`~`15`)를 주는 방식으로만 이 목록에 영향을 줍니다. 목록을 로스터로 제한하지는 않습니다.
 
-모델을 1~4개만 지정하면 Codex는 남은 칸을 priority 순으로 다음 행들로 채웁니다. 이 행들은 사용자가 고른 것이 아니며, 대시보드도 어떤 모델이 들어갔는지 보여 주지 않습니다. 어떤 행이 들어가는지는 카탈로그에 따라 다릅니다.
+모델을 16개보다 적게 지정하면 Codex는 남은 칸을 priority 순으로 다음 행들로 채웁니다. 이 행들은 사용자가 고른 것이 아니며, 대시보드도 어떤 모델이 들어갔는지 보여 주지 않습니다. 어떤 행이 들어가는지는 카탈로그에 따라 다릅니다.
 
 | 카탈로그 | 남은 칸을 채우는 행 |
 | --- | --- |
@@ -59,17 +59,17 @@ Codex는 `spawn_agent` 도구 설명에 모델을 최대 5개까지 나열하며
 | 3 | `deepseek/deepseek-v4-flash` | `5` | 알파벳 순으로 첫 번째인 남은 라우팅 행 |
 | 4 | `google/gemini-3-pro` | `5` | 다음 라우팅 행 |
 | 5 | `moonshot/kimi-k3` | `5` | 다음 라우팅 행 |
-| 6+ | `zai/glm-5.2`, 그다음 네이티브 GPT 행 | `5`, 그다음 `102 + sourcePriority` | 5개 밖 |
+| 6–16 | `zai/glm-5.2`, 그다음 네이티브 GPT 행 | `5`, 그다음 `102 + sourcePriority` | 나머지 행 (총 16개까지) |
 
-로스터가 비어 있으면 opencodex는 아무것도 고정하지 않고, 5개는 카탈로그의 원래 priority를 따릅니다.
+로스터가 비어 있으면 opencodex는 아무것도 고정하지 않고, 16개는 카탈로그의 원래 priority를 따릅니다.
 
-채워진 칸도 일반 광고 항목이므로 메인 에이전트가 그 모델을 고를 수 있습니다. 이 목록은 허용 목록도 아닙니다. 메인 에이전트가 정확한 이름을 대면 Codex는 5개 밖의 카탈로그 모델도 받아들입니다. Codex가 광고하는 목록을 제어하려면:
+채워진 칸도 일반 광고 항목이므로 메인 에이전트가 그 모델을 고를 수 있습니다. 이 목록은 허용 목록도 아닙니다. 메인 에이전트가 정확한 이름을 대면 Codex는 16개 밖의 카탈로그 모델도 받아들입니다. Codex가 광고하는 목록을 제어하려면:
 
-- 모델 5개를 지정하세요. 로스터가 가득 차면 채울 칸이 남지 않습니다.
+- 모델 16개를 지정하세요. 로스터가 가득 차면 채울 칸이 남지 않습니다.
 - 절대 제안되지 않았으면 하는 모델은 비활성화하거나 해당 provider의 `selectedModels`에서 빼세요. 비활성화되었거나 선택되지 않은 모델은 선택기에서 빠지므로 칸을 채울 수 없습니다.
 - `modelPickerOrder`는 Codex가 정렬에 쓰는 priority를 바꿉니다. 라우팅 행만 담은 목록은 나열된 미지정 행을 `1000` 이상으로 옮기므로, 나열되지 않은 라우팅 행이 먼저 칸을 채웁니다. bare 네이티브 id가 들어 있는 목록은 지정한 행까지 포함해 선택기 전체를 정렬합니다. 나열된 행이 앞에 오므로 나열되지 않은 어떤 행보다 먼저 광고 칸을 차지합니다. [Model ordering](/guides/model-ordering/)을 참고하세요.
 
-v2에서는 Codex가 5개를 고르기 전에 `"disabled"`로 고정된 행을 건너뜁니다. 그 밖에는 똑같이 동작합니다. opencodex v2 가이던스 로스터(`{{roster}}`)는 5개 안에 든, 설정된 로스터 모델만 나열합니다. 그래서 채워진 모델은 Codex 도구 설명에만 나타나고 opencodex 가이던스에는 나타나지 않습니다. Codex는 세션을 시작할 때 카탈로그를 읽으므로 로스터 변경은 새 세션부터 적용됩니다.
+v2에서는 Codex가 16개를 고르기 전에 `"disabled"`로 고정된 행을 건너뜁니다. 그 밖에는 똑같이 동작합니다. opencodex v2 가이던스 로스터(`{{roster}}`)는 16개 안에 든, 설정된 로스터 모델만 나열합니다. 그래서 채워진 모델은 Codex 도구 설명에만 나타나고 opencodex 가이던스에는 나타나지 않습니다. Codex는 세션을 시작할 때 카탈로그를 읽으므로 로스터 변경은 새 세션부터 적용됩니다.
 
 ## 위임 모델과 추론 강도
 
@@ -118,7 +118,7 @@ v1에는 선호 모델, 로스터, 폴백 목록, 사용자 정의 프롬프트�
 
 암호화된 v2 경로에서는 Codex가 네이티브→라우팅 자식 작업을 백엔드 암호화된 `encrypted_content`로 보낼 수 있습니다. 이 페이로드는 네이티브 ChatGPT 백엔드가 읽을 수 있지만 외부 프로바이더는 읽을 수 없습니다. 이것이 알려진 [#92 제한](https://github.com/lidge-jun/opencodex/issues/92)입니다.
 
-새 설정에서 `plaintextV2AgentMessages`는 설정되지 않습니다. 이 필드를 명시적으로 `true`로 설정하거나 별도로 `v2-plaintext` 모드를 선택하면 컴파일러가 활성화됩니다. 이 모드는 새 채팅에 V2를 선택하고 전역 강제를 끄며, 모드를 벗어나도 독립적인 필드 값은 보존됩니다. 컴파일러는 현재 설정을 따라 기존 V2 세션의 후속 적격 요청에도 적용됩니다. 기존 암호문을 복호화하거나 저장된 이력을 다시 쓰지 않으며, 비활성화해도 보존된 사본은 삭제되지 않습니다. 호출자는 Responses 프로토콜을 사용해야 하고 최종 대상은 `adapter: "openai-responses"`, `authMode: "forward"`, 정확한 기본 URL `https://chatgpt.com/backend-api/codex`를 사용하는 공식 ChatGPT 전달 경로여야 합니다. OpenAI API 키 제공자, 사용자 지정 호환 게이트웨이, 다른 제공자로의 라우트와 Responses가 아닌 호출자는 제외됩니다.
+새 설정에서 `plaintextV2AgentMessages`는 설정되지 않습니다. 이 필드를 명시적으로 `true`로 설정하거나 별도로 `v2-plaintext` 모드를 선택하면 컴파일러가 활성화됩니다. 이 모드는 새 채팅에 V2를 선택하고 전역 강제를 끄며, 모드를 벗어나도 독립적인 필드 값은 보존됩니다. 컴파일러는 현재 설정을 따라 기존 V2 세션의 후속 적격 요청에도 적용됩니다. 기존 암호문을 복호화하거나 저장된 이력을 다시 쓰지 않으며, 비활성화해도 보존된 사본은 삭제되지 않습니다. 호출자는 Responses 프로토콜을 사용해야 하고 최종 대상은 `adapter: "openai-responses"`, `authMode: "forward"`, 정확한 기본 URL `https://chatgpt.com/backend-api/codex`를 사용하는 공식 ChatGPT 전달 경로여야 합니다. OpenAI API 키 제공자, 사용자 지정 호환 게이트웨이, 다른 제공자로의 라우트와 Responses가 아닌 호출자는 기본적으로 제외됩니다. 실험용 프로세스 플래그 `OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT=1`는 `https://api.openai.com/v1/responses`로 보내는 키 인증 `openai-responses` 제공자만 추가합니다.
 
 opencodex는 읽을 수 없거나 빈 작업을 그대로 넘기지 않고 안전하게 실패합니다.
 
@@ -153,14 +153,14 @@ ocx v2 mode v2
 ocx v2 threads 8
 ```
 
-위임, 로스터, 추론 상한, 폴백 설정에는 `ocx agent`를 사용합니다.
+위임, 로스터, 폴백 설정에는 `ocx agent`를 사용합니다. 추론 상한은 `ocx effort`로 설정합니다.
 
 ```bash
 ocx agent status
 ocx agent injection set --model anthropic/claude-sonnet-5 --effort xhigh
 ocx agent subagents set gpt-5.6-sol,anthropic/claude-sonnet-5
 ocx agent fallback set gpt-5.6-luna,xai/grok-4.5 --poll-ms 60000
-ocx agent effort set --subagent max
+ocx effort set --subagent max
 ```
 
 널 값이 가능한 `ocx agent injection` 값을 지우려면 `-`를 넘기거나, 로스터나 폴백 목록에는 해당 `clear` 액션을 사용하세요. 모든 명령 패밀리는 [CLI reference](/reference/cli/)를 참고하세요.
@@ -176,7 +176,7 @@ ocx agent effort set --subagent max
 | `/api/v2` | 서피스 모드, 네이티브 기능 플래그, 스레드 설정 |
 | `/api/injection-model` | 선호 모델, 추론 강도, 사용자 정의 프롬프트, 가이드, 네이티브 기본값 동기화 |
 | `/api/effort-caps` | 메인 에이전트와 서브에이전트의 추론 상한 |
-| `/api/subagent-models` | 최대 다섯 모델의 순서가 있는 로스터 |
+| `/api/subagent-models` | 최대 16개 모델의 순서가 있는 로스터 |
 | `/api/subagent-model-fallback` | 전역 폴백 순서와 폴링 간격 |
 
 예를 들면 다음과 같습니다.
@@ -203,15 +203,15 @@ curl -X PUT http://localhost:10100/api/injection-model \
 
 ### 왜 설정한 모델이 v2 로스터에서 빠지나요?
 
-선택기에서 숨겨져 있거나, 다섯 모델 표시 한도를 넘었거나, 카탈로그에 없거나, v1에 고정되어 있을 수 있습니다. `v2`, `null`, 또는 값이 없는 서피스 값은 사용할 수 있지만, 실제 `"v1"` 핀은 사용할 수 없습니다.
+선택기에서 숨겨져 있거나, 16개 모델 표시 한도를 넘었거나, 카탈로그에 없거나, v1에 고정되어 있을 수 있습니다. `v2`, `null`, 또는 값이 없는 서피스 값은 사용할 수 있지만, 실제 `"v1"` 핀은 사용할 수 없습니다.
 
 ### 지정하지 않은 모델이 왜 `spawn_agent` 목록에 보이나요?
 
-Codex는 광고하는 칸을 최대 5개까지 카탈로그에서 priority 순으로 채웁니다. 지정한 모델이 5개보다 적으면 다음 행들이 남은 칸을 차지합니다. 위의 "`spawn_agent`가 광고하는 모델" 절을 참고하세요.
+Codex는 광고하는 칸을 최대 16개까지 카탈로그에서 priority 순으로 채웁니다. 지정한 모델이 16개보다 적으면 다음 행들이 남은 칸을 차지합니다. 위의 "`spawn_agent`가 광고하는 모델" 절을 참고하세요.
 
 ### 모드를 바꾸면 실행 중인 세션에도 반영되나요?
 
-아닙니다. 모드를 바꾼 뒤에는 새 Codex 세션을 시작하세요. 오래 실행 중인 App 호스트에 오래된 카탈로그 상태가 남아 있으면 `ocx sync`를 실행한 뒤 해당 Codex 서피스를 다시 시작하세요.
+카탈로그 선택은 새 세션에 적용되며, 실행 중인 세션은 시작할 때의 서피스를 유지합니다. 평문 컴파일러는 다릅니다. 현재 설정을 따라 기존 V2 세션의 후속 적격 요청에도 적용됩니다. 카탈로그 모드를 바꾼 뒤에는 새 Codex 세션을 시작하세요. 오래 실행 중인 App 호스트에 오래된 카탈로그 상태가 남아 있으면 `ocx sync`를 실행한 뒤 해당 Codex 서피스를 다시 시작하세요.
 
 ### 추론 강도
 

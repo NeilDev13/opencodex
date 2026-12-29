@@ -204,12 +204,13 @@ describe("Kiro refusal recovery through Responses", () => {
           ? { __type: "com.amazon.kiro.runtimeservice#ServiceQuotaExceededException", reason,
             message: "You have reached the limit for overages." } : { reason };
         const observed: Array<{ url: string; auth: string | null; profile: string | null }> = [];
+        const refusals = reason === "USER_REQUEST_RATE_EXCEEDED" ? 2 : 1;
         globalThis.fetch = (async (input, init) => {
           const url = input instanceof Request ? input.url : String(input);
           if (url.startsWith("https://runtime.") && url.endsWith(".kiro.dev/")) {
             observed.push({ url, auth: new Headers(init?.headers).get("authorization"),
               profile: new Headers(init?.headers).get("x-amzn-kiro-profile-arn") });
-            if (observed.length === 1) return new Response(JSON.stringify(refusalBody), { status });
+            if (observed.length <= refusals) return new Response(JSON.stringify(refusalBody), { status });
             return answer("served by b");
           }
           return realFetch(input, init);
@@ -220,7 +221,8 @@ describe("Kiro refusal recovery through Responses", () => {
           expect(response.status).toBe(200);
           expect(await response.text()).toContain("served by b");
           expect(observed).toEqual([
-            { url: "https://runtime.us-east-1.kiro.dev/", auth: "Bearer access-a", profile: aProfile },
+            ...Array.from({ length: refusals },
+              () => ({ url: "https://runtime.us-east-1.kiro.dev/", auth: "Bearer access-a", profile: aProfile })),
             { url: "https://runtime.eu-west-1.kiro.dev/", auth: "Bearer access-b", profile: bProfile },
           ]);
           expect(getAccountSet("kiro")!.activeAccountId).toBe(b!.id);
@@ -230,6 +232,30 @@ describe("Kiro refusal recovery through Responses", () => {
       });
     }
   }
+
+  test("a single burst Kiro 429 is served by the same account and keeps it active (#9307)", async () => {
+    const [a] = await seed();
+    saveConfig(config());
+    const auths: Array<string | null> = [];
+    globalThis.fetch = (async (input, init) => {
+      const url = input instanceof Request ? input.url : String(input);
+      if (url.startsWith("https://runtime.") && url.endsWith(".kiro.dev/")) {
+        auths.push(new Headers(init?.headers).get("authorization"));
+        if (auths.length === 1) return new Response(JSON.stringify({ reason: "USER_REQUEST_RATE_EXCEEDED" }),
+          { status: 429, headers: { "Retry-After": "0" } });
+        return answer("served by a");
+      }
+      return realFetch(input, init);
+    }) as typeof fetch;
+    const server = startServer(0);
+    try {
+      const response = await post(server, false);
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain("served by a");
+      expect(auths).toEqual(["Bearer access-a", "Bearer access-a"]);
+      expect(getAccountSet("kiro")!.activeAccountId).toBe(a!.id);
+    } finally { await server.stop(true); }
+  });
 
 
   // A 400 the vendor's validator calls improperly formed: account B can serve what A cannot.
@@ -373,7 +399,8 @@ describe("Kiro refusal recovery through Responses", () => {
         if (auth === "Bearer access-a")
           return new Response(JSON.stringify({ reason: "MONTHLY_REQUEST_COUNT" }), { status: 400 });
         noteKiroMonthlyRefusal(b!.id, credentialGeneration(b!.credential), Date.now() - 10);
-        return answer("web search ready");
+        // Search is declared, so Kiro ends the turn with its completion tool rather than plain commentary.
+        return completedAnswer("web search ready");
       }
       return realFetch(input, init);
     }) as typeof fetch;
@@ -665,13 +692,6 @@ describe("Kiro refusal recovery through Responses", () => {
   }
 });
 
-/**
- * #4312: Kiro's CONTENT_FILTERED / GUARDRAIL_INTERVENED stop is an `incomplete` with
- * `retryable: false`. A Responses client must see it as a terminal `response.failed` on every
- * delivery that owns a bridge call: the adapter stream, both sidecar loops, and runTurn. No
- * runTurn adapter emits this verdict today, so that case drives the same event through a
- * `runTurn` stand-in on the Kiro registry entry.
- */
 describe("Kiro content-filter stop through Responses streaming", () => {
   const frame = (eventType: string, payload: Record<string, unknown>) => encodeMessage(
     { ":message-type": "event", ":event-type": eventType },
@@ -739,7 +759,6 @@ describe("Kiro content-filter stop through Responses streaming", () => {
         expect(failed.error.code).toBe("invalid_prompt");
         expect(failed.error.message).toContain(stopReason);
         expect(failed.retryable).toBe(false);
-        // The refusal is neither replayed on the same account nor rotated to the other one.
         expect(sends).toBe(1);
       } finally { ADAPTER_REGISTRY.kiro.create = originalCreate; await server.stop(true); }
     });
@@ -757,8 +776,6 @@ describe("Kiro content-filter stop on a tool-less turn", () => {
   const frame = (eventType: string, payload: Record<string, unknown>) => encodeMessage(
     { ":message-type": "event", ":event-type": eventType },
     new TextEncoder().encode(JSON.stringify(payload)));
-  // The captured refusal carries no content; the partial variant is the boundary where text already
-  // streamed before the filter, which must still end as a refusal rather than a normal completion.
   const filtered = (partial: string | undefined) => () => new Response(Buffer.concat([
     frame("initial-response", { conversationId: "" }),
     ...(partial === undefined ? [] : [frame("assistantResponseEvent", { content: partial })]),
@@ -801,7 +818,6 @@ describe("Kiro content-filter stop on a tool-less turn", () => {
           expect(body.type).toBe("message");
           expect(body.stop_reason).toBe("refusal");
         });
-        // Neither replayed on the same account nor rotated to the other one.
         expect(sends).toBe(1);
       });
 

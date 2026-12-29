@@ -16,7 +16,6 @@ function setPlatform(platform: NodeJS.Platform): void {
   Object.defineProperty(process, "platform", { configurable: true, value: platform });
 }
 
-/** Create the smallest executable that represents a Claude Code CLI on PATH. */
 function installClaudeCli(): void {
   const executable = join(binDir, "claude");
   writeFileSync(executable, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
@@ -112,6 +111,19 @@ describe("Claude Code shell-hook reconciliation", () => {
     expect(readFileSync(zshrcPath, "utf8")).not.toContain("opencodex claude-env hook");
   });
 
+  test("client-writers off keeps the hook, unless the user's own setting is off", () => {
+    installClaudeCli();
+    reconcileShellHook(true);
+    const installed = readFileSync(zshrcPath, "utf8");
+    process.env.OCX_DISABLE_FEATURES = "client-writers";
+    try {
+      expect(reconcileShellHook(false).changed).toBe(false);
+      expect(readFileSync(zshrcPath, "utf8")).toBe(installed);
+      expect(reconcileShellHook(false, true)).toEqual({ changed: true, state: "absent", reason: "system environment inactive" });
+      expect(readFileSync(zshrcPath, "utf8")).not.toContain("claude-env.sh");
+    } finally { delete process.env.OCX_DISABLE_FEATURES; }
+  });
+
   // A .zshrc with CRLF endings is ordinary on a home directory an editor or another OS has
   // touched. The removal pattern matched LF only, so the file was rewritten unchanged while
   // the caller was told the hook was gone — the worse outcome, because the hook keeps
@@ -181,6 +193,6 @@ describe("Claude Code shell-hook reconciliation", () => {
     const source = await Bun.file(new URL("../../src/cli/index.ts", import.meta.url)).text();
 
     expect(source).not.toMatch(/\n\s*installShellHook\(\);/);
-    expect(source.match(/reconcileShellHook\(systemEnv\.injected\)/g)).toHaveLength(2);
+    expect(source.match(/reconcileShellHook\(systemEnv\.injected, !systemEnvConfigured\(config\)\)/g)).toHaveLength(2);
   });
 });

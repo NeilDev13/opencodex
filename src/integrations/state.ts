@@ -8,16 +8,17 @@
  *
  * Design of record: devlog/_fin/260802_client_toggle_api/021 §3.
  */
-import { createClineIO } from "./cline-io";
+import { createClineIO, listClineMarkers } from "./cline-io";
+import { clientFileIO } from "./client-file-io";
 import { parseClineDocument } from "./cline-document";
-import { ClientPathError, EXPORT_CLIENTS, opencodeProxyBaseUrl, droidDefaultsFromOwnedRows, type ExportModel, type ManagedContribution } from "../clients/config-export";
+import { ClientPathError, EXPORT_CLIENTS, opencodeProxyBaseUrl, droidDefaultsFromOwnedRows, type ExportContext, type ExportModel, type ManagedContribution } from "../clients/config-export";
 import { qoderLegacyCatalogCollision } from "../clients/config-export/qoder";
 import { resolveModelNames, type ExportModelNames } from "../clients/config-export/model-names";
 import { namedExportContext } from "../clients/config-export/alias-selectors";
-import type { ConfigFormat } from "../clients/config-export";
+import { shouldInjectApiAuthHeader } from "../codex/loopback-target";
 import type { OcxConfig } from "../types";
 import { PARSE_FAILED, loadTarget, parseConfig, type IntegrationIO } from "./config-io";
-import { SNAPSHOT_RETENTION } from "./journal";
+import { SNAPSHOT_RETENTION, type OperationKind } from "./journal";
 import {
   AmbiguousSelectorError,
   InvalidSelectorError,
@@ -48,10 +49,13 @@ import {
   type IntegrationClientId,
 } from "./registry";
 import { resolveIntegrationTarget, type IneffectiveWriteReason, type IntegrationTarget } from "./target";
+import type { TargetFormat } from "./serialize";
 import { inspectKiloCandidates } from "./kilo-candidates";
 import { createIntegrationStateStore, type IntegrationStateStore } from "./store";
+import { unifiedIntegrationState, type IntegrationSafetyState, type UnifiedIntegrationState } from "./unified-state";
 
-export type IntegrationState = "absent" | "current" | "stale" | "conflict" | "unsafe";
+/** Detailed classifier used by the writer and mutation planner. */
+export type IntegrationState = IntegrationSafetyState;
 export type StateReason =
   | "unparseable"
   | "not-regular-file"
@@ -64,14 +68,29 @@ export type StateReason =
   /** A path selector we cannot resolve, e.g. a relative OPENCLAW_CONFIG_PATH. */
   | "unresolvable-path";
 
+export interface PendingIntegrationOperation {
+  kind: OperationKind;
+  opId: string;
+  /** An undo only: the operation it was undoing, when it recorded one. */
+  restores?: string;
+}
+
 export interface IntegrationStatus {
   clientId: IntegrationClientId;
+  /** The one six-state status contract exposed to integration callers. */
   state: IntegrationState;
+  unifiedState: UnifiedIntegrationState;
+  /** Internal safety evidence retained for mutation/refusal decisions. */
+  safetyState: IntegrationState;
   installed: boolean;
+  /** The coordinated operation that left a pending file, when it is readable. */
+  pendingOperation?: PendingIntegrationOperation;
   configPath: string;
   appliedAt?: string;
   lastOpId?: string;
   reason?: StateReason;
+  /** A conflict that disconnect can still resolve, because it takes out what is ours and leaves the user's changes. */
+  canDisconnect?: true;
   /** Other Kilo global candidates defining provider.opencodex. */
   conflictPaths?: string[];
   /** Kilo candidate that could not be inspected; may differ from the owned target. */
@@ -342,7 +361,7 @@ export function classifyIntegration(input: {
    * format is read here, and reading the wrong one would decide a sibling edit
    * the wrong way.
    */
-  format?: ConfigFormat;
+  format?: TargetFormat;
   /**
    * Whether the file being classified is patched in place, which makes a
    * sibling edit harmless. Like `format`, it belongs to the target; omitted, the
@@ -455,7 +474,7 @@ export function classifyIntegration(input: {
     return { state: "conflict", reason: "foreign-edit" };
   }
   if (!(input.sourcePreserving ?? (INTEGRATION_CLIENTS[clientId].sourcePreservingYaml !== undefined
-      || INTEGRATION_CLIENTS[clientId].sourcePreservingToml === true))
+      || INTEGRATION_CLIENTS[clientId].sourcePreserving === true))
     && fingerprint(input.fileText ?? "") !== input.record.fileFingerprint
     && !droidNormalizedFileMatchesRecord(input.parsed, input.record)) {
     /*
@@ -521,7 +540,8 @@ export function exportContextOf(input: {
   droidReasoningDefaults?: Record<string, string>;
   document?: unknown;
 }): { baseUrl: string; models: readonly ExportModel[]; config: OcxConfig; keylessInference?: boolean; droidReasoningDefaults?: Record<string, string>; document?: unknown } {
-  const keylessListener = input.config.unauthenticatedLoopbackListener?.enabled === true;
+  // No admission on this bind: the enabled keyless listener, or a plain loopback bind (#9293).
+  const keylessDestination = !shouldInjectApiAuthHeader(input.config);
   return {
     /*
      * Composed through the SAME helper `ocx export` uses. Interpolating the
@@ -535,8 +555,9 @@ export function exportContextOf(input: {
     baseUrl: opencodeProxyBaseUrl(input.port, input.config.hostname, input.config),
     models: input.models,
     config: input.config,
-    // `opencodeProxyBaseUrl` above dials the keyless listener whenever it is enabled.
-    ...(keylessListener ? { keylessInference: true } : {}),
+    // `opencodeProxyBaseUrl` above dials the keyless listener whenever it is enabled, and
+    // otherwise this loopback bind, which checks no admission key either.
+    ...(keylessDestination ? { keylessInference: true } : {}),
     ...(input.droidReasoningDefaults === undefined ? {} : { droidReasoningDefaults: input.droidReasoningDefaults }),
     // Forwarded only when the caller parsed a target: a client that resolves
     // between two document roots (Command Code) needs the bytes on disk.
@@ -549,14 +570,18 @@ export function buildIntegrationContribution(
   effective: IntegrationTarget,
   parsed: unknown,
   record: OwnershipRecord | null,
+  io?: IntegrationIO,
 ): ManagedContribution {
   // The parsed target travels with the context: a client whose reader picks
   // between two document roots (Command Code) must see the bytes on disk, and
   // routing it through this one builder keeps classify, plan and write agreeing.
-  const context = exportContextOf({ ...input, document: parsed });
+  const context: ExportContext = exportContextOf({ ...input, document: parsed });
+  const activeModels = io?.readActiveModels?.();
+  if (activeModels && activeModels.length > 0) context.activeSessionModels = activeModels;
   const mode = resolveModelNames(input.clientId, input.modelNames,
     record?.configPath === effective.configPath ? record.modelNames : undefined);
   context.models = namedExportContext(input.clientId, { ...context, modelNames: mode }).models;
+  if (record?.configPath === effective.configPath) context.ownedPaths = record.fragmentPaths;
   if (input.clientId === "droid" && input.droidReasoningDefaults === undefined && record?.configPath === effective.configPath) {
     const inherited = recordedDroidContributionMatches(parsed, record)
       ? droidDefaultsFromOwnedRows(context, parsed, record.fragmentPaths)
@@ -613,7 +638,34 @@ function retentionOf(
 }
 
 /** The ONE reader every surface uses. */
-export function readIntegrationState(input: IntegrationStateInput): IntegrationStatus {
+interface LegacyIntegrationStatus extends Omit<IntegrationStatus, "state" | "unifiedState" | "safetyState"> {
+  state: IntegrationState;
+}
+
+function pendingState(
+  store: IntegrationStateStore,
+  clientId: IntegrationClientId,
+): { pending: boolean; unreadable: boolean; pendingOperation?: PendingIntegrationOperation } {
+  try {
+    const changes = [
+      ...store.listPendingOperations().filter(row => row.clientId === clientId)
+        .map(({ content }) => content.kind === "operation" ? content.operation.entry : undefined),
+      ...(clientId === "cline" ? listClineMarkers(store).map(marker => marker.entry) : []),
+    ];
+    const entry = changes.find(change => change !== undefined);
+    return {
+      pending: changes.length > 0,
+      unreadable: false,
+      ...(entry ? { pendingOperation: {
+        kind: entry.kind, opId: entry.opId, ...(entry.restores === undefined ? {} : { restores: entry.restores }),
+      } } : {}),
+    };
+  } catch {
+    return { pending: false, unreadable: true };
+  }
+}
+
+function readLegacyIntegrationState(input: IntegrationStateInput): LegacyIntegrationStatus {
   const store = input.store ?? createIntegrationStateStore();
   retryPendingPrunesOnce(store);
   let io = input.io ?? store.io();
@@ -677,6 +729,8 @@ export function readIntegrationState(input: IntegrationStateInput): IntegrationS
   }
 
   const configPath = effective.configPath;
+  io = clientFileIO(input.clientId, io, configPath, input.env);
+  if (input.clientId === "github-copilot-app") installed = io.statKind(configPath) === "file";
   if (effective.pathError) return {
     clientId: input.clientId, state: "unsafe", installed, configPath,
     reason: "unresolvable-path",
@@ -714,7 +768,7 @@ export function readIntegrationState(input: IntegrationStateInput): IntegrationS
     : parseConfig(loaded.before, effective.format, EXPORT_CLIENTS[input.clientId].jsonc ? { jsonc: true } : undefined);
   let contribution: ManagedContribution;
   try {
-    contribution = buildIntegrationContribution(input, effective, parsed, record);
+    contribution = buildIntegrationContribution(input, effective, parsed, record, io);
   } catch (error) {
     // One catalog row can make this client's ownership unaddressable. Keep its
     // refusal visible without hiding every other client in a collection read.
@@ -738,7 +792,7 @@ export function readIntegrationState(input: IntegrationStateInput): IntegrationS
     configPath,
     clientId: input.clientId,
     format: effective.format,
-    sourcePreserving: effective.sourcePreservingYaml !== null || effective.sourcePreservingToml,
+    sourcePreserving: effective.sourcePreservingYaml !== null || effective.sourcePreserving,
   });
   if (input.clientId === "droid" && record && (state === "current" || state === "stale")) {
     try { assertDroidRecordedSettingsUnambiguous(spec.detectDir(input.env, input.home), parsed, record); }
@@ -755,6 +809,8 @@ export function readIntegrationState(input: IntegrationStateInput): IntegrationS
     installed,
     configPath,
     ...(reason ? { reason } : {}),
+    // The settings the user did not change can still be taken out (ownership-policy.ts).
+    ...(state === "conflict" && record?.configPath === configPath && record.fragmentFingerprints ? { canDisconnect: true as const } : {}),
     /*
      * Only when the client reads a DIFFERENT file than the one this status is
      * about. A store we are writing needs no notice; the path already names it.
@@ -768,6 +824,21 @@ export function readIntegrationState(input: IntegrationStateInput): IntegrationS
       : {}),
     ...(record ? { appliedAt: record.appliedAt, lastOpId: record.opId } : {}),
     ...retention,
+  };
+}
+
+/** Read one client and project its detailed evidence into the shared status contract. */
+export function readIntegrationState(input: IntegrationStateInput): IntegrationStatus {
+  const legacy = readLegacyIntegrationState(input);
+  const store = input.store ?? createIntegrationStateStore();
+  const pending = pendingState(store, input.clientId);
+  return {
+    ...legacy,
+    ...(pending.pendingOperation ? { pendingOperation: pending.pendingOperation } : {}),
+    safetyState: legacy.state,
+    unifiedState: pending.unreadable
+      ? "unavailable"
+      : unifiedIntegrationState({ safetyState: legacy.state, installed: legacy.installed, pending: pending.pending }),
   };
 }
 

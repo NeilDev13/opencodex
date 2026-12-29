@@ -37,9 +37,7 @@ bitirebilir. Bu katmanda aynı görünen üç durum ayrı kontrol edilir:
 | Üst sunucudaki ChatGPT plan penceresi | Kilit `ready` veya `off` iken hesap kota bölümü 5 saatlik/haftalık pencereyi sınıra yakın veya dolu gösterir. | Sıfırlanmayı bekleyin, ChatGPT'nin sunduğu sıfırlama seçeneklerini inceleyin ([biriktirilmiş sıfırlama kuralları](https://help.openai.com/en/articles/20001498-how-banked-codex-resets-work), [plan pencereleri](https://help.openai.com/en/articles/11369540-using-codex-with-your-chatgpt-plan)) veya `ocx account use openai <id>` ile başka hesaba geçin. Sınır sonrası açıkça izin verilmiş ücretli kredi kullanımı için [hesap kredi ilkesine](/tr/reference/cli/providers-accounts/) bakın. [#6845](https://github.com/lidge-jun/opencodex/issues/6845) kredi bakiyesi yeniden keşif hatası [#6886](https://github.com/lidge-jun/opencodex/pull/6886) ile düzeltildi. |
 | Sağlayıcı olayı veya aktarım hatası | Kota düşük ve kilit açık kalırken `ocx doctor` aktarım/ChatGPT erişim sorunu bildirir. | Olay düzeldikten sonra yeniden deneyin veya mevcut combo üzerinden yönlendirin. Kilit/eşik ilkesini değiştirmek aktarım hatasını çözmez. |
 
-Kilitli ana kimlik bilgisi istek kabulünü kapatır; kalan kotayı ayırmaz. Tahmini
-sıfırlanma zamanı tek başına kilidi kaldırmaz. Eşikler (varsayılan `short` 90,
-`long` 98) durum yükünde görünür ve `codexMainAccountHardLockThresholds` ile ayarlanır.
+Kilitli ana kimlik bilgisi istek kabulünü kapatır; kalan kotayı ayırmaz. Her pencere bilinen sıfırlaması geçince serbest kalır ve yeni okuma ister.
 
 Kesin kilit reddi `usage_limit_reached` olarak bildirilir. Böylece Codex günlerce
 yeniden denemede beklemek yerine turu bitirir ve etkin Goal'ı kullanım sınırlı
@@ -55,6 +53,25 @@ model hatası yerine ana hesabın sınırını ve yukarıda açıklanan önerile
 deneme zamanını görür. Yüklenmiş dosya taşıyan, tek hesaba bağlı olan ya da hesap
 değiştirmek için gönderim hakkı kalmamış bir istek o hesabın model hatasını almaya
 devam eder; diğer hesabın kota reddi önceki gibi döner.
+
+## Yeni konuşmalar için hesap seçimi
+
+Son hata kayan zaman aralığından çıktığında havuz, az kullanılan hesabı yeni konuşmalar
+için yeniden değerlendirebilir. Kota, kimlik bilgileri, ilke ve istek kapsamı kısıtlamaları
+geçerliliğini korur. Etkin hata aralığı kalan uygun hesapları da engelliyorsa Responses,
+sağlayıcıya istek göndermeden önce yerel olarak `503 server_is_overloaded` döndürebilir.
+Açıkça seçilmiş hesaplar ve mevcut konuşma bağları için önceki kurallar geçerlidir.
+
+Geçici yenileme veya yönlendirme beklemeleri de bu 503 yanıtına yol açabilir. En az bir hesap
+kota sınırına ulaştıysa ve diğer hesaplar da sınırdaysa veya kota nedeniyle bekliyorsa
+Responses HTTP 429 döndürebilir. Bekleme süresi tek başına
+kotanın tükendiğini kanıtlamaz ve ücretli bir seçeneğe geçişe izin vermez. Tüm nedenler hesap
+politikası kısıtlamalarıysa HTTP 403 döner. Karışık veya belirsiz durumlarda mevcut kurallar geçerlidir.
+
+Yerel `pool_selection_empty` kaydı, `before_dispatch` aşamasında her adayın ilk elenme
+nedenini tekrarları kaldırarak gösterir. Örneğin `cooldown` kota bekleme süresini,
+`failure_window` ise yakın zamandaki geçici hataları belirtir. Bu kayıt hesap kimliklerini,
+istek içeriğini veya kimlik bilgilerini içermez.
 
 ## İlk yeniden bağlanma satırı neden görünmeyebilir?
 
@@ -125,3 +142,6 @@ kaldığını ve aradaki süresiz bağlantı kesilmesinin sonraki rete eski geci
 taşımadığını kontrol eder. Bunlar saf ayrıştırıcı/biçimlendirici testleridir.
 Bir saat beklemez, Codex bildirim koşulunu çalıştırmaz, uygulama yeniden
 başlatmasını doğrulamaz ve canlı sağlayıcı hatasından düzelmeyi kanıtlamaz.
+
+
+Ana hesap korumasında kısa ve uzun pencerenin her biri varsayılan olarak %98 eşiğine sahiptir; değerler 80–100 arası tam sayı ve `short <= long` olmalıdır. Her pencere bağımsız engeller. Bilinen sıfırlama zamanı geçince o pencere engeli bırakır ve yeni kullanım okuması ister; sıfırlama bilinmiyorsa gözlenen engel yeni kanıta kadar sürer. `__main__` için `use-remaining` ve limit sonrası harcama izni olan kullanılabilir krediler kilidi aşar. Ana kartta bir pencere geçici olarak %100'e kadar kullanıma açılabilir; `PUT /api/settings` içindeki `codexMainAccountHardLockUnlock` veya `codexMainAccountHardLockResume` ya da `ocx system settings --main-account-hard-lock-unlock short` / `--main-account-hard-lock-resume short` da kullanılabilir (`short`, `long`, `both` değerleri tek başına gönderilir). Eşikler karttan veya `--main-account-hard-lock-short N` ve `--main-account-hard-lock-long N` ile değiştirilir. Geçici izin pencerenin sıfırlanmasında, ana giriş değiştiğinde, farklı bir sıfırlama görüldüğünde veya OpenCodex yeniden başladığında biter; sıfırlama bilinmiyorsa en fazla bir pencere sürer. %100'de Codex Desktop tüm modeller için Gönder düğmesini kapatır. Geçersiz ayarlar başlangıç tanılarında ve `mainAccountHardLock.configIssues` içinde görünür.

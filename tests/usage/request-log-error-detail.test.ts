@@ -6,6 +6,7 @@ import {
   addFinalRequestLog, addRequestLog, clearRequestLogsForTests, getRequestLogEntries, requestLogEntryFromPersistedUsage,
   type RequestLogContext, type RequestLogEntry,
 } from "../../src/server/request-log";
+import { captureUpstreamError } from "../../src/server/request-log-payload";
 import { recordLocalFailureDetail, recordUpstreamValidationDetail } from "../../src/server/request-log-failure-detail";
 import {
   appendUsageEntry, readUsageEntries, resetUsageReadCacheForTests, usageLogPath, type PersistedUsageEntry,
@@ -28,6 +29,17 @@ const UPSTREAM_TEXT = {
   upstreamErrorType: "invalid_request_error",
   upstreamRequestId: PROVIDER_KEY,
 };
+
+test("guards malformed upstream text and does not overwrite the first reason", () => {
+  const logCtx: RequestLogContext = { model: "test", provider: "mock" };
+  const fakeSecret = ["sk", "proj", "redaction-fixture"].join("-");
+  captureUpstreamError(logCtx, `plain upstream problem ${fakeSecret}`);
+  const first = logCtx.upstreamError;
+  expect(first).toContain("plain upstream problem");
+  expect(first).not.toContain("redaction-fixture");
+  captureUpstreamError(logCtx, "later upstream problem");
+  expect(logCtx.upstreamError).toBe(first);
+});
 
 function withHome<T>(run: () => T): T {
   const previous = process.env.OPENCODEX_HOME;
@@ -54,6 +66,14 @@ describe("normalizeLogErrorCode", () => {
   test("vocabulary codes and proxy-formatted status codes are kept", () => {
     for (const code of LOG_ERROR_CODES) expect(normalizeLogErrorCode(code, 500)).toBe(code);
     expect(normalizeLogErrorCode("http_418", 418)).toBe("http_418");
+  });
+
+  test("both replay-refusal codes keep their identity on a 429 row", () => {
+    // Every code isReplayRefusalCode accepts must survive the row vocabulary; otherwise the
+    // status fallback files a proxy no-replay verdict as a provider rate limit.
+    for (const code of ["upstream_reset_replay_refused", "upstream_response_refused"]) {
+      expect(normalizeLogErrorCode(code, 429)).toBe(code);
+    }
   });
 
   test("anything else collapses to the proxy's code for the status", () => {
@@ -84,7 +104,6 @@ describe("errorDetailFor", () => {
     expect(errorDetailFor({ status: 503, errorCode: "server_busy" })).toEqual({ errorCode: "server_busy" });
     expect(errorDetailFor({ status: 200, upstreamError: "rate limit" })).toEqual({});
     expect(errorDetailFor({ status: 200, terminalStatus: "incomplete", upstreamError: "Output reached the requested token limit" })).toEqual({});
-    // A client close is not an upstream condition, whatever text the context captured.
     expect(errorDetailFor({ status: 499, upstreamError: "client closed request" })).toEqual({});
     expect(errorDetailFor({ status: 502, errorCode: "client_closed_request", upstreamError: "x" })).toEqual({ errorCode: "client_closed_request" });
   });
@@ -92,7 +111,6 @@ describe("errorDetailFor", () => {
   test("a recorded condition is kept only when it is a known member", () => {
     expect(errorDetailFor({ status: 429, upstreamCondition: "billing_exhausted", upstreamError: "rate limit" }).upstreamCondition).toBe("billing_exhausted");
     expect(errorDetailFor({ status: 429, upstreamCondition: PROVIDER_KEY }).upstreamCondition).toBeUndefined();
-    // A recorded condition follows the derivation rules: none on a success or a client close.
     expect(errorDetailFor({ status: 200, upstreamCondition: "rate_limited" }).upstreamCondition).toBeUndefined();
     expect(errorDetailFor({ status: 499, upstreamCondition: "rate_limited" }).upstreamCondition).toBeUndefined();
     expect(errorDetailFor({ status: 429, upstreamCondition: "constructor", upstreamError: "x" }).upstreamCondition).toBe("rate_limited");

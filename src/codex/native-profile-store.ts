@@ -19,7 +19,8 @@ import { basename, dirname, join, resolve } from "node:path";
 import { getConfigDir } from "../config";
 import { MAX_AUTH_BYTES, readBounded, readNativeMainAuthBytes, type BoundedReadTestSeam } from "./native-main-auth-file";
 import { loadKeyringBinding } from "../lib/keyring-native";
-import { extractAccountId } from "../oauth/chatgpt";
+import { extractEmail } from "../oauth/chatgpt-shared";
+import { resolveNativeWorkspace } from "./native-workspace";
 import { getCodexHome, readRootTomlString } from "./paths";
 import {
   NativeProfileError,
@@ -423,11 +424,8 @@ export function parseNativeEnvelopeBytes(raw: Buffer): NativeEnvelopeSnapshot {
       || typeof tokens.access_token !== "string" || tokens.access_token.length === 0
       || typeof tokens.refresh_token !== "string" || tokens.refresh_token.length === 0
     ) throw new Error("tokens");
-    const derived = extractAccountId(tokens.id_token, tokens.access_token);
-    const explicit = typeof tokens.account_id === "string" && tokens.account_id.trim() ? tokens.account_id.trim() : null;
-    if (derived && explicit && derived !== explicit) throw new Error("identity mismatch");
-    const accountId = derived ?? explicit;
-    if (!accountId) throw new Error("identity");
+    const { accountId, consistent } = resolveNativeWorkspace(tokens);
+    if (!accountId || !consistent) throw new Error("identity mismatch");
     return {
       raw,
       text,
@@ -803,6 +801,21 @@ export function assertUniqueNativeProfileLabel(
   }
 }
 
-export function publicNativeProfile(profile: NativeMainProfileRecordV1): NativeProfilePublic {
-  return { id: profile.id, label: profile.label, identityHint: profile.identityHint, state: profile.state };
+/** Label for a profile added without one: `account-N`, where N is its position in the vault, or the next free number. */
+export function nextNativeProfileLabel(vault: Pick<NativeMainProfileVaultV1, "profiles"> | null): string {
+  const taken = new Set((vault?.profiles ?? []).flatMap(profile => [profile.id, profile.label]).map(nativeProfileSelectorKey));
+  for (let number = (vault?.profiles.length ?? 0) + 1; ; number++) {
+    if (!taken.has(`account-${number}`)) return `account-${number}`;
+  }
+}
+
+export function nativeEnvelopeEmail(envelope: Pick<NativeEnvelopeSnapshot, "text">): string | undefined {
+  try {
+    const { evidence } = resolveNativeWorkspace(JSON.parse(envelope.text.replace(/^\uFEFF/, "")).tokens);
+    return extractEmail(evidence.id, evidence.access);
+  } catch { return undefined; }
+}
+
+export function publicNativeProfile(profile: NativeMainProfileRecordV1, email?: string): NativeProfilePublic {
+  return { id: profile.id, label: profile.label, identityHint: profile.identityHint, ...(email ? { email } : {}), state: profile.state };
 }

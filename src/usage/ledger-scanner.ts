@@ -1,24 +1,19 @@
 import { createHash } from "node:crypto";
-import { closeSync, fstatSync, openSync, readSync } from "node:fs";
+import { currentUsageLogRevision, openUsageLedger, type UsageLedgerFile, type UsageLogRevision } from "./ledger-file";
+import { USAGE_LEDGER_MAX_ROW_BYTES } from "./ledger-layout";
 import {
-  currentUsageLogRevision,
-  exactFileIdentity,
   normalizePersistedUsageRow,
   usageLogIdentityKey,
-  usageLogPath,
   usageLogRevisionKey,
   type PersistedUsageEntry,
-  type UsageLogRevision,
 } from "./log";
 
 export const USAGE_LEDGER_READ_CHUNK_BYTES = 1024 * 1024;
 /** First window tried when reading one indexed row; most rows fit many times over. */
 export const USAGE_LEDGER_ROW_READ_WINDOW_BYTES = 64 * 1024;
-// Normalized writer rows carry a <=16 KiB route trace and <=500-character captured
-// upstream error, so 1 MiB leaves wide headroom even for an extreme multi-attempt row.
-// Hand-edited rows can still exceed it; those are reported separately instead of making
-// one unterminated line an unbounded allocation.
-export const USAGE_LEDGER_MAX_LINE_BYTES = 1024 * 1024;
+// Normalized writer rows carry a <=16 KiB route trace and <=500-character captured upstream error, so 1
+// MiB leaves wide headroom even for an extreme multi-attempt row.
+export const USAGE_LEDGER_MAX_LINE_BYTES = USAGE_LEDGER_MAX_ROW_BYTES;
 export const USAGE_LEDGER_BOUNDARY_DIGEST_BYTES = 64 * 1024;
 const MAX_SCAN_SLICE_MS = 8;
 
@@ -29,6 +24,11 @@ export interface ScanUsageLedgerOptions {
    * index can address the same row later without re-reading the whole ledger.
    */
   onEntry: (entry: PersistedUsageEntry, rowStartBytes: number) => void;
+  /**
+   * Receives the absolute byte offset each skipped row starts at: a malformed, schema-invalid or
+   * oversized row, or the unterminated suffix.
+   */
+  onSkippedRow?: (rowStartBytes: number) => void;
   /** Absolute LF boundary returned by a previous scan. Defaults to byte zero. */
   startAtBytes?: number;
   /** Stable path/dev/ino/birthtime identity; required when startAtBytes is nonzero. */
@@ -47,6 +47,8 @@ export interface UsageLedgerScanResult {
   invalidRows: number;
   /** Rows skipped after exceeding USAGE_LEDGER_MAX_LINE_BYTES. */
   oversizedRows: number;
+  /** Which of the counts above, if any, includes the unterminated suffix after the last LF. */
+  tornSuffix: "none" | "invalid" | "oversized";
   bytesRead: number;
   /** Absolute byte offset immediately after the last handled LF. */
   processedThroughBytes: number;
@@ -67,22 +69,6 @@ export class UsageLedgerRebuildRequiredError extends Error {
     super(`usage ledger rebuild required: ${reason}`);
     this.name = "UsageLedgerRebuildRequiredError";
   }
-}
-
-function revisionFromStat(
-  path: string,
-  fd: number,
-  stat: ReturnType<typeof fstatSync>,
-): UsageLogRevision {
-  if (!stat.isFile()) throw new Error("usage log is not a regular file");
-  return {
-    path,
-    ...exactFileIdentity(fd),
-    birthtimeMs: Number(stat.birthtimeMs),
-    size: Number(stat.size),
-    mtimeMs: Number(stat.mtimeMs),
-    ctimeMs: Number(stat.ctimeMs),
-  };
 }
 
 function throwIfAborted(signal: AbortSignal | undefined): void {
@@ -177,7 +163,7 @@ function rebuildRequired(reason: UsageLedgerRebuildReason): UsageLedgerRebuildRe
 }
 
 function captureRangeIntoWindow(
-  fd: number,
+  ledger: UsageLedgerFile,
   from: number,
   to: number,
   scratch: Buffer,
@@ -187,7 +173,7 @@ function captureRangeIntoWindow(
   for (let position = from; position < to;) {
     throwIfAborted(signal);
     const requested = Math.min(scratch.byteLength, to - position);
-    const read = readSync(fd, scratch, 0, requested, position);
+    const read = ledger.read(scratch, 0, requested, position);
     if (read === 0) throw rebuildRequired("shrink");
     window.append(scratch, 0, read);
     position += read;
@@ -195,7 +181,7 @@ function captureRangeIntoWindow(
 }
 
 async function digestRangeCooperatively(
-  fd: number,
+  ledger: UsageLedgerFile,
   from: number,
   to: number,
   buffer: Buffer,
@@ -205,7 +191,7 @@ async function digestRangeCooperatively(
   for (let position = from; position < to;) {
     throwIfAborted(signal);
     const requested = Math.min(buffer.byteLength, to - position);
-    const read = readSync(fd, buffer, 0, requested, position);
+    const read = ledger.read(buffer, 0, requested, position);
     if (read === 0) throw rebuildRequired("shrink");
     hash.update(buffer.subarray(0, read));
     position += read;
@@ -215,11 +201,11 @@ async function digestRangeCooperatively(
 }
 
 /** Synchronous digest of a short range; used to re-validate a 64 KiB boundary. */
-function digestRangeSync(fd: number, from: number, to: number, buffer: Buffer): string {
+function digestRangeSync(ledger: UsageLedgerFile, from: number, to: number, buffer: Buffer): string {
   const hash = createHash("sha256");
   for (let position = from; position < to;) {
     const requested = Math.min(buffer.byteLength, to - position);
-    const read = readSync(fd, buffer, 0, requested, position);
+    const read = ledger.read(buffer, 0, requested, position);
     if (read === 0) throw rebuildRequired("shrink");
     hash.update(buffer.subarray(0, read));
     position += read;
@@ -228,13 +214,35 @@ function digestRangeSync(fd: number, from: number, to: number, buffer: Buffer): 
 }
 
 /**
- * Cooperatively scans a full ledger or validated append suffix with bounded memory.
- *
- * The opened EOF is the snapshot boundary: bytes appended after the initial fstat are
- * deliberately left for the next scan. Rows are framed as raw bytes before UTF-8 decoding,
- * so a multi-byte character may safely cross any read boundary. Only LF-terminated rows are
- * published; a torn final write is skipped rather than accepted prematurely.
+ * Verify the LF boundary and 64 KiB trailing SHA-256 digest at `boundary` on an already-open
+ * ledger. Used when reconciling a persisted index across a macOS/APFS `st_dev` change.
  */
+export function usageLedgerBoundaryMatchesSync(
+  ledger: UsageLedgerFile,
+  boundary: number,
+  expectedDigest: string,
+): boolean {
+  if (!Number.isSafeInteger(boundary) || boundary < 0) return false;
+  try {
+    const size = ledger.stat().size;
+    if (size < boundary) return false;
+    const buffer = Buffer.allocUnsafe(USAGE_LEDGER_BOUNDARY_DIGEST_BYTES);
+    if (boundary > 0) {
+      if (ledger.read(buffer, 0, 1, boundary - 1) !== 1 || buffer[0] !== 0x0a) return false;
+    }
+    const actual = digestRangeSync(
+      ledger,
+      Math.max(0, boundary - USAGE_LEDGER_BOUNDARY_DIGEST_BYTES),
+      boundary,
+      buffer,
+    );
+    return actual === expectedDigest;
+  } catch {
+    return false;
+  }
+}
+
+/** Cooperatively scans a full ledger or validated append suffix with bounded memory. */
 export async function scanUsageLedgerCooperatively(
   options: ScanUsageLedgerOptions,
 ): Promise<UsageLedgerScanResult> {
@@ -255,10 +263,9 @@ export async function scanUsageLedgerCooperatively(
   }
   throwIfAborted(options.signal);
 
-  const path = usageLogPath();
-  let fd: number;
+  let ledger: UsageLedgerFile;
   try {
-    fd = openSync(path, "r");
+    ledger = openUsageLedger();
   } catch (error) {
     if (isMissingFileError(error)) {
       if (startAtBytes > 0
@@ -271,6 +278,7 @@ export async function scanUsageLedgerCooperatively(
         parsedRows: 0,
         invalidRows: 0,
         oversizedRows: 0,
+        tornSuffix: "none",
         bytesRead: 0,
         processedThroughBytes: 0,
         processedThroughDigest: createHash("sha256").digest("hex"),
@@ -298,7 +306,7 @@ export async function scanUsageLedgerCooperatively(
   let pendingLineBytes = 0;
 
   try {
-    const openedRevision = revisionFromStat(path, fd, fstatSync(fd));
+    const openedRevision = ledger.revision();
     const scanEnd = openedRevision.size;
     const openedIdentityKey = usageLogIdentityKey(openedRevision);
     if (options.expectedIdentityKey && options.expectedIdentityKey !== openedIdentityKey) {
@@ -307,13 +315,13 @@ export async function scanUsageLedgerCooperatively(
     if (scanEnd < startAtBytes) throw rebuildRequired("shrink");
     if (startAtBytes > 0) {
       const preceding = Buffer.allocUnsafe(1);
-      const read = readSync(fd, preceding, 0, 1, startAtBytes - 1);
+      const read = ledger.read(preceding, 0, 1, startAtBytes - 1);
       if (read !== 1) throw rebuildRequired("shrink");
       if (preceding[0] !== 0x0a) throw rebuildRequired("boundary_mismatch");
     }
     if (options.expectedProcessedThroughDigest !== undefined) {
       captureRangeIntoWindow(
-        fd,
+        ledger,
         Math.max(0, startAtBytes - USAGE_LEDGER_BOUNDARY_DIGEST_BYTES),
         startAtBytes,
         line,
@@ -333,10 +341,12 @@ export async function scanUsageLedgerCooperatively(
         entry = normalizePersistedUsageRow(JSON.parse(text));
       } catch {
         invalidRows += 1;
+        options.onSkippedRow?.(rowStartBytes);
         return;
       }
       if (!entry) {
         invalidRows += 1;
+        options.onSkippedRow?.(rowStartBytes);
         return;
       }
       options.onEntry(entry, rowStartBytes);
@@ -347,7 +357,7 @@ export async function scanUsageLedgerCooperatively(
       throwIfAborted(options.signal);
       const chunkStart = position;
       const requested = Math.min(chunk.byteLength, scanEnd - position);
-      const read = readSync(fd, chunk, 0, requested, position);
+      const read = ledger.read(chunk, 0, requested, position);
       if (read === 0) throw rebuildRequired("shrink");
       position += read;
       bytesRead += read;
@@ -371,6 +381,8 @@ export async function scanUsageLedgerCooperatively(
         if (!droppingOversizedLine) {
           if (lineLength + segmentLength > USAGE_LEDGER_MAX_LINE_BYTES) {
             oversizedRows += 1;
+            // The current line started at the last handled LF.
+            options.onSkippedRow?.(processedThroughBytes);
             droppingOversizedLine = true;
             lineLength = 0;
           } else if (segmentLength > 0) {
@@ -397,11 +409,7 @@ export async function scanUsageLedgerCooperatively(
         }
         lineLength = 0;
         cursor = newline + 1;
-        // Bytes do not bound normalization/aggregation time on a busy host. Let
-        // network callbacks, timers and cancellation run even within the final chunk.
-        // Only elapsed time triggers this yield: a row count here would yield several
-        // times per chunk of cheap rows and slow a cold scan (the chunk boundary below
-        // keeps the row limit). setTimeout, unlike setImmediate, lets due timers run.
+        // Bytes do not bound normalization/aggregation time on a busy host.
         if (performance.now() - lastYieldAt >= MAX_SCAN_SLICE_MS) {
           await new Promise<void>(resolve => setTimeout(resolve, 0));
           throwIfAborted(options.signal);
@@ -422,12 +430,15 @@ export async function scanUsageLedgerCooperatively(
 
     // A non-empty suffix without LF is not a committed JSONL row, even when it happens
     // to contain valid JSON. Count it as invalid and leave it out of the aggregate.
+    let tornSuffix: UsageLedgerScanResult["tornSuffix"] = droppingOversizedLine ? "oversized" : "none";
     if (!droppingOversizedLine && lineLength > 0 && !isJsonWhitespace(line, lineLength)) {
       invalidRows += 1;
+      options.onSkippedRow?.(processedThroughBytes);
+      tornSuffix = "invalid";
     }
 
     throwIfAborted(options.signal);
-    const endingRevision = revisionFromStat(path, fd, fstatSync(fd));
+    const endingRevision = ledger.revision();
     if (usageLogIdentityKey(endingRevision) !== openedIdentityKey) {
       throw rebuildRequired("identity_mismatch");
     }
@@ -438,22 +449,20 @@ export async function scanUsageLedgerCooperatively(
     }
     if (pathRevision.size < scanEnd) throw rebuildRequired("shrink");
 
-    // A pure append changes size/mtime/ctime but leaves the captured prefix intact and
-    // is safe to ignore until the next scan. Re-read only that prefix when a mutation
-    // was observed, so a same-inode rewrite (including rewrite + growth) cannot publish
-    // a mixture of old and new rows after a cooperative yield.
+    // A pure append changes size/mtime/ctime but leaves the captured prefix intact and is safe to ignore
+    // until the next scan.
     const mutationObserved = usageLogRevisionKey(endingRevision) !== usageLogRevisionKey(openedRevision)
       || usageLogRevisionKey(pathRevision) !== usageLogRevisionKey(openedRevision);
     if (mutationObserved) {
       const capturedDigest = capturedHash.digest("hex");
       const verifiedDigest = await digestRangeCooperatively(
-        fd,
+        ledger,
         startAtBytes,
         scanEnd,
         line,
         options.signal,
       );
-      const verifiedFdRevision = revisionFromStat(path, fd, fstatSync(fd));
+      const verifiedFdRevision = ledger.revision();
       const verifiedPathRevision = currentUsageLogRevision();
       if (capturedDigest !== verifiedDigest) throw rebuildRequired("content_changed");
       if (!verifiedPathRevision
@@ -474,23 +483,20 @@ export async function scanUsageLedgerCooperatively(
       parsedRows,
       invalidRows,
       oversizedRows,
+      tornSuffix,
       bytesRead,
       processedThroughBytes,
       processedThroughDigest,
     };
   } finally {
-    closeSync(fd);
+    ledger.close();
   }
 }
 
 export interface ReadUsageLedgerRowsOptions {
   /** Ascending, distinct row-start offsets reported by an earlier scan of the same file. */
   offsets: readonly number[];
-  /**
-   * Folds rows as they are decoded instead of retaining them in `entries`. Callback work shares
-   * the cooperative time slice. Results are provisional until this read resolves: discard them
-   * if identity or content validation fails, as with the full-ledger scanner's callback.
-   */
+  /** Folds rows as they are decoded instead of retaining them in `entries`. */
   onEntry?: (entry: PersistedUsageEntry, rowStartBytes: number) => void;
   /** Identity those offsets were captured under; a replaced file invalidates all of them. */
   expectedIdentityKey: string;
@@ -500,10 +506,7 @@ export interface ReadUsageLedgerRowsOptions {
   expectedProcessedThroughBytes?: number;
   /** Trailing digest at that boundary, verified when the revision moved. */
   expectedProcessedThroughDigest?: string;
-  /**
-   * Physical file size when the snapshot was published. A torn suffix makes this larger than
-   * the processed boundary, so growth is measured against it rather than the boundary.
-   */
+  /** Physical file size when the snapshot was published. */
   expectedFileSize?: number;
   signal?: AbortSignal;
 }
@@ -515,26 +518,14 @@ export interface UsageLedgerRowRead {
   unreadableOffsets: number[];
 }
 
-/**
- * Re-reads only the rows a derived index selected, addressed by their recorded byte offsets.
- *
- * This is the read half of the offset index: the caller already knows which rows match, so a
- * filtered query pays to decode and normalize its candidates instead of the whole ledger. Every
- * bound still belongs to this scanner -- the 1 MiB row ceiling, the opened-file identity, and the
- * refusal to publish a torn final row -- because an offset reader with its own limits would be a
- * second storage policy.
- *
- * A row that no longer parses at its recorded offset means the index and the ledger disagree;
- * the caller is expected to drop the index and rebuild rather than serve a partial answer.
- */
+/** Re-reads only the rows a derived index selected, addressed by their recorded byte offsets. */
 export async function readUsageLedgerRowsAtOffsets(
   options: ReadUsageLedgerRowsOptions,
 ): Promise<UsageLedgerRowRead> {
   throwIfAborted(options.signal);
-  const path = usageLogPath();
-  let fd: number;
+  let ledger: UsageLedgerFile;
   try {
-    fd = openSync(path, "r");
+    ledger = openUsageLedger();
   } catch (error) {
     if (isMissingFileError(error)) {
       // An empty selection against a missing ledger is an empty installation. A non-empty
@@ -557,7 +548,7 @@ export async function readUsageLedgerRowsAtOffsets(
   let windowLength = 0;
 
   try {
-    const openedRevision = revisionFromStat(path, fd, fstatSync(fd));
+    const openedRevision = ledger.revision();
     if (usageLogIdentityKey(openedRevision) !== options.expectedIdentityKey) {
       throw rebuildRequired("identity_mismatch");
     }
@@ -581,13 +572,11 @@ export async function readUsageLedgerRowsAtOffsets(
       if (boundary === undefined || options.expectedProcessedThroughDigest === undefined) {
         throw rebuildRequired("content_changed");
       }
-      // Growth is measured against the snapshot's physical size, not the processed boundary: a
-      // torn suffix leaves the file larger than the boundary without being new content. A file
-      // that did not grow cannot be an append, so a moved revision is an in-place rewrite and
-      // the trailing digest cannot see one earlier than its 64 KiB window.
+      // Growth is measured against the snapshot's physical size, not the processed boundary: a torn
+      // suffix leaves the file larger than the boundary without being new content.
       if (physical === undefined || size <= physical) throw rebuildRequired("content_changed");
       const digest = digestRangeSync(
-        fd,
+        ledger,
         Math.max(0, boundary - USAGE_LEDGER_BOUNDARY_DIGEST_BYTES),
         boundary,
         row,
@@ -608,7 +597,7 @@ export async function readUsageLedgerRowsAtOffsets(
       }
       const requested = Math.min(window.byteLength, size - offset);
       if (requested <= 0) return null;
-      const read = readSync(fd, window, 0, requested, offset);
+      const read = ledger.read(window, 0, requested, offset);
       if (read <= 0) return null;
       windowStart = offset;
       windowLength = read;
@@ -620,7 +609,7 @@ export async function readUsageLedgerRowsAtOffsets(
       while (length <= USAGE_LEDGER_MAX_LINE_BYTES) {
         const want = Math.min(row.byteLength - length, size - offset - length);
         if (want <= 0) return null;
-        const more = readSync(fd, row, length, want, offset + length);
+        const more = ledger.read(row, length, want, offset + length);
         if (more <= 0) return null;
         const found = row.subarray(length, length + more).indexOf(0x0a);
         if (found >= 0) {
@@ -679,7 +668,7 @@ export async function readUsageLedgerRowsAtOffsets(
     const capturedDigest = captured.digest("hex");
 
     throwIfAborted(options.signal);
-    const endingRevision = revisionFromStat(path, fd, fstatSync(fd));
+    const endingRevision = ledger.revision();
     if (usageLogIdentityKey(endingRevision) !== options.expectedIdentityKey) {
       throw rebuildRequired("identity_mismatch");
     }
@@ -714,7 +703,7 @@ export async function readUsageLedgerRowsAtOffsets(
         || verified.digest("hex") !== capturedDigest) {
         throw rebuildRequired("content_changed");
       }
-      const verifiedFdRevision = revisionFromStat(path, fd, fstatSync(fd));
+      const verifiedFdRevision = ledger.revision();
       const verifiedPathRevision = currentUsageLogRevision();
       if (!verifiedPathRevision
         || usageLogIdentityKey(verifiedFdRevision) !== options.expectedIdentityKey
@@ -734,6 +723,17 @@ export async function readUsageLedgerRowsAtOffsets(
     throwIfAborted(options.signal);
     return { entries, unreadableOffsets };
   } finally {
-    closeSync(fd);
+    ledger.close();
   }
+}
+
+/** Validate a retained ledger boundary without exposing an empty offset read to callers. */
+export async function validateUsageLedgerBoundary(options: {
+  expectedIdentityKey: string;
+  expectedRevisionKey: string;
+  expectedProcessedThroughBytes: number;
+  expectedProcessedThroughDigest: string;
+  expectedFileSize?: number;
+}): Promise<void> {
+  await readUsageLedgerRowsAtOffsets({ offsets: [], ...options });
 }

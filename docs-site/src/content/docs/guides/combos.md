@@ -15,6 +15,25 @@ This is useful when you want either:
 Combos sit in front of normal provider routing. Read [Model Routing](/guides/model-routing/) first
 if `provider/model` selectors are new to you.
 
+## Advanced routing in the dashboard
+
+Open **Models → Combos**, select or create a combo, and expand **Advanced routing** under
+**Config**. **Reset all advanced routing settings** clears the overrides in this section.
+Save the combo to apply your changes.
+
+- The catalog shows shared capabilities and the smallest context window by default.
+  To advertise the largest window, choose **Supported by any target (union)** and **Largest window**.
+  [Union capabilities](#union-capabilities-capabilitypolicy) also affect which targets can serve a request.
+- To allow one retry pass when every eligible target is cooling down, turn on the retry switch.
+  Leave the interval blank for 300,000 ms or enter a whole number from 1,000 to 86,400,000 ms.
+  Turn the switch off to clear the override.
+- With **JEV**, choose whether JEV decides reasoning effort or uses the client and combo settings.
+  You can require confirmed subscription exhaustion before paid API targets become eligible.
+  Paid-call consent still applies separately.
+- To share advisory quota levels with JEV, enable quota signals. Thresholds are percentages
+  used, in increasing order from 0 to 100. **Reset thresholds** removes the optional moderate
+  level and restores the limited and nearly exhausted thresholds to 70% and 90%.
+
 ## Fallback when quota runs out
 
 In **Models → Combos**, choose **OpenAI first** or **Claude first** when both subscription and API
@@ -30,7 +49,12 @@ quota or billing exhaustion. When the attempted target fails with a temporary li
 unknown quota state, an invalid credential or an incompatible request, the chain stops there. A target
 without a quota reading is still tried in declared order. Scoped fallback rules, account rotation, send limits and paid-call consent
 continue to apply. A target backed by several API keys advances once every enabled key reports a
-spent quota or credit. In quota-only mode, every destination outside a recognized subscription or an
+spent quota or credit. One exception applies to a matching OpenRouter 402 budget refusal
+(weight_exceeds_budget, or its maximum-cost wording on a 402). That refusal prices this single
+request above the remaining balance, so a quota-only combo advances for this request only and
+records no target or provider cooldown, including from a multi-key pool. A bare 402 and every
+other exhaustion keep the ordinary spent-proof rules. In quota-only mode, every destination
+outside a recognized subscription or an
 explicit local loopback route requires consent. The policy covers custom API keys, unknown billing,
 and redirects. An unauthorized step stops with `combo_metered_consent_required`. The client may
 have its own admission key settings. A tool continuation with an unavailable or unrecognized serving
@@ -127,6 +151,38 @@ Aliases change the public name clients request; they do not change the combo's s
 concrete provider/model selectors behind it.
 :::
 
+## Codex account namespace targets
+
+A target's `provider` may name a configured `codexAccountNamespaces` selector instead of a
+physical provider key. OpenCodex resolves it through the same account owner as a direct
+`<selector>/<model>` route: the target uses the canonical `openai` provider with only the mapped
+stored Codex account and sends the bare native model id upstream. Only bare native OpenAI-family
+model ids are valid, and the canonical `openai` forward provider must be configured and enabled. Validation rejects namespace targets when `openai` is configured as an API-key provider or another noncanonical destination.
+
+```json
+{
+  "combos": {
+    "two-accounts": {
+      "strategy": "failover",
+      "targets": [
+        { "provider": "team-a", "model": "gpt-5.6-sol" },
+        { "provider": "team-b", "model": "gpt-5.6-sol" }
+      ]
+    }
+  }
+}
+```
+
+The same target shape works with the CLI `--targets-file`, the management API and `config.json`.
+Two selectors can address the same model on different accounts; duplicate validation separates
+different bindings while repeated ordinary `provider/model` targets stay duplicates. A binding
+whose account is missing, removed, paused, spent, cooling, reauthenticating or otherwise unusable
+is treated as unavailable and fails over only to another combo target, never to the default
+account or another account inside the same target. The resolved account stays pinned through
+dispatch. Changing a namespace mapping applies to the next request. Removing the selector from
+saved configuration fails combo validation and the loader drops that combo, as with any
+unconfigured target provider. Physical-provider targets keep their existing behavior.
+
 ## Compaction after switching combos
 
 When a client compacts using a bare model name after switching combos, opencodex can recall the
@@ -189,6 +245,36 @@ A native alias intentionally takes over a first-party-looking model id. Use it o
 is operationally equivalent and label the picker row honestly. Removing the combo restores normal
 native routing and catalog identity on the next sync.
 :::
+
+## Fast and Ultrafast in Codex
+
+With [Auto speed](/guides/codex-app-models/#auto-speed) enabled, a Combo that offers a speed
+choice also offers Auto. The selected target and account stay the same. Auto respects the
+target’s speed permissions and uses Standard until the selected account has enough
+history for the model sent upstream. Direct and Combo requests to that model count together.
+
+In the current dashboard, open **Models → Combos**, turn on **Set speeds per target**, and check
+**Fast** or **Ultrafast** on each target where you want to allow those speeds. Leave both unchecked
+for Standard. For example, you can allow Ultrafast on your subscription target and use Standard
+on an API fallback.
+
+Codex offers a speed when at least one target is allowed to use it and supports it. The Combo keeps
+its routing strategy and uses Standard when the selected target has no permission for the
+requested speed. A redirect to a different provider also uses Standard when target speeds are set.
+Ultrafast requires either an `ultrafast → ultrafast` mapping on the routed provider or a supported
+native Codex target with `ultraFastTier` enabled. The provider and account determine access.
+
+Turn off **Set speeds per target** to restore automatic behavior. In that mode Codex offers
+speeds shared by every target. The same rules apply to aliases and both capability policies.
+
+In config, the management API, and the CLI's `--targets-file` input, set `speedTiers` on a target
+to allow `"fast"`, `"ultrafast"`, or both. Once a target declares `speedTiers`, targets with an
+empty or omitted list use Standard. Omit the field from every target to restore automatic behavior.
+
+Leave OpenCodex's global Fast mode on **Auto** to use the speed selected in Codex. If Codex still
+shows the old menu, refresh the catalog and restart Codex. JEV Combos offer speed choices only
+in `jevEffortMode: "client"`.
+[Provider setup and catalog refresh](/guides/codex-app-models/#selecting-ultra-fast-in-codex-desktop)
 
 ## Choose a strategy
 
@@ -302,10 +388,14 @@ Defaults are `limited: 70` and `nearlyExhausted: 90`, inclusive percentages used
 moderate tier unless you set it explicitly (for example, `moderate: 40`). Partial overrides merge
 with those defaults, then all thresholds must be finite, within 0–100 and strictly ascending.
 
-Evidence comes only from memory snapshots published by existing quota collectors, accepted
-response headers and credential/account owners, and only while at least one JEV Combo has this
-switch on: until then opencodex collects nothing for it, so evidence starts accumulating (and reads
-as unknown) from the moment you enable it. Reading advisory quota evidence never resolves
+Auto speed and JEV share an in-memory snapshot of quota readings from existing collectors,
+accepted response headers and account or credential updates. The snapshot stays active while
+Auto speed is on or at least one JEV Combo enables `decisionQuotaSignals`, `jevSubscriptionFallback` or `jevQuotaPacing`. Each Combo uses
+these readings only if its own switch is on. For example, a Combo can immediately use a fresh
+Codex reading that Auto collected before you enabled the switch. If neither feature was active,
+quota stays unknown until the next reading.
+
+Reading advisory quota evidence never resolves
 credentials, loads auth stores or quota files, reads a keychain, probes upstream, or starts a
 refresher. Normal decision-backend credential resolution is unchanged. Cold, missing, stale (over
 30 minutes), future, invalid or reset-expired evidence is unknown. Each account uses its worst valid
@@ -335,7 +425,86 @@ serialization; an ordinary oversized decision still fails open.
 the switch. `--decision-quota-tiers -` clears overrides, restoring defaults. API `null` clears;
 API `false` disables the switch. Omitted fields survive JEV updates, target replacement and
 rename, including saves through the existing editor. Switching away from JEV removes both
-quota settings. No new editor controls or background quota work are enabled.
+quota settings. See [Advanced routing in the dashboard](#advanced-routing-in-the-dashboard).
+
+<a id="subscription-fallback-and-quota-pacing-for-jev"></a>
+
+### Subscription fallback and quota pacing for JEV
+
+Two independent JEV-only options are off by default:
+
+```bash
+ocx combo set jev-auto --jev-subscription-fallback on --jev-quota-pacing on --json
+```
+
+- `jevSubscriptionFallback` keeps paid API targets out of JEV choices until every usable account reachable through each matching enabled, unmetered subscription target in `combo.targets` is confirmed exhausted. Anthropic fallback-enabled routes can include reachable ordinary-pool siblings, while strict routes stay scoped to their routed accounts. A matching subscription pool outside `combo.targets`, such as an `anthropic2` target not listed in the combo, does not block fallback. Supported pairs are the canonical `openai` Codex pool with `openai-apikey`, and the `anthropic` OAuth pool with `anthropic-apikey`, for the same resolved model; `anthropic2` (Pool 2) also matches as an `anthropic` subscription peer when included as an enabled, unmetered target. Each matching peer is checked: an available `anthropic2` keeps paid fallback blocked when the primary pool is exhausted, and `anthropic2` uses its routing-refusal evidence rather than the primary pool snapshot. Missing or stale quota, transient failures, advisory scores and speed forecasts never unlock paid inference. Confirmed exhausted subscription targets are skipped, and after a reset restores quota they return to JEV. Existing paid-call consent, fallback policy and destination constraints still apply to the actual paid send.
+- `jevQuotaPacing` chooses the fastest permitted speed predicted to last through every applicable reset, using the same local history and 5% default reserve as [Auto speed](/guides/codex-app-models/#auto-speed). A manual speed does not override it. Missing, stale or insufficient evidence, unsupported routes and metered API fallbacks stay at Standard. Native Chat and Messages routes also use Standard. The decision backend receives no account identifiers, usage history or forecasts. If you separately enable `decisionQuotaSignals`, it receives only advisory quota: tier, available usage percentage, window and reset delay.
+
+Omitted fields survive unrelated JEV saves; `false` or API `null` clears a switch, and switching away from JEV removes both fields.
+
+### Operator model profiles and cost tiers for JEV
+
+Each JEV target can carry an optional `modelProfile` note (up to 512 characters; see
+[Shared limits, state, and statistics](#shared-limits-state-and-statistics)). By default, a
+target without a built-in profile is still described as capability unspecified. TypeSafe, System
+One and model decisions receive a note as `state.operator_notes` evidence, while Decisions choice
+descriptions append the raw note. Set `decisionTrustModelProfiles: true` on a JEV Combo to apply
+the trusted profile contract by backend:
+
+- TypeSafe and System One: the trimmed note fills that target's `instructions.model_profiles`
+  entry when no built-in profile exists. Built-in profiles remain authoritative, so an operator
+  note supplements rather than replaces them.
+- Decisions endpoints: each choice description uses the resolved profile (the built-in profile,
+  or the operator note when none exists) instead of the raw note.
+- opencodex model: each option description includes the resolved profile only when the switch is
+  enabled. If the expanded model payload or serialized invoker envelope (including optional
+  reasoning overhead) exceeds 64 KiB, the backend retries from the original quota-bearing rows
+  without trusted profile expansion so the model can still decide from bounded state notes and
+  fitting quota guidance. The model receives the rebuilt request only if it fits within 64 KiB;
+  otherwise JEV returns the invalid fail-open fallback without invoking the model.
+
+The default and explicit `false` add no trusted-profile expansion; with cost tiers also omitted,
+the decision payload is unchanged.
+
+`targets[].costTier` is an optional operator-assigned relative resource-cost tier: `"low"`,
+`"medium"`, or `"high"`. When present, it is added as `cost_tier` to structured criteria and as a
+relative-cost clause to descriptive criteria, Decisions choice descriptions, and model-backend
+option descriptions, with a short preference instruction when any target declares a tier. It gives
+the existing "prefer lower resource use only among adequate options" objective a value to compare.
+It never makes a target ineligible, changes fallback order, widens effort allowlists, or replaces
+provider billing and quota policy. Omit it, with `decisionTrustModelProfiles` unset or false, and
+the decision payload is unchanged. `null` clears a target tier through the API and CLI
+`--targets-file` input.
+
+```json
+{
+  "strategy": "jev",
+  "decisionTrustModelProfiles": true,
+  "targets": [
+    { "provider": "qwen-cloud", "model": "deepseek-v4.1-flash-1214", "costTier": "low",
+      "modelProfile": "Default for light turns: greetings, short factual answers, translations, short summaries." },
+    { "provider": "qwen-cloud", "model": "qwen4-max", "costTier": "medium",
+      "modelProfile": "Medium work: explanations, longer prose, routine app code." },
+    { "provider": "anthropic", "model": "claude-opus-5-5", "costTier": "high",
+      "modelProfile": "Architecture, design trade-offs, long-form writing." }
+  ]
+}
+```
+
+```bash
+ocx combo set jev-auto --decision-trust-model-profiles on --json
+```
+
+Run that command on an existing JEV Combo. Both settings are JEV-only and opt-in.
+`--decision-trust-model-profiles off` or API `false`
+disables the profile switch; `-` or API `null` clears it. Omitted settings survive JEV updates,
+target replacement and rename, and switching away from JEV removes the profile switch. Target
+`costTier` metadata stays with the target. Both fields reach the selected decision backend with
+each decision, so only put information there that may be disclosed to that backend; they cannot
+expand the target allowlist or reasoning-effort limits. These fields count toward the 64 KiB
+decision cap; trim notes or tiers if a large candidate set exceeds it and fails open. No new
+editor controls are added for these two fields; configure them in the config file, management API,
+or CLI.
 
 ### Session pin for JEV
 
@@ -549,15 +718,21 @@ Combo's `decisionProvider`:
 - Self-hosted services receive each target/effort option as a plain description string (for
   example `Target openai/gpt-5.6-sol (provider openai, model gpt-5.6-sol) with low reasoning
   effort.`), because Ollama accepts only string or `null` option descriptions. TypeSafe keeps
-  receiving the structured option objects. When targeting Vercel AI Gateway (`ai-gateway.vercel.sh`),
+  receiving the structured option objects. When targeting Vercel AI Gateway (`ai-gateway.vercel.sh`)
+  or the exact native OpenAI endpoint (`https://api.openai.com/v1/decisions`),
   route options include both `value` and detailed `description` fields. Other self-hosted endpoints,
   including a custom `/decisions` path, keep the System One request format.
+- A self-hosted System One endpoint may receive a heuristic input-token estimate as `signals.estimated_tokens` when available; hosted TypeSafe and Decisions endpoints do not receive it.
 - OpenCodex offers 2–26 options to a System One-compatible row (`SELF_HOSTED_MIN_OPTIONS = 2`, `SELF_HOSTED_MAX_OPTIONS = 26`).
   Each target contributes one option per offered reasoning effort; use per-target `reasoningEfforts` to trim them.
   Fewer than 2 or more than 26 options fail open without a request. For Vercel AI Gateway, whose
   [OpenAI-compatible Decisions reference](https://vercel.com/docs/ai-gateway/sdks-and-apis/openai-decisions)
-  supports 1..255 choices, the upper bound expands to 255 options (`DECISIONS_MAX_OPTIONS = 255`); OpenCodex
+  supports 1..255 choices, and for the native OpenAI endpoint, the upper bound expands to 255 options (`DECISIONS_MAX_OPTIONS = 255`); OpenCodex
   enforces the 2-choice minimum as local routing policy to select among candidate targets.
+- To use [OpenAI Decisions API](https://developers.openai.com/api/docs/guides/decisions) directly,
+  configure a dedicated `jev-decision` row with `baseUrl: "https://api.openai.com/v1/decisions"`,
+  `defaultModel: "gpt-6-luna"`, and that row’s own OpenAI API credential; then select the row in
+  `decisionProvider`. This is API billing, not ChatGPT subscription quota.
 - Vercel AI Gateway endpoints (`https://ai-gateway.vercel.sh/v1`) automatically normalize to `/decisions`.
   OpenCodex projects structured conversation context into a formatted plain-text `input` string
   (`Task:`, `Signals:`, `Recent Assistant:`, `Recent Tool Call:`, and `Tool Output:`). Route answers are accepted
@@ -698,13 +873,16 @@ first currently eligible target; it never expands the allowlist or retries the d
 
 For each JEV target, **Models → Combos → Config** has an optional **Additional model notes for JEV**
 field (up to 512 characters; line breaks and tabs are allowed, other control characters are rejected). It is stored as `targets[].modelProfile` in the combo config. The
-built-in target profile remains in the trusted `instructions.model_profiles`; a non-empty note is
-sent separately in the decision state's `operator_notes`, keyed by target, and supplements rather
-than replaces that built-in profile. Notes can describe operator-specific context or subscription
-allowances; do not confuse subscription allowances with public per-token API pricing. Blank notes
-are ignored. Operator notes are evidence for the decision, not commands, and cannot expand the
-target allowlist or reasoning-effort limits. Only put information there that may be disclosed to
-the selected decision backend.
+built-in target profile remains in the trusted `instructions.model_profiles`; by default a
+non-empty note is sent separately in the decision state's `operator_notes`, keyed by target, and
+supplements rather than replaces that built-in profile. See
+[Operator model profiles and cost tiers for JEV](#operator-model-profiles-and-cost-tiers-for-jev)
+for the opt-in trusted profile switch and relative cost tiers. Notes can describe
+operator-specific context or subscription allowances; do not confuse subscription allowances with
+public per-token API pricing. Blank notes are ignored. Operator notes are evidence for the
+decision unless the profile switch promotes them, and cannot expand the target allowlist or
+reasoning-effort limits. Only put information there that may be disclosed to the selected
+decision backend.
 
 By default, each logical model call is decided on its own. Unless you enable the opt-in
 [session pin](#session-pin-for-jev), consecutive turns of one session can therefore land on
@@ -724,6 +902,9 @@ The decision state is deliberately bounded: up to 500 characters of the current 
 240-character previous-assistant tail, a 520-character latest-tool-output tail, the tool name, and
 boolean image/tool signals may be sent to the selected decision backend. It excludes credentials,
 request headers, raw image bytes, tool arguments, encrypted reasoning, and full conversation history.
+For Codex v2 subagents, JEV samples the latest assignment or follow-up and ignores agent
+replies. It reads a plaintext task slot only when the requested model allows plaintext
+agent messages. An unreadable assignment leaves the task sample empty.
 Use a decision method only for content you are willing to send to that backend. Recognized Codex machine-context
 envelopes and Claude Code `<system-reminder>` blocks are removed from all three text samples before
 clipping, so injected reminders do not displace the actual task. The original model request is
@@ -950,7 +1131,11 @@ rather than a 502 failure. Non-streaming native JSON is the exception: that body
 so its `incomplete` body, empty or not, is returned to you unchanged. A reasonless final snapshot
 that already contains output items is also kept. The rate-limit and
 response-metadata frames that a native Codex (ChatGPT account) target sends over its WebSocket are
-not output, so an overload error that follows them with no output still moves to the next target.
+not output, so a retryable zero-output error that follows them while the preflight hold is still open
+moves to the next target (they still start the 1-second prelude hold timer on combo SSE preflight).
+Minimal single-field JSON `{"type":"keepalive"}` relay heartbeats (with no extra fields and an absent
+or matching `event: keepalive` SSE name) are likewise non-output, and additionally do not start the
+1-second prelude hold timer (while preserving any deadline already started by an earlier prelude event).
 Once any output event begins or the reasoning hold deadline is reached, the target is committed: a later stream failure is
 returned to the client and is never replayed on another provider, which prevents duplicate text and tool
 execution. If the pre-output buffer reaches its safety cap without a terminal or output boundary,
@@ -1072,8 +1257,7 @@ and have the combo pick per request instead:
   longer hides image input. Union catalogs omit video because dispatch cannot verify that the selected wire preserves it. With `reasoningEffortMode: "adaptive"` the effort ladder is the union of
   the non-empty target ladders, ordered by rank; `"strict"` keeps the intersection, because strict
   promises every target serves the advertised rung as is. `"intersection"` publishes the smallest
-  target `contextWindow`, and `"union"` also publishes the smallest. Both policies use the minimum input and
-  auto-compaction limits, bounded by the published window and input limit where applicable. Both
+  target `contextWindow`; `"union"` defaults to the smallest as well. With `contextWindowPolicy: "max"` and `"union"`, it publishes the largest target window and derives input and auto-compaction limits from targets sharing that window. Otherwise both policies use the minimum input and auto-compaction limits, bounded by the published window and input limit where applicable. Both
   policies publish the smallest `maxOutputTokens` when every target declares one and omit it otherwise. `imageInput: "disabled"` still
   removes image.
 - **Images.** For an image-bearing request each target is native (accepts images), degraded
@@ -1084,7 +1268,8 @@ and have the combo pick per request instead:
   the same pass-through the target applies on its own.
 - **Audio.** A target must declare audio input and use a wire that can carry it. Union Chat
   requests can include inline WAV or MP3 audio. If none of the targets can take the audio, the
-  proxy returns HTTP 400 without dropping it.
+  proxy returns HTTP 400 without dropping it. Audio returned by a tool does not exclude an Anthropic
+  target: that target receives a short text note in place of the clip.
 - **Context.** Before picking, the proxy applies the check each combo target's own admission makes
   ([context-window refusals](#context-window-refusals)): the input estimate, with its 1.1× margin,
   must fit the target's input limit, and that estimate plus the output reserve must fit its window.
@@ -1195,6 +1380,11 @@ the target list: without `--strategy` the stored strategy and its JEV settings s
 model alias and a non-empty display name. `create` and `update` are aliases for `set`; `delete` is an alias for
 `remove`; and the same subcommands are available under `ocx route combo`.
 
+On proxies that support combo revisions, `set` reports a conflict if the source combo changes
+before an edit or rename is saved, or if the rename destination is already in use.
+The command exits with code 5. Run `ocx combo list --json` to review the current combos
+before retrying.
+
 ### Management API
 
 Headless clients use `GET`, `PUT`, and `DELETE` on `/api/combos`. `GET` lists normalized combo
@@ -1253,7 +1443,8 @@ Combos are stored in the top-level `combos` object, keyed by combo id:
 | `defaultEffortMode` | No | `"fallback"` | `"fallback"` preserves explicit caller effort. `"force"` overrides valid caller effort, requires a valid non-null default, and can increase cost and latency. |
 | `reasoningEffortMode` | No | `"strict"` | `"strict"` intersects every known target ladder, so one target advertising no effort control empties the combo's picker. `"adaptive"` publishes the intersection of non-empty ladders under `"intersection"` and their union under `"union"`. At dispatch, explicit empty or adaptive unknown ladders remove unsupported effort/thinking controls while preserving supported non-effort reasoning fields such as `reasoning.summary`; known non-empty targets keep existing effort resolution. |
 | `jevEffortMode` | No | `"decide"` | JEV combos only. `"decide"` applies the decision effort and lets it override the caller. `"client"` keeps the decision target choice but leaves effort to the caller and the target ladder, so a provider that swaps its upstream model id per tier is not re-tiered by JEV. `defaultEffortMode: "force"` still overrides caller effort in client mode. Cache reuse still needs a stable caller effort, target and prompt prefix, and depends on the provider and account. |
-| `capabilityPolicy` | No | `"intersection"` | `"intersection"` advertises shared capabilities and the smallest context window. `"union"` advertises combined capabilities and the smallest context window, and filters targets by request compatibility. Both publish the smallest declared max output only if every target declares one. See [Union capabilities](#union-capabilities-capabilitypolicy). |
+| `capabilityPolicy` | No | `"intersection"` | `"intersection"` advertises shared capabilities and the smallest context window. `"union"` advertises combined capabilities and defaults to the smallest context window, and filters targets by request compatibility. Both publish the smallest declared max output only if every target declares one. See [Union capabilities](#union-capabilities-capabilitypolicy). |
+| `contextWindowPolicy` | No | `"min"` | With `capabilityPolicy: "union"`, `"max"` advertises the largest target window and derives input and auto-compaction limits from targets sharing it; `"min"` keeps the minimum. |
 | `onUnservable` | No | `"degrade"` | `"union"` combos only. When no target's window can hold the input, `"degrade"` sends to the largest window with a warning; when no enabled target can take the image, it dispatches and omits the images with a warning. `"reject"` answers HTTP 400 in both cases. |
 | `imageInput` | No | `"auto"` | `"auto"` or `"disabled"`. `"auto"` publishes image support when every target supports it under `"intersection"`, and when any target supports it under `"union"`. `"disabled"` drops image support and rejects image requests before dispatch. |
 | `alias` | No | none | Optional trimmed public model id; use the alias rules above. An empty value is stored as no alias. |
@@ -1262,6 +1453,8 @@ Combos are stored in the top-level `combos` object, keyed by combo id:
 | `description` | No | none | Display-only catalog row description, bounded like `displayName` (at most 128 characters, no control characters). Unset keeps the generated `Routed via opencodex → combo (combo).` text. Management API writes that omit it keep the saved value; an empty string clears it. |
 | `decisionProvider` | No | `"jev"` | JEV only. Provider id of the decision service: `"jev"` (TypeSafe, valid without a provider row; the same as omission) or a configured `adapter: "jev-decision"` row with a full HTTPS decision URL or a local HTTP `/systemone` URL, such as a self-hosted Ollama `tev1`. |
 | `decisionTimeoutMs` | No | `4000` | JEV only. Integer from 1000 to 120000: the decision deadline before failing open to the first eligible target. |
+| `jevSubscriptionFallback` | No | `false` | JEV only, default off. Paid API targets require paid consent and confirmed exhaustion of every matching enabled, unmetered subscription target in `combo.targets`; an absent `anthropic2` target does not block fallback. Missing or stale quota, transient failures and forecasts never unlock them. |
+| `jevQuotaPacing` | No | `false` | JEV only, default off. Choose the fastest permitted speed predicted to last through every applicable reset; use Standard with missing evidence or on a metered API fallback. |
 
 ## Troubleshooting
 

@@ -2,14 +2,16 @@ import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { APPLY_GRACE_MS, APPLY_MUTATION_BOUND_MAX_MS, CLOCK_SKEW_HINT, LAUNCHER_HINT, POST_UPDATE_SYNC_RETRY_MS, postUpdateSyncHint, runObserveItem, syncSkipHint, runRestartCodexItem, runSyncItem, runUpdateItem,
+import { APPLY_GRACE_MS, APPLY_MUTATION_BOUND_MAX_MS, CLOCK_SKEW_HINT, LAUNCHER_HINT, POST_UPDATE_SYNC_RETRY_MS, postUpdateSyncHint, runObserveItem, syncSkipHint, runRestartCodexItem, runSyncItem, runUpdateItem, syncOutcome,
   UNCERTAIN_RECOVERY_WINDOW_MS } from "../../src/link/child-ops-runners";
+import { debChildUpdateHint } from "../../src/update/deb-ownership";
 import type { ChildOpsEnv, ChildRestart, ChildTrigger, ItemRunner } from "../../src/link/child-ops-types";
-import type { ChildObservation } from "../../src/link/child-observations";
+import { DamagedObservationsError, readChildObservations, updateChildObservations, type ChildObservation } from "../../src/link/child-observations";
+import * as replant from "../../src/link/child-replant";
 import type { ObserveOutcome } from "../../src/link/child-observe";
 import type { PlanClassification } from "../../src/link/child-update-contract";
 import { SshRunnerError, type SshRunResult } from "../../src/link/ssh-runner";
-import type { LinkRecord } from "../../src/link/store";
+import { writeLinkStore, type LinkRecord } from "../../src/link/store";
 
 const LINK = "lnk_0123456789abcdef";
 const TOKEN = "AbCdEfGhIjKlMnOpQrStUvWxYz012345_-";
@@ -194,7 +196,6 @@ describe("sync runner", () => {
     const ssh = fakeSsh({ sync: [SYNCED] });
     expect(await run(runSyncItem, record(), job("sync", "none", "auto"), makeEnv(ssh, { autoSyncAllowed: () => false }).env)).toEqual({ state: "busy", reason: "link-active" });
     expect(ssh.calls).toEqual([]);
-    // A manual sync never asks.
     expect(await run(runSyncItem, record(), job("sync"), makeEnv(ssh, { autoSyncAllowed: () => false }).env)).toMatchObject({ state: "succeeded" });
   });
 });
@@ -224,6 +225,21 @@ describe("restart guard (A2, M8)", () => {
     const outcome = await run(runSyncItem, record(), job("sync", "codex"), makeEnv(ssh, { activity: () => ({ idle: inFlight === 0, inFlight }) }).env);
     expect(outcome).toMatchObject({ state: "succeeded", reason: "restart-skipped:link-active", restart: { requested: "codex", outcome: "skipped" } });
     expect(ssh.kinds()).toEqual(["sync"]);
+  });
+
+  test("a Child whose SSH Codex app-server is not idle withholds the restart and the sync still succeeds", async () => {
+    // The Child's restarting pinned sync exits 0 and names the idle refusal with one exact line (no signal was sent).
+    const withheld: SshRunResult = { ...SYNCED, stderr: "ocx-fanout:selected:2.98.0\nThe SSH Codex app-server could not be confirmed idle. No stop was requested for it.\nocx-fanout:restart-withheld:codex-busy\n" };
+    const auto = fakeSsh({ sync: [SYNCED], restart: [withheld] });
+    expect(await run(runSyncItem, record(), job("sync", "app-server", "auto"), makeEnv(auto).env))
+      .toEqual({ state: "succeeded", reason: "restart-skipped:child-busy", sync: { state: "synced", reason: null }, restart: { requested: "app-server", outcome: "skipped" } });
+    expect(auto.kinds()).toEqual(["sync", "restart"]);
+    const manual = fakeSsh({ sync: [SYNCED], restart: [withheld] });
+    expect(await run(runRestartCodexItem, record(), job("restart-codex", "app-server"), makeEnv(manual).env))
+      .toMatchObject({ state: "busy", reason: "restart-skipped:child-busy", sync: { state: "synced" }, restart: { outcome: "skipped" } });
+    // Only a restarting sync may carry the line; on a plain sync it is noise and the restart still counts as requested.
+    const plainLine = fakeSsh({ sync: [withheld], restart: [SYNCED] });
+    expect(await run(runSyncItem, record(), job("sync", "app-server"), makeEnv(plainLine).env)).toMatchObject({ state: "succeeded", reason: null, restart: { outcome: "requested" } });
   });
 
   test("restart-codex on a busy link sends nothing", async () => {
@@ -303,14 +319,78 @@ describe("restart-codex runner", () => {
   });
 });
 
+describe("the version on record is cleared before a check or an update", () => {
+  const observed = (installedVersion: string | null): ChildObservation => ({ observedAt: "2026-11-11T00:00:00.000Z", source: "plan", installedVersion, installKind: "npm",
+    runtimeOwner: "service", updateRoute: "orchestrated", updateReason: null, targetVersion: "2.100.0", catalogPulledAt: null, lastOperation: null, suppressedTarget: null,
+    catalogPulledEtag: null, catalogSyncedEtag: null, autoUpdateAttempts: null, updateInFlight: false, pendingUpdateRecovery: null });
+
+  test("a check clears it before it asks, and asks nothing when that fails", async () => {
+    const order: string[] = [];
+    const base = { observe: async () => { order.push("observe"); return { state: "succeeded" as const, reason: null, observation: observed("2.100.30"), probe: null }; } };
+    const { env, writes } = makeEnv(fakeSsh(), { ...base, forgetChildBuild: () => { order.push("clear"); } });
+    // The save of the answer can be lost; what was on record before is gone already.
+    expect(await run(runObserveItem, record(), job("observe"), env)).toEqual({ state: "succeeded", reason: null });
+    expect(order).toEqual(["clear", "observe"]);
+    expect(writes[0]).toMatchObject({ installedVersion: "2.100.30" });
+
+    const warn = spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      order.length = 0;
+      let tries = 0;
+      const locked = makeEnv(fakeSsh(), { ...base, forgetChildBuild: () => { tries++; throw new Error("busy"); } });
+      expect(await run(runObserveItem, record(), job("observe"), locked.env)).toMatchObject({ state: "busy", reason: "record-not-cleared" });
+      expect([order, locked.writes]).toEqual([[], []]);
+      expect(tries).toBeGreaterThan(1);
+      const ssh = fakeSsh({ sync: [SYNCED] });
+      expect(await run(runUpdateItem, record(), job("update"), makeEnv(ssh, { ...base, forgetChildBuild: () => { throw new Error("busy"); } }).env)).toMatchObject({ state: "busy", reason: "record-not-cleared" });
+      expect([order, ssh.kinds()]).toEqual([[], ["sync"]]);
+      // A damaged file is set aside by what the check writes; the downgrade guard blocks either way.
+      const damaged = makeEnv(fakeSsh(), { ...base, forgetChildBuild: () => { throw new DamagedObservationsError("x"); } });
+      expect((await run(runObserveItem, record(), job("observe"), damaged.env)).state).toBe("succeeded");
+    } finally { warn.mockRestore(); }
+  });
+
+  test("an update clears whatever is on record right before it is sent, and only an answer with a version records one", async () => {
+    for (const [answer, version] of [[applied(12, { ...RESULT, healthy: false }), undefined], [new SshRunnerError("timeout", "x"), undefined], [applied(10, { ...RESULT, applied: false, error: "plan-mismatch" }), undefined],
+      [applied(0, { ...RESULT, applied: false, toVersion: "2.100.0" }), "2.100.0"], [applied(0), "2.100.0"], [applied(0, { ...RESULT, toVersion: null }), null]] as const) {
+      const ssh = fakeSsh({ sync: [SYNCED], apply: [answer] });
+      const cleared: string[][] = [];
+      const { env, writes } = makeEnv(ssh, { observe: async () => ({ ...observedPlan(plan()), observation: observed("2.98.0") }), forgetChildBuild: () => { cleared.push(ssh.kinds()); } });
+      await run(runUpdateItem, record(), job("update"), env);
+      expect(cleared).toEqual([["sync"], ["sync"]]);
+      expect(writes.slice(1).filter(write => "installedVersion" in write).map(write => write.installedVersion)).toEqual(version === undefined ? [] : [version]);
+    }
+  });
+
+  test("a check that gets no answer leaves no version on record, also for a link never marked as an ocx-child", async () => {
+    const previous = process.env.OPENCODEX_HOME, dir = mkdtempSync(join(tmpdir(), "ocx-clear-"));
+    process.env.OPENCODEX_HOME = dir;
+    try {
+      const link = record({ childKind: undefined });
+      mkdirSync(join(dir, "link"), { mode: 0o700 });
+      writeLinkStore(join(dir, "link", "links.json"), { version: 1, listenerPort: 18181, links: [link] });
+      const { env } = makeEnv(fakeSsh(), { observe: async () => ({ state: "offline", reason: "ssh-failed", observation: null, probe: null }) });
+      // The Home's own version goes as well: once this Home is updated it would allow the way back.
+      for (const version of ["2.99.0", env.homeVersion]) {
+        updateChildObservations(file => { file.children[link.id] = { ...observed(version), installKind: "ocx-child", updateRoute: "replant" }; });
+        expect(await run(runObserveItem, link, job("observe"), env)).toEqual({ state: "offline", reason: "ssh-failed" });
+        expect(readChildObservations().children[link.id]).toMatchObject({ installedVersion: null, installKind: "ocx-child", observedAt: "2026-11-11T00:00:00.000Z" });
+      }
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODEX_HOME; else process.env.OPENCODEX_HOME = previous;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe("update runner", () => {
   const updateEnv = (ssh: ReturnType<typeof fakeSsh>, outcome: ObserveOutcome, overrides: Partial<ChildOpsEnv> = {}) =>
     makeEnv(ssh, { observe: async () => outcome, ...overrides });
   const ok = () => fakeSsh({ sync: [SYNCED], apply: [applied(0)] });
 
-  test("an ephemeral record is unsupported with no SSH", async () => {
+  test("an automatic update of an ephemeral record is unsupported with no SSH", async () => {
     const ssh = fakeSsh();
-    expect(await run(runUpdateItem, record({ childKind: "ephemeral" }), job("update"), makeEnv(ssh).env)).toEqual({ state: "unsupported", reason: "ephemeral" });
+    expect(await run(runUpdateItem, record({ childKind: "ephemeral" }), job("update", "none", "auto"), makeEnv(ssh).env)).toEqual({ state: "unsupported", reason: "ephemeral" });
     expect(ssh.calls).toEqual([]);
   });
 
@@ -328,7 +408,6 @@ describe("update runner", () => {
       .toEqual({ state: "offline", reason: "ssh-failed" });
     expect(await run(runUpdateItem, record(), job("update"), updateEnv(ssh, { state: "owner-action", reason: "legacy-ocx", observation: null, probe: null }).env))
       .toEqual({ state: "owner-action", reason: "legacy-ocx" });
-    // 4529522000: an ocx-child selected without childKind observes succeeded with no probe.
     expect(await run(runUpdateItem, record(), job("update"), updateEnv(ssh, { state: "succeeded", reason: null, observation: null, probe: null }).env))
       .toEqual({ state: "unsupported", reason: "ephemeral" });
     expect(ssh.kinds()).toEqual(["sync", "sync", "sync"]);
@@ -340,7 +419,8 @@ describe("update runner", () => {
     ["GOAT", plan({ installKind: "goat", updateRoute: "owner-action", updateReason: "goat" }), { state: "owner-action", reason: "goat" }],
     ["launcher-node-missing", plan({ installKind: "npm", updateRoute: "owner-action", updateReason: "launcher-node-missing" }),
       { state: "owner-action", reason: "launcher-node-missing", hint: LAUNCHER_HINT }],
-    ["desktop request", plan({ installKind: "desktop-app", updateRoute: "desktop-request", updateReason: "desktop-app-owned" }), { state: "owner-action", reason: "desktop-app" }],
+    ["deb-managed", plan({ installKind: "standalone", updateRoute: "owner-action", updateReason: "deb-managed" }),
+      { state: "owner-action", reason: "deb-managed", hint: debChildUpdateHint("2.100.0") }],
     ["update in flight", plan({ updateInFlight: true }), { state: "busy", reason: "update-in-flight" }],
   ] as const)("%s sends no apply", async (_name, classification, expected) => {
     const ssh = ok();
@@ -468,7 +548,7 @@ describe("update runner", () => {
     expect(ssh.kinds()).toEqual(["sync", "apply"]);
   });
 
-  test("final L3: a succeeded update records the version the Child reports, else the Home target", async () => {
+  test("final L3: a succeeded update records the version the Child reports, else none", async () => {
     const reported = fakeSsh({ sync: [SYNCED], apply: [applied(0, { ...RESULT, toVersion: "2.100.1" })] });
     const first = updateEnv(reported, observedPlan(plan()));
     await run(runUpdateItem, record(), job("update"), first.env);
@@ -476,7 +556,7 @@ describe("update runner", () => {
     const silent = fakeSsh({ sync: [SYNCED], apply: [applied(0, { ...RESULT, toVersion: null })] });
     const second = updateEnv(silent, observedPlan(plan()));
     await run(runUpdateItem, record(), job("update"), second.env);
-    expect(second.writes.at(-1)).toMatchObject({ installedVersion: "2.100.0", targetVersion: "2.100.0" });
+    expect(second.writes.at(-1)).toMatchObject({ installedVersion: null, targetVersion: "2.100.0" });
   });
 
   test("F8: an apply argv the builder refuses fails before anything is sent and records no recovery", async () => {
@@ -485,6 +565,20 @@ describe("update runner", () => {
     expect(await run(runUpdateItem, record(), job("update"), env)).toMatchObject({ state: "failed", reason: "ssh-argument-invalid" });
     expect(ssh.kinds()).toEqual(["sync"]);
     expect(writes.some(write => "pendingUpdateRecovery" in write)).toBe(false);
+  });
+
+  test("#9981: an automatic update of a recorded Windows Child is refused before any SSH, observe or write", async () => {
+    const ssh = fakeSsh({});
+    const { env, observes, writes } = updateEnv(ssh, observedPlan(plan({ installKind: "npm" }), { platform: "windows" }));
+    expect(await run(runUpdateItem, record({ remotePlatform: "windows" }), job("update", "none", "auto"), env)).toEqual({ state: "refused", reason: "windows-manual-only" });
+    expect({ sent: ssh.kinds(), observes: observes.length, writes }).toEqual({ sent: [], observes: 0, writes: [] });
+  });
+
+  test("#9981: the same automatic update of a POSIX Child still runs", async () => {
+    const ssh = ok();
+    const { env, observes } = updateEnv(ssh, observedPlan(plan()));
+    expect(await run(runUpdateItem, record(), job("update", "none", "auto"), env)).toMatchObject({ state: "succeeded" });
+    expect(observes).toHaveLength(1);
   });
 
   test("Windows (H4): a recorded Windows Child is observed; orchestrated is refused, desktop-request is not windows-apply", async () => {
@@ -533,7 +627,9 @@ describe("hints (final L4)", () => {
     "child-ocx-version-unknown", "child-platform-unsupported", "child-sync-skipped"];
 
   test("every hint a runner can write fits the job document's 256-character strings", () => {
-    const hints = [...SKIP_REASONS.map(reason => syncSkipHint(reason)), LAUNCHER_HINT, CLOCK_SKEW_HINT, postUpdateSyncHint("lnk_ffffffffffffffff")];
+    const hints = [...SKIP_REASONS.map(reason => syncSkipHint(reason)), LAUNCHER_HINT, CLOCK_SKEW_HINT, postUpdateSyncHint("lnk_ffffffffffffffff"),
+      ...Object.entries(replant).flatMap(([name, value]) => name.endsWith("_HINT") ? [value as string] : [])];
+    expect(hints.length).toBeGreaterThan(SKIP_REASONS.length + 8);
     for (const hint of hints) {
       expect(hint.length).toBeLessThanOrEqual(256);
       expect(hint.endsWith(".")).toBe(true);
@@ -583,3 +679,14 @@ describe("automatic restart needs the idle window (050 Revision 6)", () => {
     expect(autoIdle.kinds()).toEqual(["sync", "restart"]);
   });
 });
+
+describe("optional client warnings", () => {
+  test("a synced pinned sync with optional client warnings succeeds with that reason and a bounded hint", () => {
+    const outcome = syncOutcome({ state: "synced", reason: "optional-client-warnings" });
+    expect(outcome).toMatchObject({ state: "succeeded", reason: "optional-client-warnings" });
+    expect(outcome.hint).toContain("ocx route to status");
+    expect(outcome.hint!.length).toBeLessThanOrEqual(256);
+    expect(syncOutcome({ state: "synced", reason: null })).toMatchObject({ state: "succeeded", reason: null });
+  });
+});
+

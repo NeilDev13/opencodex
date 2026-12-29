@@ -830,9 +830,6 @@ describe("ocx models richer metadata", () => {
   });
 
   test("the effort ladder is the one the runtime resolves, as with the modality", () => {
-    // `configuredReasoningEfforts` is what the catalog and the effort cap resolve
-    // through. Restating part of it here reported a ladder for a model the proxy
-    // strips reasoning from, and echoed a level Codex does not declare.
     const dir = mkdtempSync(join(tmpdir(), "ocx-models-efforts-"));
     const provider = {
       adapter: "openai-chat",
@@ -842,7 +839,7 @@ describe("ocx models richer metadata", () => {
       models: ["model-a", "model-b", "model-c"],
       reasoningEfforts: ["low", "medium", "high"],
       noReasoningModels: ["model-b"],
-      modelReasoningEfforts: { "model-c": ["high", "bogus", "low"] },
+      modelReasoningEfforts: { "model-c": ["high", "future", "auto", "low"] },
     };
     writeFileSync(
       join(dir, "config.json"),
@@ -856,7 +853,7 @@ describe("ocx models richer metadata", () => {
       // An empty ladder is not the same claim as "no override": it says this model
       // intentionally exposes no effort control, which is why it must survive to the row.
       expect(configuredReasoningEfforts(config, "model-b")).toEqual([]);
-      expect(configuredReasoningEfforts(config, "model-c")).toEqual(["low", "high"]);
+      expect(configuredReasoningEfforts(config, "model-c")).toEqual(["low", "high", "future"]);
 
       const result = runCli(["models", "--json"], { OPENCODEX_HOME: dir });
       expect(result.status).toBe(0);
@@ -865,7 +862,7 @@ describe("ocx models richer metadata", () => {
 
       expect(ladderOf("model-a")).toEqual(["low", "medium", "high"]);
       expect(ladderOf("model-b")).toEqual([]);
-      expect(ladderOf("model-c")).toEqual(["low", "high"]);
+      expect(ladderOf("model-c")).toEqual(["low", "high", "future"]);
     } finally {
       removeTreeWithRetry(dir);
     }
@@ -891,7 +888,6 @@ describe("ocx models richer metadata", () => {
       "utf8",
     );
     try {
-      // Ground truth first: the proxy treats this model as text-only.
       expect(isModelTextOnly(provider as unknown as OcxProviderConfig, "gpt-oss:120b")).toBe(true);
 
       const result = runCli(["models", "--json"], { OPENCODEX_HOME: dir });
@@ -949,6 +945,23 @@ describe("ocx models custom slash ids", () => {
       expect(result.status).toBe(0);
       const config = JSON.parse(readFileSync(join(dir, "config.json"), "utf8"));
       expect(config.customModels[0].modelId).toBe("openai/gpt-5.5");
+    } finally {
+      removeTreeWithRetry(dir);
+    }
+  });
+
+  test("models add saves a level nothing confirms and says so on stderr", () => {
+    const { dir } = freshConfig();
+    try {
+      const add = (id: string, levels: string) =>
+        runCli(["models", "add", "test", id, "--reasoning-efforts", levels, "--json"], { OPENCODEX_HOME: dir });
+      const unknown = add("new-model", "low,hgih");
+      expect(unknown.status).toBe(0);
+      expect(unknown.stderr).toContain("'hgih' is not a level OpenCodex knows");
+      expect(JSON.parse(unknown.stdout).model.reasoningEfforts).toEqual(["low", "hgih"]);
+      const known = add("other-model", "low,high");
+      expect(known.status).toBe(0);
+      expect(known.stderr).not.toContain("is not a level");
     } finally {
       removeTreeWithRetry(dir);
     }
@@ -1060,12 +1073,6 @@ describe("ocx models custom slash ids", () => {
 });
 
 describe("#2491 the removal selector uses the shared equivalence relation", () => {
-  /**
-   * `slugEquals` compared the raw and encoded spellings of ONE id, so a selector written in
-   * the NATIVE slash form matched only the slash row while the encoded form matched both.
-   * Catalog filtering and persisted sync had already agreed on the collision class through
-   * `slugEquivalenceKey`; this command disagreed with both on the same config.
-   */
   test("a native-slash selector sees the same collision the encoded one does", () => {
     const { dir } = freshConfig({
       customModels: [
@@ -1142,13 +1149,6 @@ describe("#2491 the removal selector uses the shared equivalence relation", () =
     }
   });
 
-  /**
-   * A provider may publish a native id that is itself namespaced under its own name, so
-   * `acme` owning `acme/turbo` makes the selector `acme/turbo` name that row exactly while
-   * ALSO reading as the provider-qualified form of a sibling `turbo`. The resolver was called
-   * once per row with a singleton roster, so each row matched its own reading, the command saw
-   * two matches and aborted — the exact native spelling could never remove its own row.
-   */
   test("a self-namespaced selector removes the row it names exactly", () => {
     const { dir } = freshConfig({
       customModels: [

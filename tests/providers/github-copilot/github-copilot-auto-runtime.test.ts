@@ -10,6 +10,7 @@ import * as requestPacing from "../../../src/providers/request-pacing";
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { OAUTH_PROVIDERS, OAuthTokenRefreshBusyError, OAuthTokenRefreshStaleError } from "../../../src/oauth";
 import { getAccountSet, saveCredential, setActiveAccount } from "../../../src/oauth/store";
 import type { RequestLogContext } from "../../../src/server/request-log";
 import { handleResponses } from "../../../src/server/responses";
@@ -94,7 +95,7 @@ async function accounts() {
   return { a, b };
 }
 /** Return an Auto provider config and send ledger; options drive refusal, expiry, rotation, and tool events through both inference wires. */
-function fixture(options: { pauseRefusal?: boolean; chatOnly?: boolean; nativeExpiry?: boolean; nativeFirst?: boolean; renewedOrigin?: boolean; native429?: boolean; onNativeCancel?: () => void; chatRefresh?: boolean; closedNativeBody?: boolean; renewedChatRefusal?: boolean; rotate?: boolean; rotateAt?: number; tool?: boolean; key?: boolean; refusal?: number; negotiationRefusal?: number; negotiationRefusalAt?: number; alwaysRefuse?: boolean; advanceAfterIntent?: () => void | Promise<void>; onSession?: (count: number) => void | Promise<void>; malformedSessionAt?: number; negotiationRetryAfter?: string; replyText?: string; reasoningText?: string; onInference?: (count: number) => void | Promise<void> } = {}) {
+function fixture(options: { pauseRefusal?: boolean; chatOnly?: boolean; nativeExpiry?: boolean; nativeFirst?: boolean; renewedOrigin?: boolean; native429?: boolean; onNativeCancel?: () => void; chatRefresh?: boolean; inconclusiveNativeBody?: boolean; renewedChatRefusal?: boolean; rotate?: boolean; rotateAt?: number; tool?: boolean; key?: boolean; refusal?: number; negotiationRefusal?: number; negotiationRefusalAt?: number; alwaysRefuse?: boolean; advanceAfterIntent?: () => void | Promise<void>; onSession?: (count: number) => void | Promise<void>; malformedSessionAt?: number; negotiationRetryAfter?: string; replyText?: string; reasoningText?: string; onInference?: (count: number) => void | Promise<void> } = {}) {
   const sent: Array<{ host: string; path: string; token: string | null; body: any; signal?: AbortSignal | null }> = [];
   let inferenceCount = 0;
   let sessionCount = 0;
@@ -144,12 +145,34 @@ function fixture(options: { pauseRefusal?: boolean; chatOnly?: boolean; nativeEx
     if (options.pauseRefusal && inferenceCount === 1) return Response.json({ error: {
       type: "permission_error", message: "OAuth authentication is currently not allowed for this organization",
     } }, { status: 403 });
-    if (options.nativeFirst && options.closedNativeBody && inferenceCount === 1)
-      return Response.json({ error: { message: "native-inference-secret" } }, { status: 401 });
-    if (options.nativeFirst && inferenceCount === 1) return new Response(new ReadableStream({
-      start(controller) { controller.enqueue(new TextEncoder().encode('{"error":{"message":"native-inference-secret"}}')); },
-      cancel() { cancelledNativeBodies++; options.onNativeCancel?.(); },
-    }), { status: options.native429 ? 429 : 401, headers: { "content-type": "application/json", "retry-after": "1" } });
+    if (options.nativeFirst && inferenceCount === 1) {
+      const refusal = Response.json({
+        error: { message: "native-inference-secret" },
+        ...(options.inconclusiveNativeBody ? { detail: "x".repeat(20_000) } : {}),
+      }, { status: options.native429 ? 429 : 401, headers: { "retry-after": "1" } });
+      // The refusal probe clones the response, which can replace the original body stream.
+      // Track cancellation on the current original stream, leaving probe clones unobserved.
+      const clone = refusal.clone.bind(refusal);
+      let trackedBody: ReadableStream | null = null;
+      const trackOriginalCancellation = () => {
+        const body = refusal.body;
+        if (!body || body === trackedBody) return;
+        trackedBody = body;
+        const cancel = body.cancel.bind(body);
+        body.cancel = reason => {
+          cancelledNativeBodies++;
+          options.onNativeCancel?.();
+          return cancel(reason);
+        };
+      };
+      refusal.clone = () => {
+        const copy = clone();
+        trackOriginalCancellation();
+        return copy;
+      };
+      trackOriginalCancellation();
+      return refusal;
+    }
     if (options.chatRefresh && inferenceCount === 1) return Response.json({ error: { message: "refresh" } }, { status: 401 });
     if (options.rotate && inferenceCount === (options.rotateAt ?? 1)) return Response.json({ error: { message: "limited" } }, { status: options.refusal ?? 429, headers: { "retry-after": "1" } });
     if (destination.pathname === "/responses") return Response.json({ id: "resp-fixture", model, object: "response", status: "completed",
@@ -760,13 +783,27 @@ describe("Copilot Auto through the Responses pipeline", () => {
   });
   test.each([1, 2])("wire handoff retains a total send ceiling of %s", async limit => {
     await accounts();
-    const f = fixture({ nativeFirst: true, closedNativeBody: limit === 1 });
+    const f = fixture({ nativeFirst: true });
     const budget = createRequestExecutionBudget({ maxTotalModelSends: limit, baseSendAllowance: limit, finalRecoveryAllowance: 0 });
     const response = await handleResponses(request("hello", false), f.config, { model: "", provider: "" }, { sendBudget: budget });
     expect(response.status).toBe(limit === 1 ? 401 : 200);
     await response.text();
     expect(f.sent.filter(call => ["/responses", "/chat/completions"].includes(call.path))).toHaveLength(limit);
     expect(f.refreshCount).toBe(limit - 1);
+  });
+  test("inconclusive native OAuth refusal vetoes replay and charges only the dispatched send", async () => {
+    await accounts();
+    const f = fixture({ nativeFirst: true, inconclusiveNativeBody: true });
+    const budget = createRequestExecutionBudget();
+    const log: RequestLogContext = {};
+    const response = await handleResponses(request("hello", false), f.config, log, { sendBudget: budget });
+    expect(response.status).toBe(401);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(await response.text()).not.toContain("native-inference-secret");
+    expect(f.refreshCount).toBe(0);
+    expect(f.sent.filter(call => ["/responses", "/chat/completions"].includes(call.path))).toHaveLength(1);
+    expect(budget.used).toBe(1);
+    expect(log.attempts?.map(attempt => attempt.sendCount)).toEqual([1]);
   });
   test("passthrough refresh discards unsafe retry metadata and malformed session secrets", async () => {
     await accounts();
@@ -921,6 +958,21 @@ describe("Copilot Auto through the Responses pipeline", () => {
     expect(sent.filter(call => call.path === "/models/session")).toHaveLength(2);
     expect(sent.filter(call => call.path === "/chat/completions")).toHaveLength(0);
   });
+  for (const [name, refusal] of [["stale", OAuthTokenRefreshStaleError], ["busy", OAuthTokenRefreshBusyError]] as const) {
+    test(`a ${name} refresh after a negotiation 401 answers a retryable 503`, async () => {
+      await accounts();
+      const { config, sent } = fixture({ negotiationRefusal: 401 });
+      const refresh = spyOn(OAUTH_PROVIDERS["github-copilot"]!, "refresh").mockImplementation(async () => { throw new refusal(); });
+      try {
+        const response = await handleResponses(request("hello"), config, { model: "", provider: "" });
+        expect(response.status).toBe(503);
+        expect(response.headers.get("retry-after")).toBe("1");
+        expect(await response.text()).toContain("server_error");
+        expect(refresh).toHaveBeenCalledTimes(1);
+        expect(sent.filter(call => ["/chat/completions", "/responses"].includes(call.path))).toHaveLength(0);
+      } finally { refresh.mockRestore(); }
+    });
+  }
   test("OAuth rotation followed by negotiation 401 keeps the renewed account snapshot", async () => {
     await accounts();
     const { config, sent } = fixture({ rotate: true, negotiationRefusal: 401, negotiationRefusalAt: 2 });
@@ -996,6 +1048,24 @@ describe("Copilot Auto through the Responses pipeline", () => {
     expect(response.status).toBe(403);
     expect(await response.text()).toContain("model_not_allowed_for_key");
     expect(f.sent.filter(call => ["/chat/completions", "/responses"].includes(call.path))).toHaveLength(0);
+  });
+  test("Auto negotiation refuses a denied concrete model before inference", async () => {
+    await accounts();
+    const { config, sent } = fixture({ chatOnly: true });
+    config.deniedModels = ["github-copilot/gpt-4o"];
+    const response = await handleResponses(request("hello", false), config, { model: "", provider: "" });
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("model_denied");
+    expect(sent.filter(call => ["/chat/completions", "/responses"].includes(call.path))).toHaveLength(0);
+  });
+  test("Auto renegotiation refuses a denied replacement model", async () => {
+    const { config, sent } = fixture({ key: true, rotate: true, refusal: 429 });
+    config.deniedModels = ["github-copilot/gpt-5.4"];
+    await saveConfig(config);
+    const response = await handleResponses(request("hello", false), config, { model: "", provider: "" });
+    expect(response.status).toBe(403);
+    expect(await response.text()).toContain("model_denied");
+    expect(sent.filter(call => ["/chat/completions", "/responses"].includes(call.path)).map(call => call.body.model)).toEqual(["gpt-4o"]);
   });
   test("Auto negotiation dispatches a model admitted by scope", async () => {
     await accounts();
@@ -1101,7 +1171,6 @@ describe("Copilot Auto through the Responses pipeline", () => {
     const text = await response.text();
     expect(JSON.parse(text).error.type).toBe("model_not_allowed_for_key");
     expect(text).not.toContain("gpt-5.4");
-    // Account A's gpt-4o was sent once and refused; B's gpt-5.4 was negotiated but never sent.
     expect(sent.filter(call => ["/chat/completions", "/responses"].includes(call.path)).map(call => call.body.model))
       .toEqual(["gpt-4o"]);
   });

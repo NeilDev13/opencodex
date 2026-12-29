@@ -1,19 +1,9 @@
 /**
- * OCX-11 fallback policy: one resolver, one guard, one record.
- *
- * A fallback is a hop that serves a request from a different model or a different provider than
- * the one chosen or requested. Rotation among the accounts or keys of one provider pool for the
- * same model is intra-pool resilience and never passes through here (see
- * `structure/fallback-policy.md`). Every hop site calls {@link guardFallbackHop} at the point it
- * would switch targets; nothing else reads `config.fallback`.
- *
- * Precedence: a device scope set to false refuses regardless; otherwise route, then provider,
- * then global decide, most specific first; absence allows (today's behavior).
- *
- * Privacy: events carry public selectors, coarse trigger codes and device ids only. No request
- * body, credential, account id, label or email reaches the ring or the refusal body.
+ * OCX-11 fallback policy: one resolver, one guard, one record. No request body, credential, account
+ * id, label or email reaches the ring or the refusal body.
  */
 import { formatClientRetryAfter } from "../lib/client-retry-after";
+import { isConcurrentRequestLimit } from "./concurrent-limit";
 import type { OcxConfig } from "../types";
 import type { OcxFallbackConfig, OcxFallbackKind, OcxFallbackSwitches } from "../types/fallback";
 import { FALLBACK_DEVICE_ID, FALLBACK_SELECTOR } from "../config/schema/fallback-policy";
@@ -122,7 +112,6 @@ export function registerFallbackLinkResolver(resolver: FallbackLinkResolver): ()
 let linkCache: { at: number; byKey: Map<string, string | undefined> } | undefined;
 const LINK_CACHE_MS = 5_000;
 
-/** Test seam: forget the cached link-key map. */
 export function resetFallbackLinkCacheForTests(): void {
   linkCache = undefined;
 }
@@ -138,10 +127,7 @@ function linkIdForKey(keyId: string, now: number): string | undefined {
   return linkCache.byKey.get(keyId);
 }
 
-/**
- * Device ids for a request: the Remote Link id its data key belongs to, then the key id itself
- * (a Hub client). The registered link resolver runs only when a device override exists.
- */
+/** Device ids for a request: the Remote Link id its data key belongs to, then the key id itself (a Hub client). */
 export function fallbackDeviceIds(config: Pick<OcxConfig, "fallback">, admission: FallbackAdmission, now = Date.now()): string[] {
   const devices = policyOf(config)?.devices;
   if (!devices || Object.keys(devices).length === 0) return [];
@@ -150,9 +136,10 @@ export function fallbackDeviceIds(config: Pick<OcxConfig, "fallback">, admission
   return linkId ? [linkId, admission.keyId] : [admission.keyId];
 }
 
-/** A coarse trigger code for a failed upstream status. */
-export function fallbackTriggerForStatus(status: number): FallbackTrigger {
+/** A coarse trigger code for a failed upstream status (and optional bounded error body). */
+export function fallbackTriggerForStatus(status: number, body?: string): FallbackTrigger {
   if (status === 429) return "rate_limited";
+  if (status === 403 && body !== undefined && isConcurrentRequestLimit(status, body)) return "rate_limited";
   if (status === 402) return "quota_exhausted";
   if (status === 401 || status === 403) return "auth_refused";
   if (status >= 500) return "upstream_5xx";
@@ -194,8 +181,7 @@ export type FallbackGuardResult =
     kind: OcxFallbackKind | null;
     /**
      * Record the hop as taken at the site's admission boundary (body rewrite, send-budget
-     * reservation, or accepted candidate). This does not prove upstream contact or billing;
-     * later preparation may still refuse. Idempotent; a no-op for a same-target retry.
+     * reservation, or accepted candidate).
      */
     commit: () => void;
   }
@@ -203,10 +189,7 @@ export type FallbackGuardResult =
 
 const NO_COMMIT = (): void => {};
 
-/**
- * Check one hop. A refusal is recorded at once; an allowed hop is recorded only through the
- * returned `commit`. A same-target retry is not a hop and always passes unrecorded.
- */
+/** Check one hop. A refusal is recorded at once; an allowed hop is recorded only through the returned `commit`. */
 export function guardFallbackHop(config: OcxConfig, hop: FallbackHop): FallbackGuardResult {
   const kind = fallbackHopKind(hop.from, hop.to);
   if (kind === null) return { ok: true, kind: null, commit: NO_COMMIT };

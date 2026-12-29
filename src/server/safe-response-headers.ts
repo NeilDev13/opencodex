@@ -2,16 +2,9 @@ import { formatClientRetryAfter } from "../lib/client-retry-after";
 import { knownModelIdentity } from "../lib/model-identity";
 import { isLiveTurnStateHandle, issueTurnStateHandle } from "./turn-state-handles";
 
-/**
- * Upstream response headers a client may receive as response metadata (WebSocket frames, the
- * WS-to-HTTP projection). Each name is listed explicitly and each value is validated or rebuilt
- * against its contract; a value that does not fit is dropped. No value is copied: numbers and
- * booleans are reformatted, a model header is kept only as a model id the proxy already knows for
- * the request, and the turn-state token is replaced by a handle bound to the request. Request ids,
- * the models etag and quota limit labels are not relayed.
- */
+// Upstream response headers a client may receive as response metadata (WebSocket frames, the
+// WS-to-HTTP projection).
 export type ResponseMetadataContext = {
-  /** Binding of the send that produced these headers; without one, a turn-state token is dropped. */
   turnStateBinding?: string;
   /** Model ids the request already names (requested and routed); the bundled catalog also counts. */
   knownModels?: readonly string[];
@@ -65,10 +58,6 @@ const DURATION_PART = /(\d{1,9}(?:\.\d{1,6})?)(h|ms|m|s)/gy;
 const DURATION_UNIT_MS = new Map<string, number>([["h", 3_600_000], ["m", 60_000], ["s", 1_000], ["ms", 1]]);
 const MAX_RESET_MS = 8 * 24 * 60 * 60 * 1000;
 
-/**
- * A rate-limit reset: plain seconds, or a Go-style duration ("6m0s", "20ms"). Both are rebuilt from
- * whole units — seconds round up, sub-second durations become whole milliseconds — and clamp to 8 days.
- */
 function resetDuration(value: string): string | undefined {
   const trimmed = value.trim();
   const seconds = parseNonNegative(trimmed);
@@ -109,6 +98,9 @@ const EXACT: ReadonlyMap<string, Normalize> = new Map<string, Normalize>([
   ["x-codex-credits-unlimited", bool],
   ["x-codex-credits-balance", decimal(1e12)],
   ["x-codex-safety-buffering-enabled", bool],
+  ["x-codex-active-limit", value => ["codex", "codex_bengalfox"].includes(value) ? value : undefined],
+  ["x-codex-rate-limit-reached-type", value => /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/.test(value) && value.length <= 64 ? value : undefined],
+  ["x-codex-websocket-max-message-bytes", integer(Number.MAX_SAFE_INTEGER)],
   ["x-ratelimit-limit", COUNT],
   ["x-ratelimit-remaining", COUNT],
   ["x-ratelimit-reset", resetDuration],
@@ -154,7 +146,6 @@ export function isSafeResponseHeader(name: string): boolean {
   return typeof name === "string" && normalizer(name.toLowerCase()) !== undefined;
 }
 
-/** The value this proxy relays for an allowlisted header, rebuilt or validated; undefined drops it. */
 export function normalizeSafeResponseHeader(name: string, value: string, context: ResponseMetadataContext = {}): string | undefined {
   if (typeof name !== "string" || typeof value !== "string") return undefined;
   const normalize = normalizer(name.toLowerCase());

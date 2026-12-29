@@ -1,3 +1,4 @@
+import { anthropicModelFamily } from "./anthropic-model-family";
 import { clearAllAnthropicFamilyQuota, anthropicModelQuotaFor, anthropicModelPercents, anthropicModelRankPercent, anthropicModelWeeklyPercent } from "./anthropic-model-quota";
 import { resetNearWeightOf } from "../routing/machine-weighted-routing";
 import { getAnthropicResetNearQuota } from "../providers/quota/account-cache";
@@ -21,10 +22,9 @@ import { getAnthropicResetNearQuota } from "../providers/quota/account-cache";
  */
 import { clearAllAnthropicRatePauses, anthropicRatePolicyFor, classifyAnthropic429, anthropicRetryAfterMs } from "./anthropic-rate-limit-policy";
 import { REFRESH_SKEW_MS } from "./refresh-policy";
-import { captureOAuthAccountSelection, commitOAuthAccountSelection, credentialGeneration, getAccountSet, getAccountCredential, getAccountCredentialWithStatus } from "./store";
+import { captureOAuthAccountSelection, sameAutomaticSelectionLine, commitOAuthAccountSelection, credentialGeneration, getAccountSet, getAccountCredential, getAccountCredentialWithStatus } from "./store";
 import type { OAuthAccessSnapshot } from "./index";
 import { getCachedProviderAccountQuota } from "../providers/quota";
-import { fallbackCodexAccountLogLabel } from "../codex/account-label";
 import {
   normalizeAccountPoolStickyLimit,
   normalizeAccountPoolStrategy,
@@ -34,19 +34,43 @@ import {
   peekRoundRobinAccount,
   seedPoolRotationAccount,
 } from "../codex/pool-rotation";
-import type { OcxAccountPoolQuotaWindow, OcxAccountPoolRotationStrategy, OcxConfig } from "../types";
+import type { OcxAccountPoolRotationStrategy, OcxConfig } from "../types";
 import { sweepExpiredOnWrite } from "../lib/state-store-sweeper";
-import { retainedUtf8Bytes } from "../lib/admission";
+import {
+  anthropicQuotaWindow,
+  compareScoredAccounts,
+  formatAnthropicAccountOrdinal,
+  formatAnthropicProviderForLog,
+  normalizeAccountPoolQuotaWindow,
+  normalizeAffinityComponent,
+  parseAccountPoolQuotaWindow,
+  parseRateLimitReset,
+  parseRetryAfterMs,
+  rejectedQuotaWindowsIn,
+  rejectedWindowsReset,
+  usesDeclaredRouteOrder,
+  type AnthropicLimitWindow,
+  type OAuthAccountSelection,
+  type ScoredAccount,
+} from "./anthropic-routing-score";
+export {
+  anthropicQuotaWindow,
+  formatAnthropicAccountOrdinal,
+  formatAnthropicProviderForLog,
+  normalizeAccountPoolQuotaWindow,
+  parseAccountPoolQuotaWindow,
+};
 import { resolveAnthropicModelRouteForInstance, routeCandidates, type AnthropicRouteDecision } from "./anthropic-model-routes";
 import type { ProviderQuota } from "../providers/quota-types";
 import { clearAllAnthropicCooldownGenerations, anthropicCooldownRecoveryFor } from "../providers/quota/anthropic-cooldown-recovery";
+import { anthropicInactiveSessionPercent } from "../providers/quota/anthropic-family-headers";
 import { subscribeAccountSelections, subscribeOAuthAccountPauseChanges, subscribeOAuthAccountRoutingPolicyChanges } from "../lib/account-selection-events";
 import { effectiveAnthropicAccountThresholdForInstance } from "./anthropic-account-threshold";
 
 import type { AnthropicAccountPoolConfig } from "../types/anthropic-account-pool";
 import { configuredAnthropicInstance, isAnthropicInstanceId, type AnthropicInstanceId } from "../providers/anthropic-instance";
 import { resolveAnthropicAccountPoolConfig } from "./anthropic-pool-config";
-import { anthropicPoolKey } from "./pool-kernel";
+import { anthropicPoolKey, normalizeAccountPriority, selectPriorityTier } from "./pool-kernel";
 import type { GenerationContext } from "../lib/state-store-sweeper";
 import { AnthropicSessionAffinityStore, anthropicAffinityDigest, AFFINITY_IDLE_TTL_MS } from "./anthropic-session-affinity-store";
 
@@ -60,11 +84,8 @@ export type AnthropicRateLimitHeaders = Pick<Headers, "get">;
 /** Backoff only when upstream supplies no usable deadline. */
 const DEFAULT_COOLDOWN_MS = 60_000;
 const ACCOUNT_REFUSAL_COOLDOWN_MS = 10 * 60_000;
-const MAX_AFFINITY_COMPONENT_BYTES = 512;
 const UNKNOWN_USAGE_SCORE = 100;
 const DEFAULT_AUTO_SWITCH_THRESHOLD = 80;
-const DEFAULT_QUOTA_WINDOW: OcxAccountPoolQuotaWindow = "five-hour";
-const VALID_QUOTA_WINDOWS = new Set<OcxAccountPoolQuotaWindow>(["five-hour", "weekly", "max-utilization"]);
 /** Cap same-request 429 rotations so short Retry-After cannot infinite-loop. */
 export const ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST = 3;
 
@@ -80,10 +101,11 @@ export class AnthropicAccountCooldownError extends Error {
     /**
      * Set only when no account the route can use is admissible and every held one is out on
      * spent quota (#6991). `resetsAt` is the earliest upstream window reset among them (epoch
-     * ms), or null when any held account's reset is unknown. Null overall means at least one hold
-     * is a transient throttle or an entitlement refusal, which a client retry may outlast.
+     * ms), or null when any held account's reset is unknown. `window` is what that reset reopens,
+     * absent when upstream did not name it. Null overall means at least one hold is a transient
+     * throttle or an entitlement refusal, which a client retry may outlast.
      */
-    readonly usageLimit: { readonly resetsAt: number | null } | null = null,
+    readonly usageLimit: { readonly resetsAt: number | null; readonly window?: AnthropicLimitWindow } | null = null,
   ) {
     const scope = routePosition === undefined ? "All Anthropic OAuth accounts" : "Anthropic OAuth accounts for this model route";
     const retryable = `${scope} are temporarily rate-limited`;
@@ -95,14 +117,9 @@ export class AnthropicAccountCooldownError extends Error {
   }
 }
 
-/**
- * Where a cooldown's length came from. Same vocabulary as `CodexCooldownSource`, because it
- * answers the same question for the same reason: `retry-after` is upstream answering THIS
- * refusal, `reset-derived` is upstream stating when the spent window reopens, and `default`
- * is our own guess. The dashboard renders the first as a rate limit and the rest as quota,
- * which is exactly the distinction a reset-derived cooldown carries -- collapsing it into
- * `retry-after` would report a drained five-hour window as request-rate throttling.
- */
+// Where a cooldown's length came from. Same vocabulary as `CodexCooldownSource`, because it answers
+// the same question for the same reason: `retry-after` is upstream answering THIS refusal,
+// `reset-derived` is upstream stating when the spent window reopens, and `default` is our own guess.
 type AnthropicCooldownSource = "retry-after" | "reset-derived" | "default";
 export type AnthropicQuotaWindow = "five-hour" | "weekly";
 
@@ -120,153 +137,24 @@ interface AccountHealth {
   /** Windows a 429 reported as rejected, whatever set the deadline; empty when it named none. */
   refusedQuotaWindows: AnthropicQuotaWindow[];
   /**
+   * For a 429 that named no window: the windows the first fresh usage read after it found spent,
+   * or empty when that read found every window open. Undefined until such a read (#9032).
+   */
+  aggregateQuotaWindows?: AnthropicQuotaWindow[];
+  /**
    * When the rejected windows reopen according to upstream's reset headers, kept even when
    * Retry-After set the deadline. A usage-limit answer reports this, never an admission deadline.
    */
-  quotaResetAt?: number;
+  quotaReset?: { resetAt: number; window?: AnthropicLimitWindow };
 }
 
 /** See `anthropicAccountHold`: the latest hold on one account and its known window reset. */
 interface AnthropicAccountHold {
   until: number;
   quota: boolean;
-  resetAt?: number;
+  reset?: { resetAt: number; window?: AnthropicLimitWindow };
 }
 
-function normalizeAffinityComponent(value: string | null | undefined): string {
-  const normalized = value?.trim() ?? "";
-  return normalized && retainedUtf8Bytes(normalized) <= MAX_AFFINITY_COMPONENT_BYTES ? normalized : "";
-}
-
-function delayUntil(timestamp: number, now: number): number | undefined {
-  const delay = timestamp - now;
-  return Number.isFinite(new Date(timestamp).getTime()) && Number.isFinite(delay) && delay > 0
-    ? delay : undefined;
-}
-
-function parseRetryAfterMs(value: string | null | undefined, now: number): number | undefined {
-  const text = value?.trim();
-  if (!text) return undefined;
-  if (/^\d+(?:\.\d+)?$/.test(text)) {
-    const seconds = Number(text);
-    if (!Number.isFinite(seconds) || seconds <= 0) return undefined;
-    return delayUntil(now + Math.max(Math.ceil(seconds * 1000), 1), now);
-  }
-  return delayUntil(Date.parse(text), now);
-}
-
-/** Windows whose unified status a refusal reported as rejected, independent of any reset header. */
-function rejectedQuotaWindowsIn(headers: AnthropicRateLimitHeaders | null | undefined): AnthropicQuotaWindow[] {
-  if (!headers) return [];
-  return ([["5h", "five-hour"], ["7d", "weekly"]] as const)
-    .filter(([window]) => headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() === "rejected")
-    .map(([, quotaWindow]) => quotaWindow);
-}
-
-function parseRateLimitReset(
-  headers: AnthropicRateLimitHeaders | null | undefined,
-  now: number,
-): { delayMs: number; rejectedQuotaWindows: AnthropicQuotaWindow[] } | undefined {
-  if (!headers) return undefined;
-  let latest: number | undefined;
-  const rejectedQuotaWindows: AnthropicQuotaWindow[] = [];
-  for (const [window, quotaWindow] of [["5h", "five-hour"], ["7d", "weekly"]] as const) {
-    if (headers.get(`anthropic-ratelimit-unified-${window}-status`)?.trim() !== "rejected") continue;
-    rejectedQuotaWindows.push(quotaWindow);
-    const resetSeconds = Number(headers.get(`anthropic-ratelimit-unified-${window}-reset`)?.trim());
-    if (!Number.isFinite(resetSeconds) || resetSeconds <= 0) continue;
-    const resetAt = resetSeconds * 1000;
-    if (delayUntil(resetAt, now) === undefined) continue;
-    if (latest === undefined || resetAt > latest) latest = resetAt;
-  }
-  if (latest === undefined && !rejectedQuotaWindows.length
-    && headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected") {
-    const resetAt = Number(headers.get("anthropic-ratelimit-unified-reset")?.trim()) * 1000;
-    if (delayUntil(resetAt, now) !== undefined) latest = resetAt;
-  }
-  if (latest === undefined) return undefined;
-  return { delayMs: latest - now, rejectedQuotaWindows };
-}
-
-/**
- * When every window a refusal reported as rejected reopens, per upstream's reset headers; undefined
- * unless each rejected window carries a usable reset. Unlike `parseRateLimitReset`, which picks the
- * best available admission deadline, this is reported to the client as the usage-limit reset, so a
- * weekly window with no reset cannot hide behind a five-hour one that has one.
- */
-function rejectedWindowsResetAt(headers: AnthropicRateLimitHeaders | null | undefined, now: number): number | undefined {
-  if (!headers) return undefined;
-  const usableReset = (header: string): number | undefined => {
-    const resetAt = Number(headers.get(header)?.trim()) * 1000;
-    return Number.isFinite(resetAt) && delayUntil(resetAt, now) !== undefined ? resetAt : undefined;
-  };
-  const rejected = rejectedQuotaWindowsIn(headers);
-  if (!rejected.length) {
-    return headers.get("anthropic-ratelimit-unified-status")?.trim() === "rejected"
-      ? usableReset("anthropic-ratelimit-unified-reset") : undefined;
-  }
-  let latest = 0;
-  for (const window of rejected) {
-    const resetAt = usableReset(`anthropic-ratelimit-unified-${window === "five-hour" ? "5h" : "7d"}-reset`);
-    if (resetAt === undefined) return undefined;
-    latest = Math.max(latest, resetAt);
-  }
-  return latest;
-}
-
-interface ScoredAccount {
-  accountId: string;
-  hasKnownUsage: boolean;
-  score: number;
-  fiveHourTieBreak: number;
-  /** True only under the opt-in weekly window; see compareScoredAccounts. */
-  knownFirst: boolean;
-}
-
-function compareScoredAccounts(a: ScoredAccount, b: ScoredAccount): number {
-  // known-before-unknown belongs to the OPT-IN windows (weekly, max-utilization), not the
-  // legacy five-hour default. Applying it unconditionally changed ordering for operators who
-  // never opted in: an account measured at 100% would sort ahead of an unmeasured one purely
-  // because it had a reading. The accepted scope preserves the five-hour default exactly.
-  if (a.knownFirst && b.knownFirst && a.hasKnownUsage !== b.hasKnownUsage) {
-    return a.hasKnownUsage ? -1 : 1;
-  }
-  return a.score - b.score || a.fiveHourTieBreak - b.fiveHourTieBreak;
-}
-
-function usesDeclaredRouteOrder(eligible: readonly string[], decision: AnthropicRouteDecision | null): boolean {
-  return decision !== null && (!decision.fallback || eligible.some(id => decision.accounts.includes(id)));
-}
-
-type OAuthAccountSelection = NonNullable<ReturnType<typeof captureOAuthAccountSelection>>;
-
-export function parseAccountPoolQuotaWindow(raw: unknown): OcxAccountPoolQuotaWindow | null {
-  if (typeof raw === "string" && VALID_QUOTA_WINDOWS.has(raw as OcxAccountPoolQuotaWindow)) {
-    return raw as OcxAccountPoolQuotaWindow;
-  }
-  return null;
-}
-
-export function normalizeAccountPoolQuotaWindow(raw: unknown): OcxAccountPoolQuotaWindow {
-  return parseAccountPoolQuotaWindow(raw) ?? DEFAULT_QUOTA_WINDOW;
-}
-
-export function anthropicQuotaWindow(config: AnthropicAccountPoolConfig): OcxAccountPoolQuotaWindow {
-  return normalizeAccountPoolQuotaWindow(config.quotaWindow);
-}
-
-export function formatAnthropicAccountOrdinal(accountId: string): string {
-  return fallbackCodexAccountLogLabel(accountId);
-}
-
-export function formatAnthropicProviderForLog(
-  providerName: string,
-  accountId: string | null | undefined,
-  _config?: OcxConfig,
-): string {
-  if (!accountId) return providerName;
-  return `${providerName}-${formatAnthropicAccountOrdinal(accountId)}`;
-}
 
 export { oauthSessionKeyFromParts as anthropicSessionKeyFromParts } from "./session-affinity-key";
 
@@ -276,8 +164,6 @@ export type AnthropicCooldownRecoveryClaim = Readonly<{
   accountId: string;
   cooldownGeneration: number;
   claimedAt: number;
-  /** False for a reset-derived refusal that named no window: a usage read can only retain it. */
-  namesRejectedWindow: boolean;
 }>;
 
 export type AnthropicCooldownRecoverySettlement = "cleared" | "retained" | "superseded";
@@ -308,7 +194,15 @@ export interface AnthropicSelectionRoutingOptions {
   expectedCredentialGeneration?: string;
   routeDecision?: AnthropicRouteDecision | null;
   model?: string;
+  /** The rotation already moved on when this account was chosen (`takeAnthropicRotationTurn`). */
+  rotationTurnTaken?: boolean;
+  /** Preserve an existing eligible session affinity on a single-request detour (e.g. headerless 429). */
+  preserveSessionAffinity?: boolean;
 }
+
+/** A placement is only needed until its commit; a request that never gets there must not hold one for long. */
+const PLACEMENT_TTL_MS = 60_000;
+const MAX_PLACEMENTS = 1024;
 
 /** No health/affinity bucket is allocated by a read or an event for a dormant instance. */
 class RoutingMap<K, V> implements Iterable<[K, V]> {
@@ -351,6 +245,7 @@ type RoutingFacadeSymbol =
   | "recordAnthropicAccount429"
   | "recordAnthropicAccountRefusal"
   | "promoteAnthropicActiveAccount"
+  | "takeAnthropicRotationTurn"
   | "commitAnthropicSelectionRouting"
   | "resetAnthropicRoutingForManualSelection"
   | "flushAnthropicManualSelectionReset"
@@ -374,6 +269,8 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   function admitted(config: OcxConfig): boolean { return configuredAnthropicInstance(config, instance) === instance; }
   const upstreamHealth = new RoutingMap<string, AccountHealth>();
   const sessionAffinity = new AnthropicSessionAffinityStore(instance);
+  /** New conversations between their placement and its commit. Model routes with other accounts are placed separately. */
+  const placements = new RoutingMap<string, { accountId: string; selection: OAuthAccountSelection; at: number }>();
   const affinityKey = (key: string | null | undefined) => anthropicAffinityDigest(instance, normalizeAffinityComponent(key));
   // Undefined means this runtime has not admitted a selection yet; null means consumed.
   // The startup baseline comes from the authoritative store, never a second persisted pin.
@@ -397,7 +294,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return DEFAULT_AUTO_SWITCH_THRESHOLD;
   }
 
-  /** Read live policy at selection, not a credential snapshot captured before an await. */
   function anthropicAccountAutoSwitchThreshold(config: OcxConfig, accountId: string): number {
     return effectiveAnthropicAccountThresholdForInstance(instance, config, getAccountSet(PROVIDER)?.accounts.find(row => row.id === accountId));
   }
@@ -417,14 +313,17 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    * The deadline source does not matter (#6989). Anthropic sends Retry-After on a spent window as
    * well, set to that window's reset, so a `retry-after` cooldown that named rejected windows
    * carries exactly the evidence a `reset-derived` one does; the read decides, not the header.
-   * A refusal that named no window can only be the aggregate unified status. It stays claimable
-   * when reset-derived, as before, but no usage reading covers it, so it is always retained.
+   * A refusal that named no window is the aggregate unified status (#9032). It is claimed with no
+   * window until the first fresh read after it: a window that read finds spent is the one that
+   * explains the refusal and must reopen, while a read that finds both open leaves the refusal
+   * unexplained, so no later read can lift it and it waits for its deadline.
    */
   function recoverableQuotaWindows(entry: AccountHealth): readonly AnthropicQuotaWindow[] | null {
     if (entry.refusalStatus !== 429) return null;
     if (entry.rejectedQuotaWindows?.length) return entry.rejectedQuotaWindows;
     if (entry.refusedQuotaWindows.length) return entry.refusedQuotaWindows;
-    return entry.cooldownSource === "reset-derived" ? [] : null;
+    if (entry.aggregateQuotaWindows) return entry.aggregateQuotaWindows.length ? entry.aggregateQuotaWindows : null;
+    return [];
   }
 
   /**
@@ -440,14 +339,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     const entry = upstreamHealth.get(accountId);
     const windows = entry && entry.cooldownUntil > now ? recoverableQuotaWindows(entry) : null;
     if (!entry || windows === null) return null;
-    return { instance, accountId, cooldownGeneration: entry.cooldownGeneration, claimedAt: now, namesRejectedWindow: windows.length > 0 };
+    return { instance, accountId, cooldownGeneration: entry.cooldownGeneration, claimedAt: now };
   }
 
-  /**
-   * Clear only the claimed quota cooldown when a fresh, complete usage result proves headroom in
-   * every window that upstream previously reported as rejected. A result read before the claim
-   * (`updatedAt < claimedAt`) is stale and settles nothing.
-   */
+  // Clear only the claimed quota cooldown when a fresh, complete usage result proves headroom in
+  // every window that upstream previously reported as rejected.
   function settleAnthropicCooldownRecovery(
     claim: AnthropicCooldownRecoveryClaim,
     quota: ProviderQuota,
@@ -459,11 +355,21 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       || entry.cooldownGeneration !== claim.cooldownGeneration
       || anthropicCooldownGeneration(claim.accountId) !== claim.cooldownGeneration
       || !Number.isFinite(quota.updatedAt) || quota.updatedAt < claim.claimedAt) return "superseded";
-    if (!windows.length) return "retained";
-    const recovered = windows.every(window => {
-      const percent = window === "five-hour" ? quota.fiveHourPercent : quota.weeklyPercent;
-      return typeof percent === "number" && Number.isFinite(percent) && percent >= 0 && percent < 100;
-    });
+    const percentOf = (window: AnthropicQuotaWindow): number | undefined => {
+      // An explicitly inactive session publishes no meter; recovery still judges it by its real percent.
+      const percent = window === "five-hour" ? quota.fiveHourPercent ?? anthropicInactiveSessionPercent(quota) : quota.weeklyPercent;
+      return typeof percent === "number" && Number.isFinite(percent) && percent >= 0 ? percent : undefined;
+    };
+    if (!windows.length) {
+      // First read after an aggregate refusal: record which window explains it. An incomplete
+      // read concludes nothing and leaves the claim open for the next one.
+      const all: readonly AnthropicQuotaWindow[] = ["five-hour", "weekly"];
+      if (all.every(window => percentOf(window) !== undefined)) {
+        entry.aggregateQuotaWindows = all.filter(window => percentOf(window)! >= 100);
+      }
+      return "retained";
+    }
+    const recovered = windows.every(window => (percentOf(window) ?? 100) < 100);
     if (!recovered) return "retained";
     upstreamHealth.delete(claim.accountId);
     noteAnthropicCooldownMutation(claim.accountId);
@@ -537,6 +443,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     clearAnthropicFamilyQuota();
     clearAnthropicCooldownGenerations();
     sessionAffinity.resetMemory();
+    placements.clear();
     manualPreference = undefined;
     manualSelectionGeneration++;
     manualResetPending = false;
@@ -589,11 +496,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
   }
 
-  /**
-   * `rank` compares accounts, restating a family allowance on the weekly scale where the configured
-   * window ranks on weekly usage. Five-hour ranking has no five-hour tie-break, so a fresh Fable
-   * seat's 50 would mask every lower five-hour reading there; it and thresholds keep the family's own percent.
-   */
   function usageScore(config: OcxConfig, accountId: string, model?: string, rank = false): number {
     if (model) {
       const quota = getCachedProviderAccountQuota(PROVIDER, accountId);
@@ -638,32 +540,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       .map(account => account.id);
   }
 
-  /**
-   * How long a quorum answer may be reused before the store is consulted again.
-   *
-   * This predicate now runs on the INITIAL resolution of every Anthropic request, not just after a
-   * 429, so an uncached implementation puts a synchronous file read in front of ordinary traffic:
-   * `getAccountSet` goes through `loadAuthStore`, which has no cache of its own and chmods the
-   * config dir, chmods the secret, reads the whole file and normalizes it on every call.
-   *
-   * Two seconds matches the generic module's `PRESENCE_CACHE_TTL_MS` for the same reason: short
-   * enough that a login in another window is visible before the operator can switch back and send a
-   * prompt, long enough that a burst of requests shares one read. The cache holds a BOOLEAN derived
-   * from a count — never a credential, never an account id.
-   *
-   * Staleness is bounded by consequence, not only by the TTL. Explicit invalidation covers the
-   * roster mutations this module can see (rotation, pool-state reset, affinity clear on account
-   * removal, manual selection), but not one it cannot: a 401 elsewhere flagging an account
-   * `needsReauth` drops the real quorum to one while a cached `true` survives for up to 2s.
-   *
-   * That window is harmless in both directions, which is why it is left rather than plumbed
-   * through the store. A stale `true` only lets the caller ASK for an alternate;
-   * `pickAlternateAnthropicAccount` re-reads the roster through `getEligibleAnthropicAccounts`,
-   * skips the reauth-flagged account and returns `null`, so the 429 surfaces exactly as it would
-   * have. A stale `false` costs one un-rotated 429 and self-corrects on the next read. Neither
-   * can dispatch on an unusable credential, which is the only outcome worth adding a store hook
-   * to prevent.
-   */
+  /** How long a quorum answer may be reused before the store is consulted again. */
   const QUORUM_CACHE_TTL_MS = 2_000;
 
   let quorumCache: { value: boolean; readAt: number } | null = null;
@@ -731,37 +608,32 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    * sixty-second default or the thirty-minute family evidence lifetime.
    */
   function anthropicAccountHold(accountId: string, now: number, model?: string): AnthropicAccountHold | null {
-    const latest = { until: 0, quota: false };
-    let quotaResetAt = 0;
+    const latest: AnthropicAccountHold = { until: 0, quota: false };
     let quotaResetKnown = true;
-    const consider = (until: number | undefined, quota: boolean, reset?: number) => {
+    const consider = (until: number | undefined, quota: boolean, reset?: AnthropicAccountHold["reset"]) => {
       if (until === undefined || until <= now) return;
       if (quota) {
-        if (reset === undefined || reset <= now) quotaResetKnown = false;
-        else quotaResetAt = Math.max(quotaResetAt, reset);
+        if (reset === undefined || reset.resetAt <= now) quotaResetKnown = false;
+        // On a tie the reset that names its window wins, here and across accounts below.
+        else if (latest.reset === undefined || reset.resetAt > latest.reset.resetAt
+          || (reset.resetAt === latest.reset.resetAt && !latest.reset.window)) latest.reset = reset;
       }
       if (until < latest.until || (until === latest.until && quota)) return;
       latest.until = until;
       latest.quota = quota;
     };
     const entry = getAnthropicAccountHealthSnapshot(accountId, now) ? upstreamHealth.get(accountId) : undefined;
-    consider(entry?.cooldownUntil, entry?.refusalStatus === 429, entry?.quotaResetAt);
+    consider(entry?.cooldownUntil, entry?.refusalStatus === 429, entry?.quotaReset);
     consider(anthropicRatePauseUntil(accountId, now), false);
     const family = anthropicFamilyHoldState(accountId, model);
-    consider(anthropicFamilyRetryAt(accountId, model, now), family?.revalidating === false, family?.resetAt);
+    consider(anthropicFamilyRetryAt(accountId, model, now), family?.revalidating === false,
+      family?.resetAt === undefined ? undefined : { resetAt: family.resetAt, window: anthropicModelFamily(model) });
     if (latest.until === 0) return null;
     return { until: latest.until, quota: latest.quota,
-      ...(latest.quota && quotaResetKnown && quotaResetAt > 0 ? { resetAt: quotaResetAt } : {}) };
+      ...(latest.quota && quotaResetKnown && latest.reset ? { reset: latest.reset } : {}) };
   }
 
-  /**
-   * The local refusal for a pool (or model route) with no admissible account. Retry-After is the
-   * earliest hold among accounts the route can use once they recover. The refusal is a usage limit
-   * only when no account the route can use is admissible and every held one is out on spent quota;
-   * then a client retry before that instant cannot succeed, and Codex should stop and show the
-   * reset instead of retrying. The reset is the earliest known window reset, and is omitted when
-   * any held account's reset is unknown, since that account could reopen first.
-   */
+  /** The local refusal for a pool (or model route) with no admissible account. */
   function anthropicPoolCooldownError(now = Date.now(), decision: AnthropicRouteDecision | null = null, model?: string): AnthropicAccountCooldownError {
     const set = getAccountSet(PROVIDER);
     if (!set) return new AnthropicAccountCooldownError(null, decision?.position);
@@ -771,7 +643,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       && !getEligibleAnthropicAccounts(now, model).some(id => decision.accounts.includes(id));
     let earliest: number | null = null;
     let allQuota = true;
-    let earliestReset: number | null = null;
+    let earliestReset: AnthropicAccountHold["reset"];
     let resetsKnown = true;
     for (const account of set.accounts) {
       if (account.paused === true || account.needsReauth === true || !isPoolCredentialUsable(account.id, now)) continue;
@@ -779,14 +651,16 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const hold = anthropicAccountHold(account.id, now, model);
       if (!hold) continue;
       if (!hold.quota) allQuota = false;
-      else if (hold.resetAt === undefined) resetsKnown = false;
-      else if (earliestReset === null || hold.resetAt < earliestReset) earliestReset = hold.resetAt;
+      else if (hold.reset === undefined) resetsKnown = false;
+      else if (earliestReset === undefined || hold.reset.resetAt < earliestReset.resetAt
+        || (hold.reset.resetAt === earliestReset.resetAt && !earliestReset.window)) earliestReset = hold.reset;
       if (earliest === null || hold.until < earliest) earliest = hold.until;
     }
     if (earliest === null) return new AnthropicAccountCooldownError(null, decision?.position);
     const exhausted = allQuota && routeCandidates(getEligibleAnthropicAccounts(now, model), decision).length === 0;
     return new AnthropicAccountCooldownError(Math.max(1, Math.ceil((earliest - now) / 1000)), decision?.position,
-      exhausted ? { resetsAt: resetsKnown ? earliestReset : null } : null);
+      !exhausted ? null : !resetsKnown || earliestReset === undefined ? { resetsAt: null }
+        : { resetsAt: earliestReset.resetAt, ...(earliestReset.window ? { window: earliestReset.window } : {}) });
   }
 
   /**
@@ -799,9 +673,25 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return refusal.usageLimit === null ? null : refusal;
   }
 
+  // Operator selection order, layered on eligibility exactly as the Codex pool does it
+  // (`selectPriorityTier`): narrow the candidates to the highest tier that still has an account
+  // under its own threshold.
+  function preferredTier(config: OcxConfig, ids: string[], decision: AnthropicRouteDecision | null, model?: string,
+    set: { accounts: readonly { id: string; priority?: number }[] } | null = null): string[] {
+    if (ids.length <= 1 || !isAnthropicAccountPoolEnabled(config) || usesDeclaredRouteOrder(ids, decision)) return ids;
+    const priorities = new Map<string, number>();
+    for (const account of (set ?? getAccountSet(PROVIDER))?.accounts ?? []) {
+      if (account.priority !== undefined) priorities.set(account.id, normalizeAccountPriority(account.priority));
+    }
+    if (priorities.size === 0) return ids;
+    const tier = selectPriorityTier(ids, id => priorities.get(id) ?? 0,
+      id => (!model || !anthropicModelExhausted(id, model)) && isActiveUnderFillFirstThreshold(config, id, model));
+    return tier === ids ? ids : [...tier];
+  }
+
   function pickLowestUsage(config: OcxConfig, excludeId: string | undefined, now: number, decision: AnthropicRouteDecision | null = null, model?: string, excludedAccountIds?: ReadonlySet<string>): string | null {
     const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
-    const unfiltered = routeCandidates(getEligibleAnthropicAccounts(now, model), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
+    const unfiltered = preferredTier(config, routeCandidates(getEligibleAnthropicAccounts(now, model), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id)), decision, model);
     const available = window === "weekly" ? unfiltered.filter(id => !exhausted5h(id)
       || isAnthropicAccountPoolEnabled(config) && anthropicAccountAutoSwitchThreshold(config, id) === 0) : unfiltered;
     const modelAvailable = model ? available.filter(id => !anthropicModelExhausted(id, model)) : available;
@@ -882,7 +772,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
   ): string | null {
     if (!admitted(config)) return null;
     const strategy = isAnthropicAccountPoolEnabled(config) ? anthropicPoolStrategy(config) : "quota";
-    const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id));
+    const eligible = preferredTier(config, routeCandidates(getEligibleAnthropicAccounts(now, model), decision).filter(id => id !== excludeId && !excludedAccountIds?.has(id)), decision, model);
     if (strategy === "round-robin" || strategy === "reset-near-weighted") {
       const weightOf = strategy === "reset-near-weighted" ? anthropicResetNearWeightOf(eligible, now) : undefined;
       return peekRoundRobinAccount(poolKey, eligible, stickyLimitForPool(config), weightOf);
@@ -905,8 +795,13 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return normalizeAccountPoolStrategy(anthropicAccountPoolConfig(config).strategy);
   }
 
-  function isActiveUnderFillFirstThreshold(config: OcxConfig, accountId: string, model?: string): boolean {
-    const threshold = anthropicAccountAutoSwitchThreshold(config, accountId);
+  function isActiveUnderFillFirstThreshold(
+    config: OcxConfig,
+    accountId: string,
+    model?: string,
+    resolvedThreshold?: number,
+  ): boolean {
+    const threshold = resolvedThreshold ?? anthropicAccountAutoSwitchThreshold(config, accountId);
     if (threshold <= 0) return true;
     const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
     if (window === "weekly" && exhausted5h(accountId)) return false;
@@ -920,7 +815,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
    * eligible id in stable sorted order after the current active (wrapping).
    */
   function pickFillFirstAnthropicAccount(config: OcxConfig, now: number, decision: AnthropicRouteDecision | null, model?: string): string | null {
-    const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model), decision);
+    const eligible = preferredTier(config, routeCandidates(getEligibleAnthropicAccounts(now, model), decision), decision, model);
     if (eligible.length === 0) return null;
 
     const set = getAccountSet(PROVIDER);
@@ -940,6 +835,32 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return pickNextFillFirstAnthropicAccount(config, active, eligible, decision, model);
   }
 
+  // Narrow eligible round-robin placement candidates to accounts with quota headroom under their
+  // effective auto-switch threshold (matching Codex `roundRobinPlacementCandidates` and Anthropic's
+  // `preferredTier` / `fill-first` headroom predicate).
+  function roundRobinPlacementCandidates(
+    config: OcxConfig,
+    eligible: string[],
+    strategy: "round-robin" | "reset-near-weighted",
+    model?: string,
+  ): string[] {
+    if (strategy !== "round-robin") {
+      const modelAvailable = model ? eligible.filter(id => !anthropicModelExhausted(id, model)) : eligible;
+      return modelAvailable.length > 0 ? modelAvailable : eligible;
+    }
+    if (eligible.length === 0) return eligible;
+    const accountsById = new Map((getAccountSet(PROVIDER)?.accounts ?? []).map(row => [row.id, row]));
+    const thresholdOf = (id: string) => effectiveAnthropicAccountThresholdForInstance(instance, config, accountsById.get(id));
+    const window = anthropicQuotaWindow(anthropicAccountPoolConfig(config));
+    const available = window === "weekly"
+      ? eligible.filter(id => !exhausted5h(id) || thresholdOf(id) === 0)
+      : eligible;
+    const modelAvailable = model ? available.filter(id => !anthropicModelExhausted(id, model)) : available;
+    const base = modelAvailable.length > 0 ? modelAvailable : available.length > 0 ? available : eligible;
+    const withHeadroom = base.filter(id => isActiveUnderFillFirstThreshold(config, id, model, thresholdOf(id)));
+    return withHeadroom.length > 0 ? withHeadroom : base;
+  }
+
   /**
    * Unbound new-session pick for round-robin / fill-first. Returns null to fall through
    * to the legacy quota path (or when the strategy is quota).
@@ -954,10 +875,9 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (strategy === "quota") return null;
 
     if (strategy === "round-robin" || strategy === "reset-near-weighted") {
-      const eligible = routeCandidates(getEligibleAnthropicAccounts(now, model), decision);
+      const eligible = preferredTier(config, routeCandidates(getEligibleAnthropicAccounts(now, model), decision), decision, model);
       const limit = stickyLimitForPool(config);
-      const headroom = model ? eligible.filter(id => !anthropicModelExhausted(id, model)) : eligible;
-      const candidates = headroom.length ? headroom : eligible;
+      const candidates = roundRobinPlacementCandidates(config, eligible, strategy, model);
       const weightOf = strategy === "reset-near-weighted" ? anthropicResetNearWeightOf(candidates, now) : undefined;
       const picked = peekRoundRobinAccount(poolKey, candidates, limit, weightOf);
       if (!picked) return null;
@@ -973,10 +893,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return null;
   }
 
-  /**
-   * Resolve which Anthropic OAuth account should serve this session.
-   * When the pool is disabled, retain the active account unless the operator paused it.
-   */
   function resolveAnthropicAccountForSession(
     sessionKey: string | null | undefined,
     config: OcxConfig,
@@ -994,7 +910,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     if (manualPreference === undefined) {
-      manualPreference = set.selectionRevision !== undefined
+      manualPreference = set.selectionRevision !== undefined && set.priorityRevision !== set.selectionRevision
         ? { accountId: set.activeAccountId, revision: set.selectionRevision }
         : null;
     }
@@ -1052,12 +968,14 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     const strategy = anthropicPoolStrategy(config);
+    // An unbound pick holds the active account only while it sits in the preferred order tier.
+    const preferred = preferredTier(config, eligible, decision, model, set);
     // No session identity (Desktop turns without a sticky key): hold the current
     // active for new-session rotation strategies while it can still serve the turn.
     if (!key && (strategy === "round-robin" || strategy === "fill-first" || strategy === "reset-near-weighted")) {
       const activeOk = set.accounts.some(a => a.id === set.activeAccountId && a.needsReauth !== true)
         && !isCooled(set.activeAccountId, now)
-        && eligible.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
+        && preferred.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
       if (activeOk) {
         return { accountId: set.activeAccountId, reason: "active", routePosition: decision?.position };
       }
@@ -1069,9 +987,10 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     }
 
     const threshold = anthropicAccountAutoSwitchThreshold(config, set.activeAccountId);
-    const activeOk = set.accounts.some(a => a.id === set.activeAccountId && a.needsReauth !== true)
+    const activeUsable = set.accounts.some(a => a.id === set.activeAccountId && a.needsReauth !== true)
       && !isCooled(set.activeAccountId, now)
       && eligible.includes(set.activeAccountId) && (!model || !anthropicModelExhausted(set.activeAccountId, model));
+    const activeOk = activeUsable && preferred.includes(set.activeAccountId);
 
     let accountId: string | null = null;
     let reason: AnthropicAccountSelectionReason = "none";
@@ -1101,7 +1020,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       const picked = pickLowestUsage(config, set.activeAccountId, now, decision, model);
       if (picked) {
         accountId = picked;
-        reason = "only-eligible";
+        // A usable active account passed over for an earlier order tier is a choice, not a last resort.
+        reason = activeUsable ? "lowest-usage" : "only-eligible";
+      } else if (activeUsable) {
+        accountId = set.activeAccountId;
+        reason = "active";
       }
     }
 
@@ -1155,11 +1078,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     quorumCache = null;
   }
 
-  /**
-   * Record a 429 for `failedAccountId`, cool it, clear its affinity, and pick a failover
-   * account. Does NOT promote the store active account — caller should promote only after a
-   * successful retry (or token resolve).
-   */
   function rotateAnthropicAccountOn429(
     config: OcxConfig,
     failedAccountId: string,
@@ -1207,7 +1125,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return next;
   }
 
-  /** Record the account refusal even when this request has no remaining retry sends. */
   function recordAnthropicAccount429(
     config: OcxConfig,
     failedAccountId: string,
@@ -1228,14 +1145,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     rateLimitHeaders?: AnthropicRateLimitHeaders | null,
   ): boolean {
     if (!admitted(config)) return false;
-    // Reactive 429 failover is NOT gated on the pool flag. That flag buys PROACTIVE routing --
-    // session affinity, quota-ranked new-session selection, autoSwitchThreshold, strategy -- all
-    // of which move a HEALTHY request and stay opt-in. Rotating away from an account upstream has
-    // just rate-limited is a different thing: it only ever runs after a refusal, and stranding a
-    // 429 while a second logged-in account sits idle is a defect, not a configuration choice.
-    // Presence is the activation rule, the same one an apiKeyPool of two keys already uses.
-    // A sent turn may finish after its account is paused; its one remaining successor is
-    // still a valid reactive recovery even though the current unpaused quorum is now one.
+    // Reactive 429 failover is NOT gated on the pool flag.
     if (!isAnthropicAccountPoolEnabled(config) && !hasAnthropicFailoverQuorum(now)
       && !getAccountCredentialWithStatus(PROVIDER, failedAccountId)?.paused) return false;
 
@@ -1254,7 +1164,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     // account is back in the rotation a minute later.
     const parsedRetry = parseRetryAfterMs(retryAfterHeader, now);
     const resetDerived = status === 429 && parsedRetry === undefined ? parseRateLimitReset(rateLimitHeaders, now) : undefined;
-    const quotaResetAt = status === 429 ? rejectedWindowsResetAt(rateLimitHeaders, now) : undefined;
+    const quotaReset = status === 429 ? rejectedWindowsReset(rateLimitHeaders, now) : undefined;
     const cooldownMs = parsedRetry ?? resetDerived?.delayMs ?? (status === 403 ? ACCOUNT_REFUSAL_COOLDOWN_MS : DEFAULT_COOLDOWN_MS);
     const cooldownGeneration = noteAnthropicCooldownMutation(failedAccountId);
     upstreamHealth.set(failedAccountId, {
@@ -1267,7 +1177,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
       recordedAt: now,
       refusalStatus: status,
       refusedQuotaWindows: status === 429 ? rejectedQuotaWindowsIn(rateLimitHeaders) : [],
-      ...(quotaResetAt !== undefined ? { quotaResetAt } : {}),
+      ...(quotaReset !== undefined ? { quotaReset } : {}),
     });
     sweepExpiredOnWrite(now);
     clearAnthropicSessionAffinityForAccount(failedAccountId);
@@ -1295,6 +1205,53 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return commitAnthropicSelectionRouting(accountId, expectedSelection, committed, options) ? committed : null;
   }
 
+  function advanceRotation(accountId: string, options: AnthropicSelectionRoutingOptions): void {
+    const rotationStrategy = anthropicPoolStrategy(options.config);
+    const weighted = rotationStrategy === "reset-near-weighted";
+    if (options.reason === "affinity" || !(rotationStrategy === "round-robin" || (weighted && options.reason !== "active"))) return;
+    const limit = stickyLimitForPool(options.config);
+    const now = Date.now();
+    const eligible = preferredTier(options.config, routeCandidates(getEligibleAnthropicAccounts(now, options.model), options.routeDecision ?? null), options.routeDecision ?? null, options.model);
+    const candidates = options.reason === "round-robin" || weighted
+      ? roundRobinPlacementCandidates(options.config, eligible, rotationStrategy, options.model)
+      : eligible;
+    const weightOf = weighted ? anthropicResetNearWeightOf(candidates, now) : undefined;
+    const picked = pickRoundRobinAccount(poolKey, candidates, limit, weightOf);
+    if (picked !== accountId) seedPoolRotationAccount(poolKey, accountId);
+    notePoolRotationSuccess(poolKey, accountId, limit);
+  }
+
+  function placementKey(options: AnthropicSelectionRoutingOptions): string | null {
+    const key = affinityKey(options.sessionKey);
+    return key && JSON.stringify([key, options.routeDecision?.accounts ?? null]);
+  }
+
+  /**
+   * Settle a pool selection in the same synchronous step that made it, and move the rotation on. The
+   * commit waits for the credential and the store, and conversations that start in that time must not
+   * all get this account. Simultaneous requests of one new conversation share its first placement.
+   * That placement lives in memory only, ends with any operator change and never replaces a pending
+   * manual choice: it is not an affinity yet.
+   */
+  function takeAnthropicRotationTurn(selection: AnthropicAccountSelection, options: AnthropicSelectionRoutingOptions): AnthropicAccountSelection {
+    if (!selection.accountId || selection.reason === "affinity" || !isAnthropicAccountPoolEnabled(options.config)) return selection;
+    const key = placementKey(options);
+    const current = captureOAuthAccountSelection(PROVIDER);
+    const now = Date.now();
+    const placed = key ? placements.get(key) : undefined;
+    if (placed && selection.reason !== "manual" && current && now - placed.at <= PLACEMENT_TTL_MS && sameAutomaticSelectionLine(PROVIDER, placed.selection, current)
+      && routeCandidates(getEligibleAnthropicAccounts(now, options.model), options.routeDecision ?? null).includes(placed.accountId)
+      && !(options.model && anthropicModelExhausted(placed.accountId, options.model))) {
+      return { ...selection, accountId: placed.accountId, reason: "affinity" };
+    }
+    advanceRotation(selection.accountId, { ...options, reason: selection.reason });
+    if (key && current) {
+      for (const [id, entry] of placements) if (now - entry.at > PLACEMENT_TTL_MS || placements.size >= MAX_PLACEMENTS) placements.delete(id);
+      placements.set(key, { accountId: selection.accountId, selection: current, at: now });
+    }
+    return selection;
+  }
+
   /** Main's shared selection owner calls this only after its authoritative commit succeeds. */
   function commitAnthropicSelectionRouting(
     accountId: string,
@@ -1306,22 +1263,15 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     if (getAccountCredentialWithStatus(PROVIDER, accountId)?.paused || committed.accountId !== accountId || (options.routeDecision
       && !routeCandidates(getEligibleAnthropicAccounts(Date.now(), options.model), options.routeDecision).includes(accountId))) return false;
     const current = captureOAuthAccountSelection(PROVIDER);
-    if (current?.accountId !== committed.accountId || current.revision !== committed.revision) return false;
+    // The pool may have placed another conversation since the store answered.
+    if (!current || !(current.accountId === committed.accountId && current.revision === committed.revision
+      || isAnthropicAccountPoolEnabled(options.config) && sameAutomaticSelectionLine(PROVIDER, committed, current))) return false;
     if (isAnthropicAccountPoolEnabled(options.config)) {
-      const rotationStrategy = anthropicPoolStrategy(options.config);
-      const weighted = rotationStrategy === "reset-near-weighted";
-      if (options.reason !== "affinity" && (rotationStrategy === "round-robin" || (weighted && options.reason !== "active"))) {
-        const limit = stickyLimitForPool(options.config);
-        const now = Date.now();
-        const eligible = routeCandidates(getEligibleAnthropicAccounts(now, options.model), options.routeDecision ?? null);
-        const headroom = weighted && options.model ? eligible.filter(id => !anthropicModelExhausted(id, options.model)) : eligible;
-        const candidates = headroom.length ? headroom : eligible;
-        const weightOf = weighted ? anthropicResetNearWeightOf(candidates, now) : undefined;
-        const picked = pickRoundRobinAccount(poolKey, candidates, limit, weightOf);
-        if (picked !== accountId) seedPoolRotationAccount(poolKey, accountId);
-        notePoolRotationSuccess(poolKey, accountId, limit);
-      }
+      if (!options.rotationTurnTaken) advanceRotation(accountId, options);
       const key = affinityKey(options.sessionKey);
+      // A request that chose before a refusal must not end the placement made after it.
+      const placement = placementKey(options);
+      if (placement && placements.get(placement)?.accountId === accountId) placements.delete(placement);
       const bound = key ? sessionAffinity.get(key) : undefined;
       const eligibleAtCommit = options.routeDecision && bound ? getEligibleAnthropicAccounts() : [];
       const preserveExcludedAffinity = options.routeDecision && bound && bound.accountId !== accountId
@@ -1336,7 +1286,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
         && !(options.model && anthropicModelExhausted(bound.accountId, options.model))
         && (anthropicRatePauseUntil(bound.accountId) !== undefined || anthropicRatePausedRecently(bound.accountId)
           || anthropicFamilyRejected(bound.accountId, options.model));
-      if (key && bound && (preserveExcludedAffinity || preservePausedAffinity)) sessionAffinity.set(key, { ...bound, lastUsedAt: Date.now() });
+      const preserveDetourAffinity = options.preserveSessionAffinity === true
+        && bound && bound.accountId !== accountId
+        && !(options.model && anthropicModelExhausted(bound.accountId, options.model))
+        && getEligibleAnthropicAccounts(Date.now(), options.model).includes(bound.accountId);
+      if (key && bound && (preserveExcludedAffinity || preservePausedAffinity || preserveDetourAffinity)) sessionAffinity.set(key, { ...bound, lastUsedAt: Date.now() });
       else bindAnthropicSessionAffinity(options.sessionKey, accountId);
     }
     if (manualPreference === undefined || (manualPreference?.accountId === expectedSelection.accountId
@@ -1346,14 +1300,11 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
 
   function requestAnthropicSessionAffinityReset(): void {
     sessionAffinity.clear();
+    placements.clear();
     manualSelectionGeneration++;
     manualResetPending = true;
   }
 
-  /**
-   * Manual selection resets session affinity and seeds the RR ring so the next
-   * unbound new session honors the operator-chosen account (Codex parity).
-   */
   function resetAnthropicRoutingForManualSelection(accountId: string): void {
     requestAnthropicSessionAffinityReset();
     manualPreference = captureOAuthAccountSelection(PROVIDER);
@@ -1412,7 +1363,6 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     return getValidAccessTokenForAccount(PROVIDER, accountId);
   }
 
-  /** Resolve through the pool's local-CLI restrictions, then bind the exact returned generation. */
   async function getAnthropicPoolAccessSnapshot(accountId: string): Promise<OAuthAccessSnapshot> {
     const accessToken = await getAnthropicPoolAccessToken(accountId);
     const row = getAccountCredentialWithStatus(PROVIDER, accountId);
@@ -1495,7 +1445,7 @@ function createAnthropicRouting(instance: AnthropicInstanceId): AnthropicRouting
     resolveAnthropicAccountForSession, resolveAnthropicDispatchAccountId, bindAnthropicSessionAffinity,
     clearAnthropicSessionAffinityForAccount, rotateAnthropicAccountOn429, rotateAnthropicAccountOnRefusal,
     recordAnthropicAccount429, recordAnthropicAccountRefusal, promoteAnthropicActiveAccount,
-    commitAnthropicSelectionRouting, resetAnthropicRoutingForManualSelection, flushAnthropicManualSelectionReset, resetAnthropicSessionAffinityConfirmed, flushAnthropicAccountPause, getAnthropicPoolAccessToken,
+    takeAnthropicRotationTurn, commitAnthropicSelectionRouting, resetAnthropicRoutingForManualSelection, flushAnthropicManualSelectionReset, resetAnthropicSessionAffinityConfirmed, flushAnthropicAccountPause, getAnthropicPoolAccessToken,
     getAnthropicPoolAccessSnapshot, canRefreshAnthropicPoolAccount,
   });
 }
@@ -1710,6 +1660,10 @@ export function promoteAnthropicActiveAccount(
   options: AnthropicSelectionRoutingOptions,
 ): Promise<OAuthAccountSelection | null> {
   return anthropicRoutingFor("anthropic").promoteAnthropicActiveAccount(accountId, expectedSelection, options);
+}
+
+export function takeAnthropicRotationTurn(selection: AnthropicAccountSelection, options: AnthropicSelectionRoutingOptions): AnthropicAccountSelection {
+  return anthropicRoutingFor("anthropic").takeAnthropicRotationTurn(selection, options);
 }
 
 export function commitAnthropicSelectionRouting(

@@ -24,11 +24,12 @@
  */
 import { execFileSync } from "node:child_process";
 
+import { quotePowerShell } from "../lib/powershell-quote.mjs";
 import { resolveTrustedWindowsPowerShellExe } from "../lib/windows-elevation";
 import { cachedCurrentWindowsIdentity, resolveCurrentWindowsPrincipal, WINDOWS_PRINCIPAL_LOOKUP_TIMEOUT_MS } from "../lib/windows-user-principal";
 import { statusWinswRaw, winswExePath, WINSW_SERVICE_ID, type WinswStatus } from "../lib/winsw";
 import type { GuardedManagerStopped, GuardedManagerTarget } from "./guarded-manager-target";
-import { TASK, windowsLauncherVbsPath, windowsServiceScriptPath } from "./state";
+import { TASK, windowsLauncherPaths, windowsServiceScriptPath } from "./state";
 import { bindWindowsStopWrappers, WRAPPER_OWNER_REFUSAL } from "./windows-stop-binding";
 import { probeWindowsSchedulerTask, querySchtasks, type WindowsSchedulerTaskProbe } from "./windows-scheduler";
 import { windowsWscript } from "./windows-wscript";
@@ -50,7 +51,6 @@ export interface WindowsProcessEntry {
   foreignOwner?: boolean | null;
 }
 
-/** Get-ScheduledTask State, collapsed to what the stop decision needs. */
 export type WindowsTaskState = "running" | "not-running" | "unknown";
 
 /** SCM view of the WinSW service registration and its live process. */
@@ -66,11 +66,6 @@ export interface WindowsWinswServiceInfo {
  * default implementation exits early off win32, mirroring probeWindowsSchedulerTask.
  */
 export interface WindowsGuardedManagerDeps {
-  /**
-   * The table may carry creation times (windowsProcessSnapshot, #7771): only then can a
-   * surviving wrapper of a not-running task be bound (bound-stray). A table without them
-   * leaves every such wrapper unreadable, which stays unknown.
-   */
   winProcs?: () => WindowsProcessEntry[] | null;
   /** The Task Scheduler service host PID from the SCM, for the binding rule's lineage. */
   winSchedulePid?: () => number | null;
@@ -91,7 +86,13 @@ export interface WindowsGuardedManagerDeps {
   winWinswExePath?: () => string;
 }
 
-type ResolvedWindowsDeps = Required<WindowsGuardedManagerDeps>;
+type ResolvedWindowsDeps = Omit<Required<WindowsGuardedManagerDeps>, "winLauncherPath"> & {
+  winLauncherPaths: () => readonly string[];
+};
+
+function launcherPaths(override?: () => string): readonly string[] {
+  return override ? [override()] : windowsLauncherPaths();
+}
 
 const POWERSHELL_TIMEOUT_MS = 5_000;
 const PROCESS_SNAPSHOT_BUFFER = 16 * 1024 * 1024;
@@ -135,8 +136,8 @@ export function windowsProcessList(): WindowsProcessEntry[] | null {
  * root-folder scoped. `-TaskPath '\'` pins the read to the root registration.
  */
 export function windowsScheduledTaskStateQuery(taskName: string): string {
-  return "(Get-ScheduledTask -TaskName '" + taskName.replace(/'/g, "''")
-    + "' -TaskPath '\\' -ErrorAction Stop).State";
+  return "(Get-ScheduledTask -TaskName " + quotePowerShell(taskName)
+    + " -TaskPath '\\' -ErrorAction Stop).State";
 }
 
 /**
@@ -170,7 +171,7 @@ export function windowsWinswServiceInfo(serviceName = WINSW_SERVICE_ID): Windows
   if (process.platform !== "win32") return null;
   try {
     const output = runPowerShell(
-      "Get-CimInstance Win32_Service | Where-Object { $_.Name -eq '" + serviceName.replace(/'/g, "''") + "' } "
+      "Get-CimInstance Win32_Service | Where-Object { $_.Name -eq " + quotePowerShell(serviceName) + " } "
       + "| Select-Object ProcessId,State,PathName | ConvertTo-Json -Compress",
     ).trim();
     if (!output) return { state: "absent", pid: null, pathName: null };
@@ -194,11 +195,12 @@ export function windowsWinswServiceInfo(serviceName = WINSW_SERVICE_ID): Windows
 export function windowsTaskRegistrationIsOurs(
   xml: string,
   expectedUserIds: readonly string[] | null,
-  launcher = windowsLauncherVbsPath(),
+  launcher?: string,
 ): boolean {
   if (expectedUserIds === null) return false;
-  return windowsTaskRegistrationHealthy(xml, windowsWscript(), launcher, expectedUserIds)
-    || windowsTaskRegistrationRefreshableLegacy(xml, windowsWscript(), launcher);
+  const paths = launcher === undefined ? windowsLauncherPaths() : [launcher];
+  return paths.some(path => windowsTaskRegistrationHealthy(xml, windowsWscript(), path, expectedUserIds)
+    || windowsTaskRegistrationRefreshableLegacy(xml, windowsWscript(), path));
 }
 
 export function currentWindowsTaskUserIds(): readonly string[] | null {
@@ -230,17 +232,17 @@ function resolveWindowsDeps(deps: WindowsGuardedManagerDeps, live: boolean): Res
       : () => ({ status: "unknown", detail: "the Task Scheduler probe is unavailable in this context" })),
     winService: deps.winService ?? (live ? () => windowsWinswServiceInfo() : () => null),
     winRegistrationOurs: deps.winRegistrationOurs ?? ((xml, expectedUserIds) =>
-      windowsTaskRegistrationIsOurs(xml, expectedUserIds, (deps.winLauncherPath ?? windowsLauncherVbsPath)())),
+      windowsTaskRegistrationIsOurs(xml, expectedUserIds, deps.winLauncherPath?.())),
     winTaskUserIds: deps.winTaskUserIds ?? (live ? currentWindowsTaskUserIds : () => null),
     winScriptPath: deps.winScriptPath ?? windowsServiceScriptPath,
-    winLauncherPath: deps.winLauncherPath ?? windowsLauncherVbsPath,
+    winLauncherPaths: () => launcherPaths(deps.winLauncherPath),
     winWinswExePath: deps.winWinswExePath ?? winswExePath,
     winSchedulePid: deps.winSchedulePid ?? (() => null),
   };
 }
 
 function wrapperPaths(io: ResolvedWindowsDeps): string[] {
-  return [io.winLauncherPath(), io.winScriptPath()];
+  return [...io.winLauncherPaths(), io.winScriptPath()];
 }
 
 /** Ancestor chain via the snapshot table — same depth cap as the POSIX walk. */
@@ -263,12 +265,6 @@ export function isDescendantOf(
   return false;
 }
 
-/**
- * Every ancestor of pid whose own command line carries a canonical wrapper path,
- * nearest first. A hit means the wscript/cmd supervision chain between the task
- * action and the proxy is intact for THIS home — not just that some OpenCodex
- * process exists somewhere on the box.
- */
 export function ancestorWrapperPids(
   pid: number,
   processes: readonly WindowsProcessEntry[],
@@ -342,10 +338,6 @@ export function unreadableAncestorWrapperPids(pid: number, processes: readonly W
   return found;
 }
 
-/**
- * Unreadable wrapper candidates that are the former manager process or descend from it. After
- * the approved child exits, such a survivor can still respawn it, so post-stop it is unknown.
- */
 export function unreadableWrappersOfManager(managerPid: number, processes: readonly WindowsProcessEntry[]): number[] {
   const byPid = new Map(processes.map(entry => [entry.pid, entry]));
   return processes.filter(entry => {
@@ -577,7 +569,7 @@ export function observeWindowsGuardedManagerStopped(
   const procs = (deps.winProcs ?? (live ? windowsProcessList : () => null))();
   if (procs === null) return "unknown";
   const paths = [
-    (deps.winLauncherPath ?? windowsLauncherVbsPath)(),
+    ...launcherPaths(deps.winLauncherPath),
     (deps.winScriptPath ?? windowsServiceScriptPath)(),
   ];
   if (wrapperProcessesAlive(procs, paths).length > 0) return "active";

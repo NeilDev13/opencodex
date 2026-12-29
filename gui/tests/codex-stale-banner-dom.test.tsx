@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import { createRoot } from "react-dom/client";
 import type { Root } from "react-dom/client";
@@ -25,13 +26,10 @@ import { acceptActionDialog, actionDialogOpen, dismissActionDialog } from "./hel
  * dialog instead.
  */
 
-const globals = ["document", "window", "navigator", "localStorage", "HTMLElement", "IS_REACT_ACT_ENVIRONMENT",
-  "confirm", "alert", "prompt"] as const;
-let previous: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let win: Window;
 let host: HTMLElement;
 let root: Root | null = null;
-let originalFetch: typeof globalThis.fetch;
 /** Outcome messages the controller published, in order. */
 let reports: Array<{ message: string; tone: NoticeTone }>;
 /** Platform dialogs reached, which must stay empty. */
@@ -66,36 +64,23 @@ function restartBody(overrides: Partial<CodexRestartResponse> = {}): CodexRestar
 }
 
 beforeEach(() => {
-  previous = Object.fromEntries(globals.map(k => [k, Reflect.get(globalThis, k)])) as typeof previous;
-  originalFetch = globalThis.fetch;
   reports = [];
   touched = [];
-  win = new Window({ url: "http://localhost/" });
-  Object.defineProperty(win.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: win.document },
-    window: { configurable: true, value: win },
-    navigator: { configurable: true, value: win.navigator },
-    localStorage: { configurable: true, value: win.localStorage },
-    HTMLElement: { configurable: true, value: win.HTMLElement },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ navigatorLanguage: "en-US", windowGlobals: ["HTMLElement"], saveGlobals: ["fetch"], createHost: true });
+  win = dom.window;
+  host = dom.host;
   for (const name of ["confirm", "alert", "prompt"] as const) {
     const trap = () => { touched.push(name); throw new Error(`${name}() must not be reached`); };
-    Object.defineProperty(globalThis, name, { configurable: true, value: trap });
+    dom.setGlobal(name, trap);
     Object.defineProperty(win, name, { configurable: true, value: trap });
   }
-
-  host = win.document.createElement("div") as unknown as HTMLElement;
-  win.document.body.appendChild(host as never);
 });
 
-afterEach(() => {
-  if (root) act(() => root!.unmount());
-  root = null;
-  Object.defineProperty(globalThis, "fetch", { configurable: true, value: originalFetch });
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previous[key] });
+afterEach(async () => {
+  try {
+    await dom.teardown(root);
+  } finally {
+    root = null;
   }
   expect(touched).toEqual([]);
 });
@@ -122,7 +107,7 @@ function Harness(props: {
 }
 
 function render(node: React.ReactNode) {
-  root = createRoot(host);
+  root = dom.trackRoot(createRoot(host));
   act(() => root!.render(<LanguageProvider>{node}</LanguageProvider>));
 }
 
@@ -155,6 +140,32 @@ test("a restart from the PAGE-HEAD button refreshes staleness", async () => {
   await clickAndAnswer(head, "accept");
 
   expect(reloads).toBe(1);
+});
+
+test.each([
+  ["SSH could not be verified", { sshAppServer: "unverified" }],
+  ["the SSH server survived a partial stop", {
+    success: false,
+    code: "partially_stopped",
+    requested: [4243],
+    stopped: [4243],
+    surviving: [4242],
+    sshAppServer: "busy",
+    sshAppServerPid: 4242,
+  }],
+] satisfies [string, Partial<CodexRestartResponse>][])("refreshes staleness after local stops when %s", async (_scenario, outcome) => {
+  let reloads = 0;
+  Object.defineProperty(globalThis, "fetch", {
+    configurable: true,
+    value: async () => new Response(JSON.stringify(restartBody(outcome)), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    }),
+  });
+  render(<Harness initialState="stale" onReload={() => { reloads += 1; }} />);
+  await clickAndAnswer(host.querySelector('[data-testid="head"]') as HTMLButtonElement, "accept");
+  expect(reloads).toBe(1);
+  expect(reports[0]?.tone).toBe("warn");
 });
 
 test("a restart from the BANNER button refreshes staleness through the same path", async () => {

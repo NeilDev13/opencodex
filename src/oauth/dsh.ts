@@ -1,15 +1,5 @@
-/**
- * DeepSeek Harness Account OAuth implementation (Import-first).
- *
- * Imports existing authenticated account from DeepSeek Harness Desktop
- * (`$DSH_HOME/.credentials.yaml`, default `~/.dsh/.credentials.yaml`).
- *
- * Invariant: The DSH credential store is strictly READ-ONLY to OpenCodeX.
- * OpenCodeX NEVER mutates, overwrites, deletes, or changes permissions of `~/.dsh/.credentials.yaml`.
- */
-
 import type { OAuthController, OAuthCredentials } from "./types";
-import { readBoundedResponseBody } from "../lib/bounded-body";
+import { readBoundedResponseBytes } from "../lib/bounded-body";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
@@ -44,6 +34,43 @@ export interface DshValidatedAccountIdentity {
   email?: string;
   name?: string;
   error?: string;
+  /** HTTP status of a success answer that carried no profile (PROFILE_ENDPOINT_UNAVAILABLE only). */
+  status?: number;
+  emptyBody?: boolean;
+}
+
+const GENERIC_OAUTH_FAILURE = "OAuth authentication failed. Check the OpenCodex account status and retry.";
+
+/**
+ * Fixed, account-free text for a profile request the platform answered without a profile (#9372).
+ * Only an integer HTTP status is interpolated; headers and body never reach the sentence.
+ */
+export function dshProfileUnavailableMessage(status: unknown, emptyBody: unknown): string {
+  if (typeof status !== "number" || !Number.isInteger(status) || status < 100 || status > 599) return GENERIC_OAUTH_FAILURE;
+  const answer = emptyBody === true ? `HTTP ${status} with an empty body` : `HTTP ${status}`;
+  return `DeepSeek's account platform returned no profile for the DeepSeek Harness sign-in (${answer}), `
+    + "so OpenCodex could not verify the account. The grant was not rejected; retry later.";
+}
+
+/**
+ * The profile endpoint answered with a success status but no profile, as an edge/CDN error page does.
+ * The grant was not rejected, so this must not read as an invalid or expired sign-in.
+ */
+export class DshProfileUnavailableError extends Error {
+  constructor(readonly status: number, readonly emptyBody: boolean) {
+    super(dshProfileUnavailableMessage(status, emptyBody));
+    this.name = "DshProfileUnavailableError";
+  }
+}
+
+/** Rebuilt from the status alone, so even a mutated Error.message cannot leak. */
+export function publicDshLoginErrorMessage(error: unknown): string | undefined {
+  return error instanceof DshProfileUnavailableError ? dshProfileUnavailableMessage(error.status, error.emptyBody) : undefined;
+}
+
+/** A success answer without a profile; the grant was not rejected (#9372). */
+function profileUnavailable(status: number, emptyBody: boolean): DshValidatedAccountIdentity {
+  return { valid: false, error: "PROFILE_ENDPOINT_UNAVAILABLE", status, emptyBody };
 }
 
 export function resolveDshCredentialsPath(): string {
@@ -124,25 +151,29 @@ export async function validateDshAccountToken(
       } catch {
         // Best-effort cancellation only.
       }
-      return { valid: false, error: "PROFILE_VALIDATION_FAILED" };
+      return response.status === 200 ? { valid: false, error: "PROFILE_VALIDATION_FAILED" } : profileUnavailable(response.status, false);
     }
 
-    // Missing or understated Content-Length still meets the cap on the decoded
-    // stream itself: once an over-limit byte is observed the retained buffer is
-    // discarded and cancellation is requested on the body. Malformed UTF-8 fails
-    // closed so a replacement character can never alter the authoritative ID.
-    const bounded = await readBoundedResponseBody(response, {
-      signal: combinedSignal,
-      maxBytes: DSH_PROFILE_MAX_BYTES,
-      totalTimeoutMs: DSH_PROFILE_FETCH_TIMEOUT_MS,
-      inactivityTimeoutMs: DSH_PROFILE_FETCH_TIMEOUT_MS,
-      fatalUtf8: true,
-    });
-    if (bounded.oversized || bounded.truncated || !bounded.displaySafe) {
-      return { valid: false, error: "PROFILE_VALIDATION_FAILED" };
+    let bytes: Uint8Array | undefined;
+    try {
+      const read = await readBoundedResponseBytes(response, {
+        signal: combinedSignal,
+        maxBytes: DSH_PROFILE_MAX_BYTES,
+        inactivityTimeoutMs: DSH_PROFILE_FETCH_TIMEOUT_MS,
+      });
+      if (!read.oversized) bytes = read.bytes;
+    } catch (error) {
+      if (signal?.aborted) throw error;
     }
+    // A success status other than 200, or a 200 with zero raw bytes, is an answer without a
+    // profile (an edge error page such as an empty CloudFront 202), not a rejected grant, even
+    // when its body cannot be read. Such a body is never parsed as an identity.
+    const emptyBody = bytes?.byteLength === 0;
+    if (response.status !== 200 || emptyBody) return profileUnavailable(response.status, emptyBody);
+    if (!bytes) return { valid: false, error: "PROFILE_VALIDATION_FAILED" };
 
-    const body = JSON.parse(bounded.text) as {
+    // Malformed UTF-8 fails closed so a replacement character can never alter the authoritative ID.
+    const body = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)) as {
       code?: number;
       data?: {
         biz_code?: number;
@@ -174,7 +205,6 @@ export async function validateDshAccountToken(
     };
   } catch {
     if (signal?.aborted) throw signal.reason ?? new DOMException("DSH login aborted", "AbortError");
-    // Parser and transport errors may contain profile data or credential-file contents.
     return { valid: false, error: "PROFILE_VALIDATION_FAILED" };
   }
 }
@@ -183,10 +213,6 @@ export interface DshLoginOptions {
   forceLogin?: boolean;
 }
 
-/**
- * Explicit user login action for DSH Account.
- * Reuses the existing DSH local credential after live authoritative validation.
- */
 export async function loginDshAccount(
   ctrl: OAuthController,
   _opts: DshLoginOptions = {},
@@ -204,6 +230,9 @@ export async function loginDshAccount(
   }
 
   const validation = await validateDshAccountToken(detection.token, ctrl.signal);
+  if (validation.error === "PROFILE_ENDPOINT_UNAVAILABLE" && validation.status !== undefined) {
+    throw new DshProfileUnavailableError(validation.status, validation.emptyBody === true);
+  }
   if (!validation.valid || !validation.accountId) {
     throw new Error(
       `DeepSeek Harness account token in ~/.dsh/.credentials.yaml is invalid or expired (${validation.error ?? "unknown"}). ` +
@@ -221,14 +250,7 @@ export async function loginDshAccount(
   };
 }
 
-/**
- * Token refresh for DSH Account.
- * DSH accounts use long-lived session grant tokens without an automatic rotation endpoint.
- * In accordance with the explicit-import contract, background or automatic refresh MUST NOT
- * automatically re-read or adopt new credentials from ~/.dsh/.credentials.yaml.
- * If the grant is rejected or expires, this throws a terminal error so the account transitions
- * to needsReauth, requiring explicit user re-import.
- */
+/** Token refresh for DSH Account. */
 export async function refreshDshAccountToken(
   _refreshToken: string,
   _signal?: AbortSignal,

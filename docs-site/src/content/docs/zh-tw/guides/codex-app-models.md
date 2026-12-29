@@ -88,7 +88,7 @@ GPT-5.6，以便提供每個模型真實的身份和後設資料，而不是套�
 
 | 路由 | 選擇器 id 與目錄後設資料 |
 | --- | --- |
-| Codex 登入（停用帳號限定列） | 裸原生 id，例如 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`；透過 `codexAccountMode` 選擇 Pool 或 Direct。GPT-5.6 列使用 922,000 token 的目錄視窗。 `gpt-6.1-terra`：預設上下文 500,000 / 長上下文 872,000。 |
+| Codex 登入（停用帳號限定列） | 裸原生 id，例如 `gpt-5.6-sol`、`gpt-5.6-terra`、`gpt-5.6-luna`；透過 `codexAccountMode` 選擇 Pool 或 Direct。GPT-5.6 列使用預設 272,000 / 長上下文 872,000 token 的目錄視窗。 `gpt-6.1-terra`：預設上下文 500,000 / 長上下文 872,000。 |
 | Codex 登入（啟用帳號限定列且有合格選擇器） | 每個合格選擇器與受支援的原生模型各有一列 `<selector>/<native-openai-model>`；每列只使用其對應帳號，且裸原生列會從選擇器中隱藏。原生後設資料與 context 視窗保持不變。 |
 | OpenAI（API key） | 帶命名空間的模型包括 `gpt-5.5`、`gpt-5.6`、Sol/Terra/Luna、`*-pro` 虛擬 id 與 Daybreak 別名（上下文 1,050,000；最大輸入 922,000）。`openai-apikey/gpt-6.1-terra` 的上下文為 1,050,000，最大輸出為 128,000。 |
 | OpenRouter | `openrouter/openai/gpt-5.6-sol`、`openrouter/openai/gpt-5.6-terra`、`openrouter/openai/gpt-5.6-luna`（922,000） |
@@ -155,8 +155,8 @@ DeepSeek 與 Volcengine Ark 歸類為 `false`），而未分類的自訂 gateway
 
 ## 子代理選擇
 
-Codex 會按 `priority` 升序排列選擇器中可見的目錄條目，並將前五個顯示為 `spawn_agent` 模型
-override。儀表板的 Subagents 頁面可以選擇並儲存最多五個裸原生 id 或路由的 `provider/model`
+Codex 會按 `priority` 升序排列選擇器中可見的目錄條目，並將前 16 個顯示為 `spawn_agent` 模型
+override。儀表板的 Subagents 頁面可以選擇並儲存最多 16 個裸原生 id 或路由的 `provider/model`
 id。手動設定的 `subagentModels` 也接受帳號限定的 `<selector>/<native-openai-model>` id。儲存列表時，儀表板會保留這些已儲存的精確 id，包括目前目錄中已無法使用的模型。opencodex 會按所選順序
 賦予較低的目錄 priority；啟用帳號限定選擇器列時，裸原生選擇會展開為選擇器限定群組。其他模型
 仍可透過精確 id 直接呼叫。

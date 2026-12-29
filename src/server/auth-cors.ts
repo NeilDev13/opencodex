@@ -2,10 +2,13 @@ import { oauthSubscriptionMaker } from "../combos/suggestion-channel";
 import { isCanonicalOpenAiForwardProvider } from "../providers/openai-forward-destination";
 import { transientRetryOn5xxPolicyConfigError } from "../config/load-degrade";
 import { providerRelativeSendPathConfigError } from "../config/provider-relative-send-path";
+import { isConcreteCodexDaybreakModelId } from "../providers/model-discovery-limits";
 import { contextTierRecordConfigError, modelCapabilitiesConfigError, providerInputModalitiesConfigError } from "../config/provider-validation";
+import { githubCopilotHostConfigError } from "../oauth/github-copilot-host";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { matchLeaseKey, type LeaseAdmissionKey } from "../lib/link-lease-keys";
 import { initialModelSelection } from "../providers/initial-model-selection";
-import { extractAccountId } from "../oauth/chatgpt";
+import { explicitChatGptAccountId } from "../oauth/chatgpt";
 import { formatErrorResponse } from "../bridge";
 import {
   codexAutoStartEnabled,
@@ -18,6 +21,12 @@ import {
   retryOnResetPolicyConfigError,
   sanitizeModelCostsForDisplay,
 } from "../config";
+import {
+  providerModelPriceReferencesConfigError,
+  sanitizeModelPriceReferencesForDisplay,
+} from "../config/schema/leaf-validators";
+import { priceMultiplierConfigError } from "../config/schema/leaf-validators";
+import { apiKeyStatus } from "./api-key-budgets/policy";
 import {
   apiKeyTransportConfigError,
   projectContextConfigError,
@@ -40,12 +49,13 @@ import {
 } from "../config/provider-validation";
 import { providerDestinationConfigError } from "../lib/destination-policy";
 import { gcpCredentialMarkerAccount, vertexAdcCredentialVerified, vertexConfiguredCredentialKind } from "../lib/gcp-adc";
+import { isPassiveRead } from "../lib/passive-read";
 import { selectVertexDiscoveryCredential } from "../providers/google-vertex-model-discovery";
 import { providerEgressConfigError } from "../lib/provider-egress";
 import { providerTlsProfileConfigError } from "../lib/provider-tls-profile";
 import { redactSecretString } from "../lib/redact";
 import { DECLARABLE_HOSTED_TOOL_TYPES } from "../responses/hosted-tool-policy";
-import { effectiveGoogleMode, getProviderRegistryEntry, providerCodexAccountMode, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../providers/registry";
+import { providerCapabilityError, effectiveGoogleMode, getProviderRegistryEntry, providerCodexAccountMode, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../providers/registry";
 import { providerConfigSeed } from "../providers/derive";
 import { anthropicOAuthInstanceConfigError } from "../config/schema/anthropic-account-pool";
 import { accountAutoPausePolicySchema } from "../config/schema/account-auto-pause";
@@ -85,7 +95,6 @@ export function markDashboardProxyPeer(req: Request, address: string | undefined
   if (normalized) dashboardProxyPeers.set(req, normalized);
 }
 
-/** One forwarded value: undefined when absent, null when empty or a multi-hop list. */
 function singleForwardedValue(req: Request, name: string): string | null | undefined {
   const value = req.headers.get(name);
   if (value === null) return undefined;
@@ -337,7 +346,7 @@ export function corsHeaders(req?: Request, config?: RequestPolicyView): Record<s
 
 export function managementCorsHeaders(req?: Request, config?: OcxConfig): Record<string, string> {
   const headers = corsHeaders();
-  headers["Access-Control-Allow-Headers"] = `${STATIC_ALLOWED_REQUEST_HEADERS}, X-OpenCodex-GUI-Origin, X-OpenCodex-CSRF-Token`;
+  headers["Access-Control-Allow-Headers"] = `${STATIC_ALLOWED_REQUEST_HEADERS}, X-OpenCodex-GUI-Origin, X-OpenCodex-CSRF-Token, X-OpenCodex-Expected-Build`;
   const origin = req?.headers.get("Origin");
   if (origin && req && config && isAllowedManagementOrigin(req, config)) {
     headers["Access-Control-Allow-Origin"] = origin;
@@ -419,6 +428,8 @@ export function isApiAuthRequired(config: Pick<OcxConfig, "hostname">): boolean 
  */
 export interface LinkIngressPolicy {
   allowedKeyIds: ReadonlySet<string>;
+  /** Ephemeral lease keys (link.ephemeral/1): not config keys, admitted on this ingress alone, by fingerprint. */
+  leaseKeys?: readonly LeaseAdmissionKey[];
 }
 
 export type RequestPolicyView = Pick<OcxConfig, "hostname" | "corsAllowOrigins" | "apiKeys"> & {
@@ -427,7 +438,15 @@ export type RequestPolicyView = Pick<OcxConfig, "hostname" | "corsAllowOrigins" 
 
 export type DataPlaneAdmissionOptions = {
   linkIngress?: ReadonlySet<string>;
+  /** Link ingress only: the admissible ephemeral lease keys. */
+  linkLeases?: readonly LeaseAdmissionKey[];
 };
+
+export function linkAdmissionOptions(config: RequestPolicyView): DataPlaneAdmissionOptions {
+  return config.linkIngress
+    ? { linkIngress: config.linkIngress.allowedKeyIds, ...(config.linkIngress.leaseKeys ? { linkLeases: config.linkIngress.leaseKeys } : {}) }
+    : { linkIngress: undefined };
+}
 
 /** Derive the per-request policy view for a listener. Cheap enough to build per request. */
 export function requestPolicyView(
@@ -470,14 +489,7 @@ function secretEquals(actual: string, expected: string | undefined): boolean {
  * point at, and a sentinel string in the id would collide with a hand-edited
  * entry that happens to be named `loopback`.
  */
-/**
- * HOW an admission credential was presented.
- *
- * The credential IDENTITY (which key matched) and its PRESENTATION (which header carried it)
- * are different facts, and #1686 needs both: a proxy secret arriving as a bearer on the
- * Responses transport is admissible, but only if the upstream credential is then guaranteed to
- * be substituted. Collapsing the two is what made that flow unexpressible.
- */
+/** HOW an admission credential was presented. */
 export type DataPlaneAdmissionSource = "loopback" | "dedicated" | "bearer" | "x-api-key";
 
 /**
@@ -528,6 +540,7 @@ export function resolveDataPlaneAdmissionSecret(
   }
   for (const k of config.apiKeys ?? []) {
     if (options.linkIngress && !options.linkIngress.has(k.id)) continue;
+    if (apiKeyStatus(k) !== "active") continue;
     if (secretEquals(actual, k.key)) {
       return { kind: "configured", keyId: k.id, source, contextPrincipalId: mintContextPrincipal("configured", k.id, actual) };
     }
@@ -535,6 +548,12 @@ export function resolveDataPlaneAdmissionSecret(
     if (pending && Date.parse(pending.expiresAt) > Date.now() && secretEquals(actual, pending.key)) {
       return { kind: "configured", keyId: k.id, source, contextPrincipalId: mintContextPrincipal("configured", k.id, pending.key) };
     }
+  }
+  // An ephemeral lease key (link.ephemeral/1) is no config key: the Home holds only its fingerprint, and only the link
+  // ingress admits it. Every other ingress, a key listing and a client's injected key never see it.
+  if (options.linkIngress && options.linkLeases) {
+    const keyId = matchLeaseKey(actual, options.linkLeases);
+    if (keyId !== null) return { kind: "configured", keyId, source, contextPrincipalId: mintContextPrincipal("configured", keyId, actual) };
   }
   return null;
 }
@@ -554,6 +573,11 @@ function canonicalHubManagementOrigin(value: unknown): string | null {
 /** The principal an authenticated admission belongs to, or undefined for loopback. */
 export function contextPrincipalIdOf(admission: DataPlaneAdmission | undefined): string | undefined {
   return admission && "contextPrincipalId" in admission ? admission.contextPrincipalId : undefined;
+}
+
+export function isAdmissionCurrent(admission: DataPlaneAdmission | undefined, config: Pick<OcxConfig, "apiKeys">): boolean {
+  if (admission?.kind !== "configured") return true;
+  return isContextPrincipalCurrent(admission.contextPrincipalId, config);
 }
 
 /**
@@ -642,9 +666,16 @@ export function resolveDurableReplayPrincipal(
     .digest("hex");
 }
 
-/** Whether `token` is a data-plane admission secret. */
 export function isDataPlaneAdmissionSecret(token: string, config: OcxConfig): boolean {
   return resolveDataPlaneAdmissionSecret(token, config) !== null;
+}
+
+/** Recognition must not lapse with admission. */
+export function isConfiguredDataPlaneSecret(token: string, config: Pick<OcxConfig, "apiKeys">): boolean {
+  const actual = token.trim();
+  if (!actual) return false;
+  if (secretEquals(actual, configuredApiAuthToken(config))) return true;
+  return (config.apiKeys ?? []).some(k => secretEquals(actual, k.key) || secretEquals(actual, k.pendingRotation?.key));
 }
 
 /**
@@ -654,18 +685,19 @@ export function isDataPlaneAdmissionSecret(token: string, config: OcxConfig): bo
  * configured entry to name, and folding them into the id as sentinel strings
  * would collide with a hand-edited entry that happens to be called `loopback` —
  * ids are only validated as non-empty strings.
- *
- * Every admitted data-plane path builds its log context here, so this is also where the request's
- * caller is recorded for turn-state handle binding (src/server/turn-state-handles.ts).
  */
-export function admissionFields(admission: DataPlaneAdmission): {
+export function admissionLogFields(admission: DataPlaneAdmission): {
   admissionKind: DataPlaneAdmission["kind"];
   apiKeyId?: string;
 } {
-  noteTurnStateCaller(admission);
   return admission.kind === "configured"
     ? { admissionKind: "configured", apiKeyId: admission.keyId }
     : { admissionKind: admission.kind };
+}
+
+export function admissionFields(admission: DataPlaneAdmission): ReturnType<typeof admissionLogFields> {
+  noteTurnStateCaller(admission);
+  return admissionLogFields(admission);
 }
 
 export type ApiAuthDisposition = "required" | "accepted" | "rejected";
@@ -677,16 +709,8 @@ export interface ApiAuthMatrixRow {
   xApiKey: ApiAuthDisposition;
 }
 
-/**
- * Which headers each data-plane endpoint actually accepts, shipped to the GUI so
- * it stops describing the rule from memory. The dashboard has been telling users
- * that Chat Completions takes `Authorization: Bearer`, which this file has never
- * allowed — that route uses the dedicated-header-only wrapper because
- * `Authorization` there may belong to Codex Direct passthrough.
- *
- * It lives next to the wrappers it describes, and a test drives real requests
- * against every cell rather than reading the table back to itself.
- */
+// Which headers each data-plane endpoint actually accepts, shipped to the GUI so it stops describing
+// the rule from memory.
 export const AUTH_MATRIX: readonly ApiAuthMatrixRow[] = [
   { endpoint: "/v1/audio/transcriptions", bearer: "accepted", dedicated: "accepted", xApiKey: "accepted" },
   { endpoint: "/v1/live", bearer: "accepted", dedicated: "accepted", xApiKey: "accepted" },
@@ -697,6 +721,7 @@ export const AUTH_MATRIX: readonly ApiAuthMatrixRow[] = [
   // passthrough, so the two bearer domains still never mix. `x-api-key` is still rejected.
   { endpoint: "/v1/responses", bearer: "accepted", dedicated: "accepted", xApiKey: "rejected" },
   { endpoint: "/v1/chat/completions", bearer: "accepted", dedicated: "accepted", xApiKey: "rejected" },
+  { endpoint: "/v1/embeddings", bearer: "accepted", dedicated: "accepted", xApiKey: "rejected" },
   { endpoint: "/v1/messages", bearer: "accepted", dedicated: "accepted", xApiKey: "accepted" },
   { endpoint: "/v1/models", bearer: "accepted", dedicated: "accepted", xApiKey: "accepted" },
   // #809: least-privilege catalog read for remote Codex clients. Same admission set as
@@ -710,11 +735,14 @@ export const AUTH_MATRIX: readonly ApiAuthMatrixRow[] = [
   { endpoint: "/v1/hub-state", bearer: "accepted", dedicated: "accepted", xApiKey: "accepted" },
   // Usage additionally requires a configured key identity; unscoped environment keys are refused.
   { endpoint: "/v1/usage", bearer: "rejected", dedicated: "accepted", xApiKey: "rejected" },
+  // #9414: the caller's own upstream Codex account key; the same configured-key-only admission as usage.
+  { endpoint: "/v1/upstream-account", bearer: "rejected", dedicated: "accepted", xApiKey: "rejected" },
   // Usage windows require a configured, single-provider key with full model scope.
   { endpoint: "/v1/usage/windows", bearer: "accepted", dedicated: "accepted", xApiKey: "rejected" },
+  // The presenting key's own policy and budget state; requires a configured key identity.
+  { endpoint: "/v1/key/info", bearer: "accepted", dedicated: "accepted", xApiKey: "rejected" },
 ];
 
-/** Whether `token` is the environment-provided management secret. */
 export function isManagementAdmissionSecret(token: string): boolean {
   const actual = token.trim();
   return !!actual && secretEquals(actual, configuredAdminAuthToken());
@@ -725,7 +753,7 @@ export function isProxyAdmissionSecret(token: string, config: OcxConfig): boolea
   const actual = token.trim();
   if (!actual) return false;
   if (/^ocx_(?:data|admin|session)_/.test(actual) || /^ocx_[0-9a-f]{40}$/.test(actual)) return true;
-  return isDataPlaneAdmissionSecret(actual, config) || isManagementAdmissionSecret(actual);
+  return isConfiguredDataPlaneSecret(actual, config) || isManagementAdmissionSecret(actual);
 }
 
 export class ForwardAdmissionCredentialError extends Error {
@@ -740,11 +768,10 @@ export function validateForwardAdmissionCredential(headers: Headers, config: Ocx
   if (bearer && isProxyAdmissionSecret(bearer, config)) throw new ForwardAdmissionCredentialError();
 }
 
-/** Whether Authorization carries a caller-owned native Codex credential safe to forward. */
 export function hasForwardableCodexBearer(headers: Headers, config: OcxConfig): boolean {
   const bearer = authorizationCredential(headers);
   const accountId = headers.get("chatgpt-account-id")?.trim()
-    || (bearer ? extractAccountId(undefined, bearer) : undefined);
+    || (bearer ? explicitChatGptAccountId(bearer) : undefined);
   return !!bearer && !!accountId && !isProxyAdmissionSecret(bearer, config);
 }
 
@@ -756,12 +783,12 @@ export function resolveApiAuth(req: Request, config: RequestPolicyView): DataPla
   // A loopback bind never reads a token at all, so there is no key to name.
   if (!isApiAuthRequired(config)) return { kind: "loopback", source: "loopback" };
   const dedicated = req.headers.get("x-opencodex-api-key")?.trim();
-  if (dedicated) return resolveDataPlaneAdmissionSecret(dedicated, config, "dedicated", { linkIngress: config.linkIngress?.allowedKeyIds });
+  if (dedicated) return resolveDataPlaneAdmissionSecret(dedicated, config, "dedicated", linkAdmissionOptions(config));
   const bearer = authorizationCredential(req.headers);
-  if (bearer) return resolveDataPlaneAdmissionSecret(bearer, config, "bearer", { linkIngress: config.linkIngress?.allowedKeyIds });
+  if (bearer) return resolveDataPlaneAdmissionSecret(bearer, config, "bearer", linkAdmissionOptions(config));
   // Anthropic-SDK clients (Claude Code with ANTHROPIC_API_KEY) authenticate via x-api-key.
   const apiKey = req.headers.get("x-api-key")?.trim();
-  if (apiKey) return resolveDataPlaneAdmissionSecret(apiKey, config, "x-api-key", { linkIngress: config.linkIngress?.allowedKeyIds });
+  if (apiKey) return resolveDataPlaneAdmissionSecret(apiKey, config, "x-api-key", linkAdmissionOptions(config));
   return null;
 }
 
@@ -783,14 +810,14 @@ export function resolveResponsesApiAuth(req: Request, config: RequestPolicyView)
   if (!isApiAuthRequired(config)) return { kind: "loopback", source: "loopback" };
   // The dedicated header still WINS, because it is unambiguous.
   const dedicated = req.headers.get("x-opencodex-api-key")?.trim();
-  if (dedicated) return resolveDataPlaneAdmissionSecret(dedicated, config, "dedicated", { linkIngress: config.linkIngress?.allowedKeyIds });
+  if (dedicated) return resolveDataPlaneAdmissionSecret(dedicated, config, "dedicated", linkAdmissionOptions(config));
   // #1686: a bearer may also be one of OUR admission secrets. Rejecting it outright meant a
   // Codex client configured with `env_key` could not reach Direct at all. Admitting it is only
   // safe because the upstream credential is then SUBSTITUTED rather than forwarded -- see
   // materializeCodexUpstreamAuth. A bearer that is NOT our secret stays unadmitted here and
   // remains Codex Direct passthrough, so the two bearer domains still never mix.
   const bearer = authorizationCredential(req.headers);
-  if (bearer) return resolveDataPlaneAdmissionSecret(bearer, config, "bearer", { linkIngress: config.linkIngress?.allowedKeyIds });
+  if (bearer) return resolveDataPlaneAdmissionSecret(bearer, config, "bearer", linkAdmissionOptions(config));
   // `x-api-key` is deliberately NOT accepted on this transport.
   return null;
 }
@@ -805,7 +832,7 @@ export function requireResponsesApiAuth(req: Request, config: RequestPolicyView)
 const FORBIDDEN_PROVIDER_RUNTIME_FIELDS = [
   "virtualModels", "codexAuthContext", "selectedForwardHeaders",
   "sidecarOutcomeRecorder", "_codexAccountOverride", "_codexAccountRequired",
-  "_apiKeyAttempt",
+  "_apiKeyAttempt", "supportsCodexDaybreakModelSelection",
 ] as const;
 
 function sameCanonicalProviderSeed(actual: Record<string, unknown>, expected: OcxProviderConfig): boolean {
@@ -836,14 +863,7 @@ function positiveWindowValue(value: unknown): boolean {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-/**
- * Shape-check the two context overlays before the canonical seed comparison drops them.
- *
- * `null` means "clear this" and is normalized by the PATCH field mask, but this validator
- * also runs for POST and reload, where a whole provider object lands on disk verbatim. A
- * `null` surviving there would be a value no reader expects, so full objects must carry a
- * real number or omit the field.
- */
+/** Shape-check the two context overlays before the canonical seed comparison drops them. */
 function nativeContextOverlayError(raw: Record<string, unknown>): string | null {
   if (Object.hasOwn(raw, "contextWindow") && !positiveWindowValue(raw.contextWindow)) {
     return "provider openai contextWindow must be a positive safe integer";
@@ -876,12 +896,22 @@ export function providerManagementConfigError(
   if (typeof name !== "string" || !provider || typeof provider !== "object" || Array.isArray(provider)) {
     return "provider must be a plain object";
   }
+  const unsupported = providerCapabilityError(name, provider as OcxProviderConfig);
+  if (unsupported) return unsupported.message;
   const raw = provider as Record<string, unknown>;
+  if (Object.hasOwn(raw, "codexDaybreakModel") && (name !== "openai" || !isConcreteCodexDaybreakModelId(raw.codexDaybreakModel))) {
+    return "codexDaybreakModel requires a concrete GPT model ID on the canonical openai provider";
+  }
   if (raw.accountAutoPause !== undefined && !accountAutoPausePolicySchema.safeParse(raw.accountAutoPause).success) {
     return "accountAutoPause must be an object with optional boolean enabled and integer consecutiveFailures (1-100)";
   }
   const contextTiersError = contextTierRecordConfigError(raw.modelContextTiers);
   if (contextTiersError) return contextTiersError;
+  const githubCopilotHostError = githubCopilotHostConfigError(raw.githubCopilotHost);
+  if (githubCopilotHostError) return `provider ${JSON.stringify(redactSecretString(name))} ${githubCopilotHostError}`;
+  if (raw.githubCopilotHost !== undefined && name !== "github-copilot") {
+    return `provider ${JSON.stringify(redactSecretString(name))} githubCopilotHost is valid only for provider github-copilot`;
+  }
   const capabilitiesError = providerInputModalitiesConfigError(raw.inputModalities) ?? modelCapabilitiesConfigError(raw.modelCapabilities);
   if (capabilitiesError) return capabilitiesError;
   const pinsError = providerReasoningPinsConfigError(raw);
@@ -931,9 +961,12 @@ export function providerManagementConfigError(
     delete canonicalCandidate.responsesSnapshotRepair;
     // Explicit history-loss opt-in changes request content, never auth or transport identity.
     delete canonicalCandidate.projectResponsesLiteHostedSearchHistory;
+    delete canonicalCandidate.upstreamWebsocketCooldown;
     // modelCosts is a user-owned display overlay, not part of the canonical
     // forward seed; it is validated separately below (providerModelCostsConfigError).
     delete canonicalCandidate.modelCosts;
+    delete canonicalCandidate.modelPriceReferences;
+    delete canonicalCandidate.priceMultiplier;
     // requestPacing is a user-owned transport overlay, not part of the canonical seed.
     delete canonicalCandidate.requestPacing;
     // retryOnReset is the same kind of overlay: it tunes how this provider's own Responses
@@ -941,7 +974,7 @@ export function providerManagementConfigError(
     // (retryOnResetPolicyConfigError).
     delete canonicalCandidate.retryOnReset;
     delete canonicalCandidate.transientRetryOn5xx;
-    // Validated account eligibility policy is independent of the canonical transport.
+    delete canonicalCandidate.codexDaybreakModel;
     delete canonicalCandidate.accountAutoPause;
     // Context windows are the same kind of user-owned overlay as requestPacing: the operator
     // narrowing what their own native rows advertise. They can only ever LOWER the measured
@@ -983,9 +1016,6 @@ export function providerManagementConfigError(
   const typed = provider as unknown as OcxProviderConfig;
   const markerError = anthropicOAuthInstanceConfigError({ providers: { [name]: provider } });
   if (markerError) return markerError;
-  // Every write path (POST, PUT, reload, both PATCH passes) funnels through here, so a PATCH
-  // that changes authMode/baseUrl/adapter under a retained tlsProfile is refused before it
-  // persists a row the config schema would later reject as document-fatal.
   const tlsProfileError = providerTlsProfileConfigError(name, typed);
   if (tlsProfileError) return `provider ${JSON.stringify(redactSecretString(name))} ${tlsProfileError}`;
   const baseUrlError = providerBaseUrlConfigError(typed.baseUrl);
@@ -1043,6 +1073,12 @@ export function providerManagementConfigError(
     // it before it reaches the management API response (same rule as retryOn429 above).
     return `provider ${JSON.stringify(redactSecretString(name))} ${modelCostsError}`;
   }
+  const modelPriceReferencesError = providerModelPriceReferencesConfigError(raw.modelPriceReferences);
+  if (modelPriceReferencesError) {
+    return `provider ${JSON.stringify(redactSecretString(name))} ${modelPriceReferencesError}`;
+  }
+  const priceMultiplierError = priceMultiplierConfigError(raw.priceMultiplier);
+  if (priceMultiplierError) return `provider ${JSON.stringify(redactSecretString(name))} ${priceMultiplierError}`;
   const apiKeyTransportError = apiKeyTransportConfigError(typed);
   if (apiKeyTransportError) return `provider ${name} ${apiKeyTransportError}`;
   const projectContextError = projectContextConfigError(typed);
@@ -1085,6 +1121,9 @@ export function providerManagementConfigError(
   if (raw.projectResponsesLiteHostedSearchHistory !== undefined && typeof raw.projectResponsesLiteHostedSearchHistory !== "boolean") {
     return `provider ${name} projectResponsesLiteHostedSearchHistory must be a boolean`;
   }
+  if (raw.upstreamWebsocketCooldown !== undefined && typeof raw.upstreamWebsocketCooldown !== "boolean") {
+    return `provider ${name} upstreamWebsocketCooldown must be a boolean`;
+  }
   if (raw.responsesSnapshotRepair !== undefined && typeof raw.responsesSnapshotRepair !== "boolean") {
     return `provider ${name} responsesSnapshotRepair must be a boolean`;
   }
@@ -1109,6 +1148,8 @@ export function providerManagementConfigError(
   if (jsonSchemaOptOutError) return `provider ${name} ${jsonSchemaOptOutError}`;
   const retainModelsError = nonBlankStringArrayConfigError(raw.retainModels, "retainModels");
   if (retainModelsError) return `provider ${name} ${retainModelsError}`;
+  const embeddingModelsError = nonBlankStringArrayConfigError(raw.embeddingModels, "embeddingModels");
+  if (embeddingModelsError) return `provider ${name} ${embeddingModelsError}`;
   const modelDiscoveryError = providerModelDiscoveryConfigError(raw.modelDiscovery);
   if (modelDiscoveryError) return `provider ${JSON.stringify(redactSecretString(name))} ${modelDiscoveryError}`;
   const toolReasoningOptOutError = nonBlankStringArrayConfigError(
@@ -1202,6 +1243,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   requestPacing: "editor",
   connectTimeoutMs: "editor",
   stallTimeoutSec: "editor",
+  turnTimeoutMs: "editor",
   mcpMaxTools: "editor",
   mcpMaxSchemaBytes: "editor",
   mcpMaxResultBytes: "editor",
@@ -1226,6 +1268,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   projectResponsesLiteHostedSearchHistory: "editor",
   dropResponsesReasoningItems: "editor",
   modelReasoningEffortsAuthoritative: "editor",
+  userReasoningEffortModels: "editor",
   decodesNativeCompactionBlobs: "editor",
   supportsNativeCompactionTrigger: "editor",
   supportsNativeCompactEndpoint: "editor",
@@ -1241,10 +1284,12 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   noProxy: "editor",
   upstreamHttpVersion: "editor",
   upstreamWebsocket: "editor",
+  upstreamWebsocketCooldown: "editor",
   directGeminiWireRenames: "editor",
   googleToolSchemaPolicy: "editor",
   disabled: "editor",
   codexAccountMode: "editor",
+  codexDaybreakModel: "editor",
   apiKey: "redacted",
   apiKeyTransport: "editor",
   apiKeyPool: "redacted",
@@ -1260,21 +1305,26 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   selectedModels: "editor",
   initialModelSelection: "runtime",
   retainModels: "editor",
+  embeddingModels: "editor",
   newModelPolicy: "editor",
   modelPreset: "editor",
   contextWindow: "editor",
   inferContextWindow: "editor",
   modelContextWindows: "editor",
   modelContextTiers: "editor",
+  githubCopilotHost: "editor",
   modelInputModalities: "editor",
   inputModalities: "editor",
   modelCapabilities: "editor",
+  modelCapabilityProbes: "editor",
   modelMaxInputTokens: "runtime",
   modelAutoCompactTokenLimits: "editor",
   defaultMaxOutputTokens: "editor",
   minMaxOutputTokens: "editor",
   modelMaxOutputTokens: "editor",
   modelCosts: "editor",
+  modelPriceReferences: "editor",
+  priceMultiplier: "editor",
   creditPriceUsd: "editor",
   headers: "redacted",
   forwardClientHeaders: "editor",
@@ -1333,6 +1383,7 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   openaiChatEofTolerance: "editor",
   foldDeveloperRoleToSystem: "editor",
   singleLeadingSystemMessage: "editor",
+  omitImageDetail: "editor",
   promptCacheKey: "editor",
   cacheAffinity: "editor",
   chatServiceTier: "editor",
@@ -1354,8 +1405,12 @@ const PROVIDER_CONFIG_FIELD_POLICY = {
   escapeBuiltinToolNames: "editor",
   anthropicEofTolerance: "editor",
   anthropicImageContextRecovery: "editor",
+  anthropicStableImageHistory: "editor",
   forwardAdvisorTool: "editor",
   perMessageEffort: "editor",
+  restrictToLocalInteractive: "editor",
+  quotaPolling: "editor",
+  accountPoolStrategy: "editor",
   noVisionModels: "editor",
   googleMode: "editor",
   project: "editor",
@@ -1426,12 +1481,16 @@ function isPlainDataRecord(value: unknown): value is Record<string, unknown> {
  */
 function providerEditorProviderDTO(name: string, provider: OcxProviderConfig): ProviderEditorProviderDTO {
   const dto = Object.fromEntries(Object.entries(provider)
-    .filter(([field]) => PROVIDER_CONFIG_FIELD_SET.has(field) && !PROVIDER_EDITOR_DENIED_FIELD_SET.has(field))
+    // A block this build cannot read loads as undefined, and an editor sends JSON back, which has no undefined.
+    .filter(([field, value]) => value !== undefined && PROVIDER_CONFIG_FIELD_SET.has(field) && !PROVIDER_EDITOR_DENIED_FIELD_SET.has(field))
     .map(([field, value]) => [field, structuredClone(value)])) as Record<string, unknown>;
   dto.baseUrl = publicProviderBaseUrl(provider.baseUrl);
   const modelCosts = sanitizeModelCostsForDisplay(provider.modelCosts);
   if (modelCosts) dto.modelCosts = modelCosts;
   else delete dto.modelCosts;
+  const modelPriceReferences = sanitizeModelPriceReferencesForDisplay(provider.modelPriceReferences);
+  if (modelPriceReferences) dto.modelPriceReferences = modelPriceReferences;
+  else delete dto.modelPriceReferences;
 
   const registryNote = (providerMatchesRegistryTransport(name, provider)
     ? getProviderRegistryEntry(name)
@@ -1492,6 +1551,9 @@ export function parseProviderEditorConfigDTO(value: unknown): ProviderEditorConf
 /** Public dashboard DTO for config.json: provider entries with secrets stripped and documented fields exposed (including `modelCosts`). */
 export function safeConfigDTO(config: OcxConfig): unknown {
   const editor = providerEditorConfigDTO(config);
+  // A Remote Link Child reads this DTO passively (#9865): it never proves a Home credential, and
+  // the web-search bridge URL loses userinfo and query like every other provider URL.
+  const passive = isPassiveRead();
   const providers: Record<string, Record<string, unknown>> = {};
   for (const [name, provider] of Object.entries(config.providers)) {
     const dto: Record<string, unknown> = {
@@ -1501,6 +1563,9 @@ export function safeConfigDTO(config: OcxConfig): unknown {
       ...(provider.authMode === "oauth" ? { knownSubscriptionOAuth: oauthSubscriptionMaker({ ...provider, name }) !== undefined } : {}),
       ...(provider.authMode === "forward" ? { canonicalOpenAiForward: isCanonicalOpenAiForwardProvider(provider) } : {}),
     };
+    if (passive && isPlainDataRecord(dto.webSearchBridge) && typeof dto.webSearchBridge.endpoint === "string") {
+      dto.webSearchBridge = { ...dto.webSearchBridge, endpoint: publicProviderBaseUrl(dto.webSearchBridge.endpoint) };
+    }
     const registry = getProviderRegistryEntry(name);
     const vertex = (provider.adapter === "google" && effectiveGoogleMode(name, provider) === "vertex")
       || (registry?.adapter === "google" && (provider.googleMode ?? registry.googleMode) === "vertex"
@@ -1508,7 +1573,7 @@ export function safeConfigDTO(config: OcxConfig): unknown {
     if (vertex) {
       const key = provider.apiKey;
       dto.vertexCredentialKind = vertexConfiguredCredentialKind(key);
-      if (dto.vertexCredentialKind === "ambient" || dto.vertexCredentialKind === "marker") {
+      if (!passive && (dto.vertexCredentialKind === "ambient" || dto.vertexCredentialKind === "marker")) {
         // Proof is reported only for the credential inference selects: an ambient row with
         // GOOGLE_CLOUD_API_KEY set sends that key, so an ADC token says nothing about it.
         try {

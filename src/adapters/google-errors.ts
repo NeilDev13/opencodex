@@ -1,5 +1,6 @@
 import { parseUpstreamJsonPayload, safeUpstreamErrorString, sanitizeUpstreamErrorText } from "./upstream-http-error";
 import { isLocationUnsupportedMessage } from "../lib/errors";
+import { isConcurrentRequestLimit } from "../routing/concurrent-limit";
 import { googleErrorDetails, isAntigravityTosViolationBody } from "./google-error-details";
 
 export const ANTIGRAVITY_VALIDATION_REQUIRED_PREFIX = "Antigravity account validation required (VALIDATION_REQUIRED)";
@@ -9,9 +10,7 @@ export const ANTIGRAVITY_ACCESS_DENIED_PREFIX = "Antigravity access denied";
 export const ANTIGRAVITY_AUTH_FAILED_PREFIX = "Antigravity authentication failed";
 /**
  * Written right after a normalized prefix only when the response carried Google's structured
- * `error.status: "PERMISSION_DENIED"`. Message wording alone never produces it, so a reader of the
- * normalized string can tell a refusal Google attributed to the account from a proxy page or an
- * enum-less envelope that merely says "expired".
+ * `error.status: "PERMISSION_DENIED"`.
  */
 export const GOOGLE_PERMISSION_DENIED_SUFFIX = " (PERMISSION_DENIED)";
 /** Emitted only for a body `isAntigravityTosViolationBody` accepts; dispatch trusts nothing else. */
@@ -74,27 +73,22 @@ const GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS = [
   // Upstream writes the header name both ways in prose ("retry-after: 60"); matching only the
   // spaced spelling let a transient 429 fall through to the exhaustion needles below.
   "retry-after",
-  "concurrent request limit",
 ];
 
 /** Whether the text names a transient rate limit rather than hard quota exhaustion. */
 export function isGoogleTransientRateLimitText(text: string): boolean {
   const lower = text.toLowerCase();
-  return GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS.some(needle => lower.includes(needle));
+  return GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS.some(needle => lower.includes(needle))
+    || isConcurrentRequestLimit(429, text);
 }
 
 export function isGoogleQuotaExhaustedText(text: string): boolean {
   const lower = text.toLowerCase();
-  if (GOOGLE_TRANSIENT_RATE_LIMIT_PATTERNS.some(needle => lower.includes(needle))) return false;
+  if (isGoogleTransientRateLimitText(text)) return false;
   return GOOGLE_QUOTA_EXHAUSTED_NEEDLES.some(needle => lower.includes(needle));
 }
 
-/**
- * `ErrorInfo.reason` values that make a 429 a rate/quota signal the retry ladder may wait out.
- * Google writes these into `error.details[]`; Cloud Code Assist answers a genuine capacity 429
- * with `reason: "RATE_LIMIT_EXCEEDED"` and answers a request-shape/policy rejection with no
- * `details` at all.
- */
+/** `ErrorInfo.reason` values that make a 429 a rate/quota signal the retry ladder may wait out. */
 const GOOGLE_RETRYABLE_429_ERROR_REASONS: Record<string, true> = {
   RATE_LIMIT_EXCEEDED: true,
   QUOTA_EXCEEDED: true,
@@ -113,14 +107,7 @@ const GOOGLE_ERROR_INFO_TYPE = "google.rpc.ErrorInfo";
 /** ProtoJSON type of a detail whose `retryDelay` field states when to retry. */
 const GOOGLE_RETRY_INFO_TYPE = "google.rpc.RetryInfo";
 
-/**
- * Whether a detail's declared `@type` admits `expected`.
- *
- * ProtoJSON spells a type either fully qualified (`type.googleapis.com/google.rpc.ErrorInfo`) or as
- * the bare message name; both name the same message, and only the last path segment carries the
- * identity. Suffix matching alone would accept a foreign `type.example.com/relay.google.rpc.ErrorInfo`,
- * so the segment is compared whole. A detail with no `@type` asserts nothing and admits both.
- */
+/** Whether a detail's declared `@type` admits `expected`. */
 function detailTypeMatches(record: Record<string, unknown>, expected: string): boolean {
   if (!Object.hasOwn(record, "@type")) return true;
   const declared = record["@type"];
@@ -129,13 +116,7 @@ function detailTypeMatches(record: Record<string, unknown>, expected: string): b
   return segment === expected;
 }
 
-/**
- * The `error` envelope of a Google error payload, or `undefined` when the text is not JSON.
- *
- * `error` is normally an object, but both the retry-delay extractor and Google's own fixtures
- * accept the array spelling, so every reader here unwraps `error[0]` the same way rather than
- * disagreeing about which payloads count as evidence.
- */
+/** The `error` envelope of a Google error payload, or `undefined` when the text is not JSON. */
 function googleErrorEnvelope(payloadText: string): Record<string, unknown> | undefined {
   const trimmed = payloadText.trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
@@ -168,14 +149,7 @@ function isGoogleRetryDuration(value: unknown): boolean {
   return typeof value === "string" && /^\s*\d+(?:\.\d+)?\s*s\s*$/i.test(value);
 }
 
-/**
- * Whether a detail states a wait, including an explicit `0s`.
- *
- * `extractGoogleRetryAfterSeconds` drops `0s` because it answers "how long should the caller
- * wait", and a zero there is no instruction. For eligibility the question is different: the
- * provider named a wait at all, which says the refusal is a rate signal rather than a verdict on
- * the request's shape. Local backoff still supplies the actual delay.
- */
+/** Whether a detail states a wait, including an explicit `0s`. */
 function hasGoogleRetryDelayDetail(payloadText: string): boolean {
   const details = googleErrorEnvelope(payloadText)?.details;
   if (!Array.isArray(details)) return false;
@@ -189,14 +163,8 @@ function hasGoogleRetryDelayDetail(payloadText: string): boolean {
   return false;
 }
 
-/**
- * The text a message-level needle may match: the decoded `error.message` and enum status for
- * JSON, the whole payload for non-JSON.
- *
- * Reading the raw JSON would let any string inside it authorize a replay — a `BadRequest` field
- * violation whose description quotes "rate limit" is part of a request-shape verdict, not a rate
- * signal, and matching it re-enables exactly the futile replay this gate exists to stop.
- */
+// The text a message-level needle may match: the decoded `error.message` and enum status for JSON, the
+// whole payload for non-JSON.
 function googleMessageText(payloadText: string): string {
   const trimmed = payloadText.trim();
   if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return trimmed;
@@ -207,35 +175,12 @@ function googleMessageText(payloadText: string): string {
     .join(" ");
 }
 
-/**
- * Message wording that is evidence for a replay but must not change quota classification.
- *
- * Google's documented 429 for pay-as-you-go capacity is "Resource exhausted. Please try again
- * later." — no header, no details, no rate-limit wording. Treating it as a general transient
- * pattern would also veto hard-quota classification for every body that says it, so it is scoped
- * to the evidence predicate instead.
- */
+/** Message wording that is evidence for a replay but must not change quota classification. */
 const GOOGLE_RETRYABLE_429_MESSAGE_NEEDLES = [
   "try again later",
 ];
 
-/**
- * Whether a 429 says anything a replay can act on.
- *
- * The ladder replays a byte-identical body after 250 ms, doubling to 2 s. That is a sensible
- * probe for a burst limit that clears, and meaningless for a refusal Google already made on the
- * request's shape: the same bytes are refused again. Only evidence in the response separates
- * the two. When there is no validated Retry-After, check for a typed delay detail, a
- * transient rate-limit phrase, or a structured `ErrorInfo.reason` before replaying.
- *
- * Observed Cloud Code Assist shapes behind this split (same account, minutes apart):
- * - capacity: `RESOURCE_EXHAUSTED` / "You have exhausted your capacity on this model. Resets in
- *   0s." with `details[].reason: "RATE_LIMIT_EXCEEDED"` — already hard-quota classified, and
- *   evidence-bearing if it ever is not;
- * - request-shape rejection: `RESOURCE_EXHAUSTED` / "Resource has been exhausted (e.g. check
- *   quota)." with no `details`, no `Retry-After` — replayed three times per turn, refused three
- *   times per turn.
- */
+/** Whether a 429 says anything a replay can act on. */
 export function hasGoogle429BodyRetryEvidence(payloadText: string): boolean {
   if (hasGoogleRetryDelayDetail(payloadText)) return true;
   const messageText = googleMessageText(payloadText).toLowerCase();
@@ -253,7 +198,8 @@ function classifyGoogle(label: string, status: number | undefined, enumStatus: s
   const lower = `${enumStatus ?? ""} ${text}`.toLowerCase();
   const quotaExhausted = isGoogleQuotaExhaustedText(lower);
   if ((!enumStatus || enumStatus === "RESOURCE_EXHAUSTED") && quotaExhausted) return `${label} quota exhausted`;
-  if (status === 429 || enumStatus === "RESOURCE_EXHAUSTED" || lower.includes("rate limit")) {
+  if (status === 429 || enumStatus === "RESOURCE_EXHAUSTED" || lower.includes("rate limit")
+    || (status === 403 && enumStatus !== "PERMISSION_DENIED" && isConcurrentRequestLimit(403, text))) {
     return `${label} rate limit exceeded`;
   }
   if (status === 401 || enumStatus === "UNAUTHENTICATED" || lower.includes("unauthenticated") || lower.includes("invalid authentication") || lower.includes("expired")) {
@@ -269,10 +215,7 @@ function classifyGoogle(label: string, status: number | undefined, enumStatus: s
   if (status === 403 || lower.includes("permission_denied") || lower.includes("permission denied") || lower.includes("access denied")) {
     return `${label} access denied`;
   }
-  // Google rejects unsupported geographic / datacenter locations with HTTP 400
-  // FAILED_PRECONDITION. The payload is not malformed, so it must not fall through to
-  // "invalid request" (#3467). Only the observed 400/precondition envelope permits
-  // this inference; other explicit enums and server statuses remain authoritative.
+  // Google rejects unsupported geographic / datacenter locations with HTTP 400 FAILED_PRECONDITION.
   if (status === 400 && (!enumStatus || enumStatus === "FAILED_PRECONDITION") && isLocationUnsupportedMessage(lower)) {
     return `${label} location not supported`;
   }
@@ -287,8 +230,7 @@ function classifyGoogle(label: string, status: number | undefined, enumStatus: s
 
 /**
  * Normalize a Google/Vertex/Antigravity HTTP error body into a short, classified, secret-redacted
- * message. Mirrors `kiro-errors.ts`. `label` is the provider-facing prefix ("Vertex AI",
- * "Antigravity").
+ * message. Mirrors `kiro-errors.ts`.
  */
 export function safeGoogleHttpErrorMessage(label: string, status: number, payloadText: string): string {
   // A suspension carries a fixed message: Google's text names an appeal path and the account.
@@ -319,10 +261,8 @@ export function retryableGoogleStatus(status: number): boolean {
 }
 
 /**
- * True when a 429 body indicates hard quota exhaustion (not a transient rate limit). Quota
- * exhaustion is generally not expected to recover for hours (AIP-194), so it must NOT be retried —
- * unlike a plain rate limit. The HTTP status alone can't distinguish the two, so the retry layer
- * inspects the body with this.
+ * True when a 429 body indicates hard quota exhaustion (not a transient rate limit). The HTTP status
+ * alone can't distinguish the two, so the retry layer inspects the body with this.
  */
 export function isQuotaExhaustedBody(payloadText: string, label?: string): boolean {
   const { reason } = googleErrorDetails(payloadText);

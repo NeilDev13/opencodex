@@ -26,7 +26,7 @@ import { providerFetch } from "./fetch-helpers";
 import { assignNativeLogConversationId, normalizeLogConversationId } from "../request-log-conversation";
 import { normalizeDeclaredToolName, type AdapterEvent, type OcxProviderContinuationState } from "../../types";
 import { adapterFailureFromMessage, SEND_BUDGET_EXHAUSTED_CODE, SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE, type OcxErrorPayload } from "../../lib/errors";
-import { SendBudgetExhaustedError, markResponseNonReplayable } from "../../lib/upstream-retry";
+import { SendBudgetExhaustedError, markLocalRefusalNonReplayable, markResponseNonReplayable } from "../../lib/upstream-retry";
 import { markRewrittenUpstreamError } from "../../adapters/upstream-http-error";
 import { hasKeyPoolFailover, rotateProviderTransportOn401, rotateProviderTransportOn429 } from "../../providers/key-failover";
 import {
@@ -35,7 +35,7 @@ import {
   rotateGenericOAuthAccountOn429,
   failoverAccountSnapshot,
 } from "../../oauth/generic-account-failover";
-import { OAuthAccountPausedError, OAuthTokenRefreshBusyError, publicOAuthAuthenticationErrorMessage, type OAuthAccessSnapshot } from "../../oauth/index";
+import { isRetryableOAuthRefreshRefusal, OAuthAccountPausedError, OAuthTokenRefreshStaleError, publicOAuthAuthenticationErrorMessage, type OAuthAccessSnapshot } from "../../oauth/index";
 import { tryAlternateAfterTerminalRefresh } from "../../oauth/kiro-terminal-failover";
 import { resolveWireProtocolOverride } from "../adapter-resolve";
 import { formatErrorResponse, bridgeToResponsesSSE, buildResponseJSON } from "../../bridge";
@@ -63,7 +63,13 @@ import { WEB_SEARCH_TOOL_NAME } from "../../web-search/synthetic-tool";
 import { orderDevinMessagesOutput } from "../../claude/devin-output-order";
 import { unboundPoolSpendRefusalMessage } from "../workflow-refusal";
 import { claudeUsagePreflight } from "../../adapters/claude-cli/usage-admission";
+import { CodexToolDelivery } from "./codex-tool-delivery";
+import { CODEX_APP_SERVER_START_HOLD_MS, codexAppServerStartRefusal } from "./codex-app-server-refusal";
+import { claudeCliPolicyRefusal } from "../../adapters/claude-cli/delegation";
+import { markProxyError } from "../../lib/client-error-body";
 import { responsesHasInstructionImage } from "../../adapters/claude-cli/instruction-images";
+import { prepareClaudeStructuredOutput } from "../../adapters/claude-cli/structured-output";
+import { recordSessionInspectorPayload } from "../../session-inspector/request-log-hook";
 
 // LOCAL PATCH (runturn-websearch): top-level fields route binding or the
 // adapter itself may write during a turn. Iteration-local `turnParsed` objects
@@ -87,7 +93,6 @@ const RUNTURN_WS_ROUTE_STATE_KEYS = [
   "_reasoningReplayScope",
 ] as const;
 
-/** One responsibility of the Responses request pipeline; state owners are explicit. */
 export async function executeResponsesRunTurn(
   requestContext: Pick<ResponsesRequestContext, "req" | "options" | "logCtx" | "config">,
   admissionState: ResponsesAdmissionState,
@@ -161,6 +166,16 @@ export async function executeResponsesRunTurn(
     rememberKiroDeliveredFinalAnswer,
     responseStateOptions,
   } = requestState;
+  recordSessionInspectorPayload(logCtx, {
+    replayedResponseId: parsed._previousResponseInputExpanded ? parsed.previousResponseId : undefined,
+    body: parsed._rawBody,
+    headers: requestState.selectedForwardHeaders,
+    provider: route.providerName,
+    model: parsed.modelId,
+    // Bridges can already have converted Chat or Messages to Responses at this point.
+    wireFormatHint: inboundWire === "responses" ? "openai-responses" : undefined,
+    payloadSource: "inbound-fallback",
+  });
   const {
     adapterDispatchBudget,
     noteAdapterPhysicalSend,
@@ -176,18 +191,39 @@ export async function executeResponsesRunTurn(
   } = responseEffects;
   const { routedCompaction } = sidecarState;
 
-  // LOCAL PATCH (runturn-websearch): resolving the OpenAI search credential can
-  // hold the account's sole cooldown-recovery probe lease. The fetch path hands
-  // it back through the bridge's onFinalize; runTurn owns no such hook, so this
-  // turn releases it on every exit — normal end, error, cancel, and every
-  // pre-response failure below. After an executed search the outcome recorder
-  // already settled the lease, making each release a generation-bound no-op.
   const releaseSearchProbeLease = (): void => {
     sidecarState.openAiSidecar?.releaseProbeLease?.();
   };
   // Publish the known subscription pause before headers or a CLI turn, preserving its reset
   // across both Responses and translated Chat instead of presenting a retryable generic 502.
   if (transportState.runTurnAdapter.name === "claude-cli") {
+    const delegationRefusal = claudeCliPolicyRefusal({
+      headers: req.headers,
+      body: parsed._rawBody,
+      inboundTransport: options.inboundTransport,
+      unattendedHttpTurn: options.agyAcpUnattendedHttpTurn,
+      comboAttempt: options.comboAttempt,
+      subagentFallback: requestState.subagentFallbackSelected,
+      internalDecisionCall: options.internalDecisionCall,
+    });
+    if (delegationRefusal) {
+      cancelResponseCompletion();
+      releaseSearchProbeLease();
+      const refusal = new Response(JSON.stringify({
+        error: {
+          type: delegationRefusal.errorType,
+          code: delegationRefusal.code,
+          param: null,
+          message: delegationRefusal.message,
+        },
+      }), { status: delegationRefusal.status, headers: { "Content-Type": "application/json" } });
+      markProxyError(refusal);
+      markLocalRefusalNonReplayable(refusal);
+      return refusal;
+    }
+    if (options.droppedMessagesJsonSchemaFormat && !parsed.options.textFormat) {
+      parsed._droppedMessagesJsonSchemaFormat = options.droppedMessagesJsonSchemaFormat;
+    }
     if (options.chatInstructionImage || options.responsesInstructionImage || responsesHasInstructionImage(parsed._rawBody)
       || parsed.context.messages.some(message => message.role === "developer"
         && Array.isArray(message.content) && message.content.some(part => part.type === "image"))) {
@@ -197,37 +233,41 @@ export async function executeResponsesRunTurn(
         type: "invalid_request_error", code: "unsupported_input_modality", param: null,
         message: "Claude Code CLI does not support images in developer instructions.",
       } }), { status: 400, headers: { "Content-Type": "application/json" } });
-      markResponseNonReplayable(refusal);
+      markLocalRefusalNonReplayable(refusal);
       return refusal;
     }
-    let usage: Awaited<ReturnType<typeof claudeUsagePreflight>>;
+    let schemaAdmissible = true;
     try {
-      usage = await claudeUsagePreflight(parsed.modelId);
-    } catch (error) {
-      // The outer cleanup does not own the sidecar's probe lease: hand it back before rethrowing.
-      releaseSearchProbeLease();
-      throw error;
+      prepareClaudeStructuredOutput(parsed);
+    } catch {
+      schemaAdmissible = false;
     }
-    if (usage.state === "exhausted") {
-      cancelResponseCompletion();
-      releaseSearchProbeLease();
-      const refusal = new Response(JSON.stringify({ error: {
-        type: "rate_limit_error", code: "claude_subscription_cooldown", param: null,
-        message: usage.message ?? "Claude subscription usage is exhausted.",
-      } }), {
-        status: 429,
-        headers: { "Content-Type": "application/json",
-          ...(usage.resetAt ? { "Retry-After": formatClientRetryAfter(Math.max(1, Math.ceil((usage.resetAt - Date.now()) / 1000)))! } : {}),
-        },
-      });
-      markResponseNonReplayable(refusal);
-      return refusal;
+    if (schemaAdmissible) {
+      let usage: Awaited<ReturnType<typeof claudeUsagePreflight>>;
+      try {
+        usage = await claudeUsagePreflight(parsed.modelId, parsed);
+      } catch (error) {
+        // The outer cleanup does not own the sidecar's probe lease: hand it back before rethrowing.
+        releaseSearchProbeLease();
+        throw error;
+      }
+      if (usage.state === "exhausted") {
+        cancelResponseCompletion();
+        releaseSearchProbeLease();
+        const refusal = new Response(JSON.stringify({ error: {
+          type: "rate_limit_error", code: "claude_subscription_cooldown", param: null,
+          message: usage.message ?? "Claude subscription usage is exhausted.",
+        } }), {
+          status: 429,
+          headers: { "Content-Type": "application/json",
+            ...(usage.resetAt ? { "Retry-After": formatClientRetryAfter(Math.max(1, Math.ceil((usage.resetAt - Date.now()) / 1000)))! } : {}),
+          },
+        });
+        markLocalRefusalNonReplayable(refusal);
+        return refusal;
+      }
     }
   }
-  // When Codex declared hosted web_search and a sidecar plan resolves, drive
-  // the routed model through the same search interception the fetch-path loop
-  // runs — injected as a function tool, calls intercepted, results appended to
-  // the message history between runTurn dispatches.
   let wsPlan: ReturnType<typeof planWebSearch>;
   try {
     wsPlan = !routedCompaction
@@ -248,6 +288,8 @@ export async function executeResponsesRunTurn(
   }
 
     const runTurnAbort = new AbortController();
+    const delivery = transportState.runTurnAdapter.name === "codex-app-server" && parsed.context.tools?.length
+      ? new CodexToolDelivery() : undefined;
     const cleanupRequestAbort = linkAbortSignal(runTurnAbort, req.signal);
     const cleanupOptionAbort = linkAbortSignal(runTurnAbort, options.abortSignal);
     const cleanupRunTurnAbort = (): void => { cleanupRequestAbort(); cleanupOptionAbort(); };
@@ -280,16 +322,9 @@ export async function executeResponsesRunTurn(
       releaseSearchProbeLease();
       throw error;
     }
-    // One attempt of the runTurn transport, against an explicit queue. The
-    // empty-completion guard re-invokes the IDENTICAL turn (same parsed request,
-    // same forwarded headers, same abort signal) through a fresh queue, so the
-    // attempt body must not capture the first queue. Each attempt consumes its
-    // own provider pacing slot (#1584): retries are paced like first attempts.
-    // LOCAL PATCH (runturn-websearch): dispatch sequence. A 429 preflight
-    // rotation replays the turn while the abandoned attempt may still be
-    // in-flight; only the latest dispatch may merge adapter-written route
-    // state back onto `parsed`, or the superseded attempt would restore the
-    // failed account's cursor/continuation over the rotation's rebind.
+    // One attempt of the runTurn transport, against an explicit queue. The empty-completion guard
+    // re-invokes the IDENTICAL turn (same parsed request, same forwarded headers, same abort signal)
+    // through a fresh queue, so the attempt body must not capture the first queue.
     type KeyBinding = Extract<NonNullable<ReturnType<typeof adapterBindings.get>>, { kind: "api-key" }>;
     const failedKeyBindings = new WeakMap<Extract<AdapterEvent, { type: "error" }>, KeyBinding>();
     const failedKeys = new Set<string>();
@@ -361,9 +396,6 @@ export async function executeResponsesRunTurn(
           {
             providerName: route.providerName,
             modelId: route.modelId,
-            // runTurnAttempt acquired this logical turn's first physical-request slot above.
-            // Cursor HTTP/1.1 consumes it for RunSSE; every BidiAppend and redial then waits on
-            // the same provider queue through this stateful wrapper.
             pacingSlotAcquired: true,
             pacingSlot,
             turnScopedPacing: true,
@@ -382,6 +414,7 @@ export async function executeResponsesRunTurn(
             inboundTransport: options.inboundTransport,
             agyAcpUnattendedHttpTurn: options.agyAcpUnattendedHttpTurn,
             abortSignal: producerAbort.signal,
+            onToolResponse: delivery?.register,
             comboAttempt: options.comboAttempt === true,
             ...(requestState.subagentFallbackSelected ? { subagentFallback: true } : {}),
             ...(options.internalDecisionCall ? { internalDecisionCall: true } : {}),
@@ -430,10 +463,6 @@ export async function executeResponsesRunTurn(
               message: err.message,
             }
           : err instanceof SendBudgetExhaustedError
-            // A structured terminal, not a bare message. The turn is already committed to an
-            // SSE response by the time most of these arrive, so the only way to carry "this
-            // proxy refused" to the client is on the event itself -- an unstructured message
-            // is inferred back to 502, which the Codex client retries.
             ? {
                 type: "error",
                 status: 429,
@@ -474,10 +503,6 @@ export async function executeResponsesRunTurn(
       void runTurnAttempt(iterQueue, undefined, false, iterParsed);
       const stream = iterQueue.stream();
       if (!runTurnFailoverArmed()) return orderMessagesOutput(stream);
-      // LOCAL PATCH (runturn-websearch): a post-search iteration can open on a
-      // 429 too — the search cells already reached the client, so only this
-      // answer call rotates. Preflight replays it on the next account with the
-      // grown history intact; a mid-stream error still ends the turn as before.
       return orderMessagesOutput((async function* () {
         yield* await preflightRunTurnFailover(stream, iterParsed);
       })());
@@ -526,8 +551,9 @@ export async function executeResponsesRunTurn(
     let oauth401ReplayAttempted = false;
     const refuseLocalAuthRecovery = (error: Extract<AdapterEvent, { type: "error" }>, cause: unknown): boolean => {
       const cancelled = runTurnAbort.signal.aborted;
-      if (!cancelled && !(cause instanceof OAuthTokenRefreshBusyError) && !(cause instanceof OAuthAccountPausedError)) return false;
-      const status = cancelled ? 499 : cause instanceof OAuthTokenRefreshBusyError ? 503 : 403;
+      const retryable = isRetryableOAuthRefreshRefusal(cause, route.providerName);
+      if (!cancelled && !retryable && !(cause instanceof OAuthAccountPausedError)) return false;
+      const status = cancelled ? 499 : retryable ? 503 : 403;
       const errorType = cancelled ? "client_cancelled" : status === 503 ? "server_error" : "permission_error";
       const message = cancelled ? "Client cancelled request" : publicOAuthAuthenticationErrorMessage(cause);
       // If a readiness heartbeat already committed SSE, the mapped event remains retryable
@@ -552,7 +578,9 @@ export async function executeResponsesRunTurn(
         try {
           admitted = await applyFailoverSnapshot(await refreshResolvedOAuthSelection(sent));
         } catch (err) {
-          if (refuseLocalAuthRecovery(error, err)) {
+          // A stale refresh concerns this account only, so a surviving sibling is tried first.
+          const trySibling = err instanceof OAuthTokenRefreshStaleError && !runTurnAbort.signal.aborted;
+          if (!trySibling && refuseLocalAuthRecovery(error, err)) {
             hop.permit?.release();
             return false;
           }
@@ -564,7 +592,9 @@ export async function executeResponsesRunTurn(
             : null;
           admitted = alternate ? await applyFailoverSnapshot(alternate) : null;
           if (admitted) transportState.genericFailovers += 1;
-          else Object.assign(error, { errorType: "authentication_error", message: publicOAuthAuthenticationErrorMessage(err) });
+          else if (!refuseLocalAuthRecovery(error, err)) {
+            Object.assign(error, { errorType: "authentication_error", message: publicOAuthAuthenticationErrorMessage(err) });
+          }
         }
         if (!admitted || !adoptRunTurnAccount(admitted)) {
           hop.permit?.release();
@@ -602,6 +632,7 @@ export async function executeResponsesRunTurn(
         const rotated = rotate(config, route.providerName, failed, {
           attemptedKey: failed.apiKey, attemptedSelection: failed._apiKeyAttempt,
           promptCacheKey: parsed.options.promptCacheKey,
+          ...(error.status === 429 ? { errorBody: error.message } : {}),
         });
         if (!rotated || failedKeys.size >= keyAttemptLimit || failedKeys.has(rotated.apiKey ?? "") || runTurnAbort.signal.aborted) {
           hop.permit?.release();
@@ -690,10 +721,6 @@ export async function executeResponsesRunTurn(
           hop.permit?.release();
           return false;
         }
-        // The caller replays the turn on this rotation, and a runTurn adapter dispatches through
-        // its own reservation ladder -- Cursor reserves once per physical send. Confirming here
-        // would leave that ladder to charge the same replay a second time (#4709), so hand the
-        // reservation down and let the send that actually happens spend it.
         sendBudgetState.pendingHopPermit = hop.permit;
         return true;
       } catch {
@@ -847,6 +874,17 @@ export async function executeResponsesRunTurn(
         retryAfter: resolveClientRetryAfter({ status: httpStatus, message: error.message }),
       });
     };
+    const codexAppServerStart = transportState.runTurnAdapter.name === "codex-app-server";
+    const codexAppServerStartResponse = (preflight: AdapterEventPreflight): Response | undefined => {
+      const refusal = preflight.replayUnsafe ? undefined : codexAppServerStartRefusal(preflight.error, logCtx);
+      if (!refusal) return undefined;
+      cancelResponseCompletion();
+      runTurnAbort.abort();
+      queue.close();
+      cleanupRunTurnAbort();
+      releaseSearchProbeLease();
+      return refusal;
+    };
     // Messages ingress forces internal streaming, including buffered client requests.
     if (parsed.stream) {
       try {
@@ -863,10 +901,6 @@ export async function executeResponsesRunTurn(
         ? Date.now() + (resolveStallTimeoutSec(stallTimeoutSec) || DEFAULT_STALL_TIMEOUT_SEC) * 1_000
         : undefined;
       if (runTurnFailoverArmed()) {
-        // Preflight holds heartbeats, pre-output reasoning up to the reasoning hold bound,
-        // and the first meaningful event. A first-event 429 or zero-output token-limit terminal
-        // can be replayed transparently; after any output reaches the bridge or the reasoning
-        // hold expires, a later error stays terminal.
         eventSource = await preflightRunTurnFailover(eventSource, wsFirstParsed, preflightDeadlineAt);
       }
       if (authRecoveryRefusal) {
@@ -883,6 +917,12 @@ export async function executeResponsesRunTurn(
         });
         eventSource = preflight.stream;
         const refusal = grokRateLimitResponse(preflight);
+        if (refusal) return refusal;
+      }
+      if (codexAppServerStart) {
+        const preflight = await preflightAdapterEvents(eventSource, undefined, { maxWaitMs: CODEX_APP_SERVER_START_HOLD_MS });
+        eventSource = preflight.stream;
+        const refusal = codexAppServerStartResponse(preflight);
         if (refusal) return refusal;
       }
       if (options.comboAttempt) {
@@ -958,7 +998,9 @@ export async function executeResponsesRunTurn(
         guardEmptyToolCatalogStream(guardedSource, clientToolCatalog, translatorBudget), parsed._responseModelId ?? parsed.modelId, toolNsMap, freeformToolNames, toolSearchToolNames,
         () => {
           cancelResponseCompletion();
-          runTurnAbort.abort();
+          // The SSE bridge also stops its producer after a successful terminal. Real request
+          // aborts stay linked and the body wrapper still reports cancellation until EOF.
+          if (!delivery?.awaitingBodyEnd) runTurnAbort.abort();
           queue.close();
         }, 2_000,
         {
@@ -973,6 +1015,7 @@ export async function executeResponsesRunTurn(
           declaredToolNames,
           bareCustomToolNames,
           enforceDeclaredToolNames,
+          comboAttempt: options.comboAttempt,
           // Same wire split: only a Responses client (Codex) needs the refusal as a failure.
           terminalRefusalAsFailed: enforceDeclaredToolNames,
           escapeMemoryCitationTags: enforceDeclaredToolNames,
@@ -1003,22 +1046,20 @@ export async function executeResponsesRunTurn(
                 },
               );
             }
+            delivery?.translated(response);
             notifyResponseComplete(response);
           },
         },
       );
       const bridgeTurnAc = new AbortController();
-      // LOCAL PATCH (runturn-websearch): sidecar resolution may hold the
-      // account's cooldown-recovery probe. Hand it back when the stream ends —
-      // completion, failure, or client cancel; a search that ran already
-      // settled it through recordOutcome, so this release is a safe no-op then.
       const trackedSse = trackStreamLifetime(sseStream, bridgeTurnAc, releaseSearchProbeLease, options.turnAdmissionLease);
-      const response = new Response(trackedSse, {
+      const response = new Response(delivery ? delivery.track(trackedSse) : trackedSse, {
         headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no" },
       });
       runTurnAdapterSseResponses.add(response);
       return response;
       } catch (error) {
+        delivery?.finish(false);
         // Every pre-response exit hands the probe lease back too: a turn that
         // never started streaming has no later owner to release it.
         releaseSearchProbeLease();
@@ -1026,6 +1067,7 @@ export async function executeResponsesRunTurn(
       }
     }
 
+    let bodyOwnsDelivery = false;
     try {
     await runTurn();
     const firstAttemptEvents = await queue.collect();
@@ -1049,6 +1091,12 @@ export async function executeResponsesRunTurn(
         (async function* () { yield* runTurnEvents; })(), undefined, { honorReady: false },
       );
       const refusal = grokRateLimitResponse(preflight);
+      if (refusal) return refusal;
+    }
+    if (codexAppServerStart) {
+      const refusal = codexAppServerStartResponse(await preflightAdapterEvents(
+        (async function* () { yield* runTurnEvents; })(), undefined, { honorReady: false },
+      ));
       if (refusal) return refusal;
     }
     let events: AdapterEvent[];
@@ -1147,6 +1195,7 @@ export async function executeResponsesRunTurn(
         toolNsMap,
         declaredToolNames,
         enforceDeclaredToolNames,
+        comboAttempt: options.comboAttempt,
         escapeMemoryCitationTags: enforceDeclaredToolNames,
         toolParameterSchemas,
         freeformToolNames,
@@ -1180,10 +1229,13 @@ export async function executeResponsesRunTurn(
         commitReasoningReplayServingRoute();
       }
       notifyResponseComplete(json);
-      const response = new Response(JSON.stringify(json), {
+      delivery?.translated(json);
+      const body = JSON.stringify(json);
+      const response = new Response(delivery ? delivery.track(new Response(body).body!) : body, {
         status: (json.error as OcxErrorPayload | undefined)?.code === SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE ? 503 : 200,
         headers: { "Content-Type": "application/json" },
       });
+      bodyOwnsDelivery = true;
       runTurnAdapterSseResponses.add(response);
       return response;
     } catch (error) {
@@ -1196,6 +1248,7 @@ export async function executeResponsesRunTurn(
       translatorBudget.releaseRetained(searchOutputBytes, { kind: "retained_collectors" });
     }
     } finally {
+      if (!bodyOwnsDelivery) delivery?.finish(false);
       // The buffered turn ends inside this function, so its every exit —
       // JSON response, combo failure, or thrown error — hands the lease back.
       releaseSearchProbeLease();

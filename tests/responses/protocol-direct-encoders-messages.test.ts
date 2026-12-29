@@ -1,5 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { collectedMessagesErrorStatus } from "../../src/claude/failure-verdict";
 import { bridgeToResponsesSSE } from "../../src/bridge";
+import { kiroStructuredOutputFailure } from "../../src/adapters/kiro/structured-output";
 import {
   anthropicErrorResponse,
   collectAnthropicMessage,
@@ -10,11 +12,6 @@ import { encodeAnthropicMessageSse, foldAnthropicMessage } from "../../src/proto
 import type { AdapterEvent } from "../../src/types";
 import { createTestTranslatorBudget } from "../helpers/translator-budget";
 
-/**
- * PF-09 golden parity: one AdapterEvent sequence through (a) the Responses bridge plus the
- * Responses-to-Anthropic converter and (b) the direct Messages encoder must reach the client as
- * the same events. Only the message id and the server-side search ids are normalized.
- */
 
 interface ToolOptions {
   hideThinkingSummary?: boolean;
@@ -30,20 +27,21 @@ async function* replay(events: AdapterEvent[]): AsyncGenerator<AdapterEvent> {
 
 function legacyMessagesStream(events: AdapterEvent[], options: ToolOptions = {}) {
   const translatorBudget = createTestTranslatorBudget();
+  const proxyErrorContext = {};
   const responses = bridgeToResponsesSSE(
     replay(events), "internal/model", undefined, undefined, undefined, undefined, 2_000,
     {
       translatorBudget,
+      proxyErrorContext,
       ...(options.hideThinkingSummary ? { hideThinkingSummary: true } : {}),
       ...(options.hideRawReasoning ? { hideRawReasoning: true } : {}),
       ...(options.toolParameterSchemas ? { toolParameterSchemas: options.toolParameterSchemas } : {}),
-      // The Anthropic inbound wire never enforces the declared catalog (#4735).
       enforceDeclaredToolNames: false,
     },
   );
   return {
     stream: responsesSseToAnthropicSse(responses, "client-model", {
-      translatorBudget, inputTokenFloor: INPUT_FLOOR, pingIntervalMs: 0,
+      translatorBudget, proxyErrorContext, inputTokenFloor: INPUT_FLOOR, pingIntervalMs: 0,
     }),
     translatorBudget,
   };
@@ -53,6 +51,7 @@ function directOptions(options: ToolOptions = {}) {
   return {
     model: "client-model",
     inputTokenFloor: INPUT_FLOOR,
+    proxyErrorContext: {},
     translatorBudget: createTestTranslatorBudget(),
     ...(options.hideThinkingSummary ? { hideThinkingSummary: true } : {}),
     ...(options.hideRawReasoning ? { hideRawReasoning: true } : {}),
@@ -60,7 +59,6 @@ function directOptions(options: ToolOptions = {}) {
   };
 }
 
-/** Replace generated ids with stable placeholders, numbered by first appearance. */
 function normalizeIds(value: unknown, ids: Map<string, string>): unknown {
   if (typeof value === "string") {
     if (/^(ws|msg)_[0-9a-f]{32}$/.test(value)) {
@@ -76,7 +74,6 @@ function normalizeIds(value: unknown, ids: Map<string, string>): unknown {
   return value;
 }
 
-/** Comment-only SSE blocks are keepalive frames: compared like any other frame, never dropped. */
 function normalizeEvents(text: string): unknown[] {
   const ids = new Map<string, string>();
   return text.split("\n\n").filter(block => block.trim().length > 0).map(block => {
@@ -95,7 +92,6 @@ async function expectStreamParity(events: AdapterEvent[], options: ToolOptions =
   return direct as { event?: string; data: any }[];
 }
 
-/** The Messages ingress's non-stream mapping over the legacy collector. */
 async function legacyFold(events: AdapterEvent[], options: ToolOptions = {}): Promise<Response> {
   const { stream, translatorBudget } = legacyMessagesStream(events, options);
   let message: Record<string, unknown>;
@@ -107,7 +103,7 @@ async function legacyFold(events: AdapterEvent[], options: ToolOptions = {}): Pr
   }
   const isError = message.type === "error";
   const translatedError = isError && typeof message.error === "object"
-    ? (message as { error: { code?: unknown; message?: unknown } }).error
+    ? (message as { error: { type?: unknown; code?: unknown; message?: unknown } }).error
     : undefined;
   if (translatedError?.code === "translation_buffer_limit") {
     return anthropicErrorResponse(
@@ -118,7 +114,7 @@ async function legacyFold(events: AdapterEvent[], options: ToolOptions = {}): Pr
     );
   }
   return new Response(JSON.stringify(message), {
-    status: isError ? (translatedError?.code === "context_length_exceeded" ? 400 : 502) : 200,
+    status: isError ? collectedMessagesErrorStatus(translatedError) : 200,
     headers: { "Content-Type": "application/json" },
   });
 }
@@ -332,6 +328,20 @@ describe("direct Messages encoder matches bridge + converter (stream)", () => {
     expect(frames.at(-1)!.event).toBe("message_stop");
   });
 
+  test("a Kiro structured-output error and identical remote fields keep distinct Messages presentations", async () => {
+    const local = kiroStructuredOutputFailure("private validator diagnostic", { inputTokens: 1, outputTokens: 2 });
+    const remote = structuredClone(local);
+    expect(remote).toEqual(local);
+    expect(await expectStreamParity([local])).toEqual([{ event: "error", data: {
+      type: "error", retryable: false,
+      error: { type: "overloaded_error", message: "The provider failed to complete the request." },
+    } }]);
+    expect(await expectStreamParity([remote])).toEqual([{ event: "error", data: {
+      type: "error", retryable: false,
+      error: { type: "api_error", message: "Provider error 502: upstream diagnostic withheld for a non-replayable failure" },
+    } }]);
+  });
+
   test("an initial failure is an error stream without message_start", async () => {
     const frames = await expectStreamParity(SCENARIOS["error before output has no message_start"]!.events);
     expect(frames.map(frame => frame.event)).toEqual(["error"]);
@@ -362,13 +372,14 @@ describe("direct Messages fold matches bridge + collector (non-stream)", () => {
     const events: AdapterEvent[] = [{ type: "error", status, errorType: "invalid_request_error",
       code: "context_length_exceeded", message: "Synthetic input limit", retryable: false }];
     const frames = await expectStreamParity(events);
-    expect(frames).toEqual([{ event: "error", data: { type: "error", error: {
+    expect(frames).toEqual([{ event: "error", data: { type: "error", retryable: false, error: {
       type: "invalid_request_error", code: "context_length_exceeded", message: "prompt is too long: The request exceeds the model's context window.",
     } } }]);
     const response = await foldAnthropicMessage(replay(events), directOptions());
     expect(response.status).toBe(400);
+    expect(response.headers.get("x-should-retry")).toBe("false");
     expect(response.headers.has("retry-after")).toBe(false);
-    expect(await response.json()).toEqual({ type: "error", error: {
+    expect(await response.json()).toEqual({ type: "error", retryable: false, error: {
       type: "invalid_request_error", code: "context_length_exceeded", message: "prompt is too long: The request exceeds the model's context window.",
     } });
   });
@@ -387,8 +398,6 @@ describe("direct Messages fold matches bridge + collector (non-stream)", () => {
 
 describe("direct Messages encoder stream lifecycle", () => {
   test("wire-silence heartbeats reach the client as the converter's pings", async () => {
-    // Only the 1 s beat is driven (not the 20 s keepalive); relayed/first-output hooks must
-    // ignore the pings.
     const beats: (() => void)[] = [];
     const timers = {
       setInterval: (handler: () => void, ms: number) => { if (ms === 1_000) beats.push(handler); return beats.length; },

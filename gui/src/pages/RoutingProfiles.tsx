@@ -17,6 +17,7 @@ import {
   normalizeCompatibilityDto,
 } from "../routing-profile-editor-data";
 import { readJsonIfOk } from "../fetch-json";
+import { RoutingAnalyticsPanel } from "../components/RoutingAnalyticsPanel";
 import { Notice, Select } from "../ui";
 import { confirmAction } from "../action-dialogs";
 import { useI18n, useT } from "../i18n/shared";
@@ -29,18 +30,6 @@ type DryRunCandidate = {
   exclusions: Array<{ code: string; detail?: string }>;
   score?: { total: number; components: Record<string, number | undefined> };
   cost?: { capOutcome?: string; estimatedUsd?: number; incomplete?: boolean; limitUsd?: number };
-};
-
-type Analytics = {
-  totalRequests: number;
-  successRate: number | null;
-  fallbackRate: number | null;
-  confidence: string | null;
-  historyTruncated: boolean;
-  cooldownTriggeringFailures: number;
-  durationMs: { p50?: number; p95?: number; p99?: number; sampleCount: number };
-  firstOutputMs: { p50?: number; p95?: number; p99?: number; sampleCount: number; coverage: number | null };
-  breakdown: Array<{ provider: string; model: string; requests: number; successRate: number | null; p50DurationMs?: number }>;
 };
 
 type DryRunResult = {
@@ -119,14 +108,6 @@ function suiteSelected(
     row.suiteId === suite.suiteId && row.evidenceLayer === suite.evidenceLayer);
 }
 
-function fmtMs(value: number | undefined, unavailable: string): string {
-  return value === undefined ? unavailable : `${Math.round(value)}ms`;
-}
-
-function fmtRate(value: number | null | undefined, unavailable: string): string {
-  return value === null || value === undefined ? unavailable : `${Math.round(value * 100)}%`;
-}
-
 function fmtCapOutcome(
   value: string | undefined,
   t: ReturnType<typeof useT>,
@@ -168,7 +149,6 @@ function fmtExclusion(code: string, t: ReturnType<typeof useT>): string {
       return t("routing.exclusion.other", { code });
   }
 }
-
 
 function parseProfiles(raw: unknown): RoutingProfileDto[] {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error("invalid-profiles-response");
@@ -248,10 +228,6 @@ export default function RoutingProfiles({
   onCountChange,
 }: {
   apiBase: string;
-  /**
-   * False while this panel is mounted but hidden behind another Models tab. Defaults
-   * true so a direct render (tests) behaves like a visible panel.
-   */
   active?: boolean;
   /** Reports the profile count up to the tab strip. */
   onCountChange?: (count: number) => void;
@@ -261,7 +237,6 @@ export default function RoutingProfiles({
   const unavailable = t("routing.unavailable");
   const [profiles, setProfiles] = useState<RoutingProfileDto[]>([]);
   const [loaded, setLoaded] = useState(false);
-  const [analytics, setAnalytics] = useState<Analytics | null>(null);
   const [providerNames, setProviderNames] = useState<string[]>([]);
   const [providerDefaults, setProviderDefaults] = useState<Record<string, string>>({});
   const [models, setModels] = useState<ModelOption[]>([]);
@@ -283,24 +258,8 @@ export default function RoutingProfiles({
   const loadGenerationRef = useRef(0);
   /** Owned by `load` so every entry point — mount, Retry, save, delete — is cancellable. */
   const loadAbortRef = useRef<AbortController | null>(null);
-  /*
-   * Cancelling in-flight work is not enough on its own. A save or delete can resolve
-   * AFTER the panel is hidden or unmounted and then call `load()`, which would open a
-   * fresh controller and four requests that the deactivation effect has already run
-   * past — and whose generation is current, so its writes would land in a panel nobody
-   * is looking at. `load` checks this before it starts anything.
-   */
   const loadEnabledRef = useRef(true);
 
-  /*
-   * Stop loading and cancel whatever is running.
-   *
-   * A stable callback rather than inline cleanup: reading the refs at cleanup time is
-   * the point — whatever load is in flight NOW is what must be cancelled, and the
-   * generation has to move past the value that load captured. Inline, that reads as a
-   * stale-ref mistake to both the linter and the next reader. Naming it says the
-   * latest-value read is deliberate, and it works for deactivation and unmount alike.
-   */
   const cancelActiveLoad = useCallback(() => {
     loadEnabledRef.current = false;
     loadAbortRef.current?.abort();
@@ -335,14 +294,6 @@ export default function RoutingProfiles({
 
   const load = useCallback(async (preferredId?: string) => {
     if (!loadEnabledRef.current) return;
-    /*
-     * `load` owns the controller, not the effect that happens to call it.
-     *
-     * There are four entry points — the mount effect, Retry, post-save, and
-     * post-delete — so an effect-local controller would cancel only the first and let
-     * a Retry or a mutation reload keep running after the tab hides. Generation
-     * invalidation stops the state write but not the network work.
-     */
     loadAbortRef.current?.abort();
     const controller = new AbortController();
     loadAbortRef.current = controller;
@@ -351,17 +302,15 @@ export default function RoutingProfiles({
     setLoaded(false);
     setLoadError("");
     try {
-      const [profilesRes, analyticsRes, configRes, modelsRes, catalogRes] = await Promise.all([
+      const [profilesRes, configRes, modelsRes, catalogRes] = await Promise.all([
         fetch(`${apiBase}/api/routing-profiles`, { signal }),
-        fetch(`${apiBase}/api/routing-analytics`, { signal }),
         fetch(`${apiBase}/api/config`, { signal }),
         fetch(`${apiBase}/api/models`, { signal }),
         fetch(`${apiBase}/api/lab/catalog`, { signal }),
       ]);
       if (!profilesRes.ok) throw new Error(`load-${profilesRes.status}`);
-      const [profilesJson, analyticsJson, configJson, modelsJson, catalogJson] = await Promise.all([
+      const [profilesJson, configJson, modelsJson, catalogJson] = await Promise.all([
         profilesRes.json() as Promise<unknown>,
-        analyticsRes.ok ? analyticsRes.json() as Promise<Analytics> : Promise.resolve(null),
         configRes.ok ? configRes.json() as Promise<ConfigDto> : Promise.resolve({} as ConfigDto),
         modelsRes.ok ? modelsRes.json() as Promise<unknown> : Promise.resolve([]),
         catalogRes.ok
@@ -389,7 +338,6 @@ export default function RoutingProfiles({
       setLoaded(true);
       setSelected(refreshed);
       setDraft(refreshed ? routingProfileDraftFromDto(refreshed) : null);
-      setAnalytics(analyticsJson);
       setProviderNames(nextProviderNames);
       setProviderDefaults(nextDefaults);
       setModels(parseModels(modelsJson));
@@ -430,10 +378,6 @@ export default function RoutingProfiles({
     };
   }, [active, cancelActiveLoad, load]);
 
-  /*
-   * Report the count up to the tab strip from an effect keyed on the list length, not
-   * during render.
-   */
   useEffect(() => {
     onCountChange?.(profiles.length);
   }, [onCountChange, profiles.length]);
@@ -618,16 +562,16 @@ export default function RoutingProfiles({
         every static gate. The actions stay; a heading cannot carry buttons, so they sit
         in a plain toolbar row.
       */}
-      <div className="row" style={{ display: "flex", gap: 8, justifyContent: "flex-end", marginBottom: 12 }}>
+      <div className="row" style={{ display: "flex", gap: 8, justifyContent: "flex-end", flexWrap: "wrap", marginBottom: 12 }}>
+        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()}>{t("common.retry")}</button>
         <button type="button" className="btn btn-primary btn-sm" onClick={startCreate}>
           <span aria-hidden="true">+</span> {t("routing.createProfile")}
         </button>
-        <button type="button" className="btn btn-ghost btn-sm" onClick={() => void load()}>{t("common.retry")}</button>
       </div>
 
       {loadError ? <Notice tone="err">{t("routing.loadFailed")}: {loadError}</Notice> : null}
       {status ? <Notice tone={status.ok ? "ok" : "err"}>{status.message}</Notice> : null}
-      {loaded && !loadError && profiles.length === 0 && !draft ? <p className="muted">{t("routing.empty")}</p> : null}
+      {loaded && !loadError && profiles.length === 0 && !draft ? <div className="empty"><p className="muted" style={{ margin: 0 }}>{t("routing.empty")}</p></div> : null}
 
       {profiles.length > 0 ? (
         <div className="panel" style={{ display: "flex", flexDirection: "column", gap: 12 }}>
@@ -733,7 +677,7 @@ export default function RoutingProfiles({
                   </div>
                 );
               })}
-              <button type="button" className="btn btn-ghost btn-sm" onClick={addCandidate}>
+              <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} onClick={addCandidate}>
                 <span aria-hidden="true">+</span> {t("routing.candidate")}
               </button>
             </div>
@@ -821,35 +765,37 @@ export default function RoutingProfiles({
 
           <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
             <legend className="field-label">{t("routing.limits")}</legend>
-            <label className="field-label">
-              <code>maxEstimatedCostUsd</code>
-              <input
-                className="input"
-                type="number"
-                min={0}
-                step="any"
-                value={draft.limits.maxEstimatedCostUsd}
-                onChange={event => setDraft(current => current ? {
-                  ...current,
-                  limits: { ...current.limits, maxEstimatedCostUsd: event.target.value },
-                } : current)}
-              />
-            </label>
-            <label className="field-label">
-              <code>onUnknownCost</code>
-              <Select
-                fullWidth
-                value={draft.limits.onUnknownCost}
-                onChange={value => setDraft(current => current ? {
-                  ...current,
-                  limits: {
-                    ...current.limits,
-                    onUnknownCost: value as UnknownCostCapMode,
-                  },
-                } : current)}
-                options={UNKNOWN_COST_CAP_OPTIONS.map(mode => ({ value: mode, label: t(`routing.unknownEvidence.${mode}` as const) }))}
-              />
-            </label>
+            <div className="model-grid">
+              <label className="field-label">
+                <code>maxEstimatedCostUsd</code>
+                <input
+                  className="input"
+                  type="number"
+                  min={0}
+                  step="any"
+                  value={draft.limits.maxEstimatedCostUsd}
+                  onChange={event => setDraft(current => current ? {
+                    ...current,
+                    limits: { ...current.limits, maxEstimatedCostUsd: event.target.value },
+                  } : current)}
+                />
+              </label>
+              <label className="field-label">
+                <code>onUnknownCost</code>
+                <Select
+                  fullWidth
+                  value={draft.limits.onUnknownCost}
+                  onChange={value => setDraft(current => current ? {
+                    ...current,
+                    limits: {
+                      ...current.limits,
+                      onUnknownCost: value as UnknownCostCapMode,
+                    },
+                  } : current)}
+                  options={UNKNOWN_COST_CAP_OPTIONS.map(mode => ({ value: mode, label: t(`routing.unknownEvidence.${mode}` as const) }))}
+                />
+              </label>
+            </div>
           </fieldset>
 
           <fieldset style={{ border: 0, padding: 0, margin: 0 }}>
@@ -995,18 +941,18 @@ export default function RoutingProfiles({
             ) : null}
           </fieldset>
 
-          <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
-            <button type="submit" className="btn btn-primary" disabled={saving}>
-              {saving ? t("common.saving") : t("common.save")}
-            </button>
-            <button type="button" className="btn btn-ghost" disabled={saving} onClick={cancelEdit}>
-              {t("common.cancel")}
-            </button>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", justifyContent: "flex-end" }}>
             {selected ? (
-              <button type="button" className="btn btn-ghost" disabled={saving} onClick={() => void removeProfile()}>
+              <button type="button" className="btn btn-danger" style={{ marginRight: "auto" }} disabled={saving} onClick={() => void removeProfile()}>
                 {t("common.remove")}
               </button>
             ) : null}
+            <button type="button" className="btn btn-ghost" disabled={saving} onClick={cancelEdit}>
+              {t("common.cancel")}
+            </button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? t("common.saving") : t("common.save")}
+            </button>
           </div>
         </form>
       ) : null}
@@ -1030,114 +976,54 @@ export default function RoutingProfiles({
           />
         </label>
         <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={tools}
-            onChange={event => {
-              setTools(event.target.checked);
-              clearDryRun();
-            }}
-          />
+          <input type="checkbox" checked={tools} onChange={event => { setTools(event.target.checked); clearDryRun(); }} />
           {t("routing.dryRunTools")}
         </label>
         <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={image}
-            onChange={event => {
-              setImage(event.target.checked);
-              clearDryRun();
-            }}
-          />
+          <input type="checkbox" checked={image} onChange={event => { setImage(event.target.checked); clearDryRun(); }} />
           {t("routing.dryRunImage")}
         </label>
         <label className="checkbox">
-          <input
-            type="checkbox"
-            checked={structured}
-            onChange={event => {
-              setStructured(event.target.checked);
-              clearDryRun();
-            }}
-          />
+          <input type="checkbox" checked={structured} onChange={event => { setStructured(event.target.checked); clearDryRun(); }} />
           {t("routing.dryRunStructured")}
         </label>
-        <button type="button" className="btn btn-primary" disabled={!selected || running} onClick={() => void runDryRun()}>
+        <button type="button" className="btn btn-primary" style={{ alignSelf: "flex-start" }} disabled={!selected || running} onClick={() => void runDryRun()}>
           {t("routing.dryRunRun")}
         </button>
         {dryRunError ? <Notice tone="err">{dryRunError}</Notice> : null}
         {dryRunResult ? (
-          <table className="tbl">
-            <thead>
-              <tr>
-                <th>{t("routing.candidate")}</th>
-                <th>{t("routing.eligible")}</th>
-                <th>{t("routing.exclusions")}</th>
-                <th>{t("routing.costCap")}</th>
-                <th>{t("routing.score")}</th>
-              </tr>
-            </thead>
-            <tbody>
-              {dryRunResult.candidates.map((candidate, index) => (
-                <tr key={`${candidate.provider}/${candidate.model}`}>
-                  <td>
-                    {candidate.provider}/{candidate.model}
-                    {index === dryRunResult.selectedIndex ? ` ✓ (${t("routing.selected")})` : ""}
-                  </td>
-                  <td>{candidate.eligible ? t("routing.yes") : t("routing.no")}</td>
-                  <td>{candidate.exclusions.map(exclusion => fmtExclusion(exclusion.code, t)).join(", ") || t("routing.none")}</td>
-                  <td>{fmtCapOutcome(candidate.cost?.capOutcome, t, unavailable)}</td>
-                  <td>{candidate.score ? candidate.score.total.toFixed(3) : unavailable}</td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        ) : null}
-      </div>
-
-      )}
-      {profiles.length > 0 && (
-      <div className="panel" style={{ marginTop: 14, display: "flex", flexDirection: "column", gap: 10 }}>
-        <h3>{t("routing.analytics")}</h3>
-        {analytics ? (
-          <>
-            <div className="card-badges">
-              <span className="badge badge-muted">{t("routing.analyticsTotal")}: {analytics.totalRequests}</span>
-              <span className="badge badge-muted">{t("routing.analyticsSuccessRate")}: {fmtRate(analytics.successRate, unavailable)}</span>
-              <span className="badge badge-muted">{t("routing.analyticsFallbackRate")}: {fmtRate(analytics.fallbackRate, unavailable)}</span>
-              <span className="badge badge-muted">{t("routing.analyticsP50")}: {fmtMs(analytics.durationMs.p50, unavailable)}</span>
-              <span className="badge badge-muted">{t("routing.analyticsP95")}: {fmtMs(analytics.durationMs.p95, unavailable)}</span>
-              <span className="badge badge-muted">{t("routing.analyticsP99")}: {fmtMs(analytics.durationMs.p99, unavailable)}</span>
-              <span className="badge badge-muted">{t("routing.analyticsCooldown")}: {analytics.cooldownTriggeringFailures}</span>
-              <span className="badge badge-muted">{t("routing.analyticsConfidence")}: {analytics.confidence ?? unavailable}</span>
-              {analytics.historyTruncated ? <span className="badge badge-muted">{t("routing.analyticsTruncated")}</span> : null}
-            </div>
+          <div className="tbl-wrap">
             <table className="tbl">
               <thead>
                 <tr>
                   <th>{t("routing.candidate")}</th>
-                  <th>{t("routing.analyticsRequests")}</th>
-                  <th>{t("routing.analyticsSuccessRate")}</th>
-                  <th>{t("routing.analyticsP50")}</th>
+                  <th>{t("routing.eligible")}</th>
+                  <th>{t("routing.exclusions")}</th>
+                  <th>{t("routing.costCap")}</th>
+                  <th>{t("routing.score")}</th>
                 </tr>
               </thead>
               <tbody>
-                {analytics.breakdown.map(row => (
-                  <tr key={`${row.provider}/${row.model}`}>
-                    <td>{row.provider}/{row.model}</td>
-                    <td>{row.requests}</td>
-                    <td>{fmtRate(row.successRate, unavailable)}</td>
-                    <td>{fmtMs(row.p50DurationMs, unavailable)}</td>
+                {dryRunResult.candidates.map((candidate, index) => (
+                  <tr key={`${candidate.provider}/${candidate.model}`}>
+                    <td>
+                      {candidate.provider}/{candidate.model}
+                      {index === dryRunResult.selectedIndex ? ` ✓ (${t("routing.selected")})` : ""}
+                    </td>
+                    <td>{candidate.eligible ? t("routing.yes") : t("routing.no")}</td>
+                    <td>{candidate.exclusions.map(exclusion => fmtExclusion(exclusion.code, t)).join(", ") || t("routing.none")}</td>
+                    <td>{fmtCapOutcome(candidate.cost?.capOutcome, t, unavailable)}</td>
+                    <td>{candidate.score ? candidate.score.total.toFixed(3) : unavailable}</td>
                   </tr>
                 ))}
               </tbody>
             </table>
-          </>
-        ) : (
-          <p className="muted">{t("routing.analyticsEmpty")}</p>
-        )}
+          </div>
+        ) : null}
       </div>
+
       )}
+      {profiles.length > 0 ? <RoutingAnalyticsPanel apiBase={apiBase} active={active} reloadToken={profiles} /> : null}
     </div>
   );
 }

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { createResponsesPassthroughAdapter } from "../../src/adapters/openai-responses";
 import { saveCodexAccountCredential } from "../../src/codex/account-store";
 import { getDefaultConfig } from "../../src/config";
+import { REPLAY_REFUSAL_MESSAGE } from "../../src/lib/upstream-retry";
 import { CODEX_FORWARD_BASE_URL } from "../../src/providers/openai-tiers";
 import { handleResponses } from "../../src/server/responses";
 import { addFinalRequestLog, httpStatusForRequestLogTerminal, type RequestLogContext } from "../../src/server/request-log";
@@ -239,6 +240,40 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
     });
   }
 
+  test.each(["refusal-only", "last_error", "nested-last_error", "root-code", "standalone-root-code", "standalone-snapshot-code", "incomplete-code", "cause-code", "cause-veto", "retryable-false", "ordinary"] as const)(
+    "buffered completed error preserves the client retry contract (%s)", async variant => {
+      const generic = { type: "server_error", code: "server_error", message: "fixture private diagnostic" };
+      const refusal = { code: "upstream_response_refused", message: generic.message };
+      const incomplete = variant === "incomplete-code";
+      const standalone = variant.startsWith("standalone-");
+      const response = { id: "resp_completion_veto", status: incomplete ? "incomplete" : "completed", output: [],
+        ...(variant === "standalone-snapshot-code" ? refusal : {}),
+        error: standalone ? undefined : variant === "refusal-only" ? refusal : { ...generic,
+          ...(variant === "cause-code" ? { cause: refusal } : {}),
+          ...(variant === "cause-veto" ? { cause: { retryable: false } } : {}),
+        },
+        ...(variant === "nested-last_error" || incomplete ? { last_error: refusal } : {}),
+        ...(variant === "retryable-false" ? { retryable: false } : {}),
+      };
+      let sends = 0;
+      globalThis.fetch = (async () => {
+        sends++;
+        return new Response(sseEvent(incomplete ? "response.incomplete" : "response.completed", {
+          response, ...(variant === "standalone-root-code" ? refusal : variant === "root-code" ? { code: refusal.code } : {}), ...(variant === "last_error" ? { last_error: refusal } : {}),
+        }), { headers: { "content-type": "text/event-stream", "retry-after": "60" } });
+      }) as typeof fetch;
+      const result = await call(requestBody(false, true));
+      const body = await result.json();
+      expect({ sends, status: result.status, code: body.error.code,
+        retry: result.headers.get("x-should-retry"), delay: result.headers.get("retry-after"),
+      }).toEqual({ sends: 1, status: variant.endsWith("error") || variant.endsWith("-code") || variant === "refusal-only" ? 429 : 502,
+        code: variant.endsWith("error") || variant.endsWith("-code") || variant === "refusal-only" ? refusal.code : generic.code,
+        retry: variant === "ordinary" ? null : "false", delay: variant === "ordinary" ? "60" : null });
+      if (variant !== "ordinary") expect(body.error.message).not.toContain(generic.message);
+      if (incomplete) expect(body.retryable).toBe(false);
+    },
+  );
+
   test.each([false, true])("buffered quota verdict on a completed frame settles usage without replay (pooled combo=%s)", async pooledCombo => {
     const log: RequestLogContext = { model: "", provider: "" };
     const id = `resp_buffered_quota_completion_${pooledCombo}`;
@@ -264,7 +299,7 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
       const accountId = "buffered-quota-fixture";
       saveCodexAccountCredential(accountId, {
         accessToken: "fixture-pool-access", refreshToken: "fixture-pool-refresh",
-        expiresAt: Date.now() + 300_000, chatgptAccountId: "fixture-pool-account",
+        expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: "fixture-pool-account",
       });
       request.model = "combo/buffered-quota";
       requestConfig = {
@@ -591,7 +626,6 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
       baseUrl: "https://provider.example/v1", retryOnReset: {} } } : {}) },
     ...(combo ? { combos: { metadata: { strategy: "failover", targets: [{ provider: "fixture", model: "gpt-5.6-sol" }] } } } : {}) });
   const metadataBody = (stream: boolean, combo: boolean) => ({ ...requestBody(stream, false), ...(combo ? { model: "combo/metadata" } : {}) });
-  /** A created prelude, then a pre-output EOF or connection reset once `gate` opens. */
   const preludeThenEnd = (ending: "eof" | "reset", headers: Record<string, string>, waiting?: () => void, gate?: Promise<void>,
     cancel?: () => unknown) => {
     let sent = false;
@@ -677,7 +711,6 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
       let text = "";
       let response: Response;
       if (stream && !combo) {
-        // The direct client already holds the original head and an immediate keepalive.
         response = await pending;
         const reader = response.body!.getReader();
         const first = await reader.read();
@@ -695,8 +728,6 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
       }
       expect(sends).toBe(2);
       if (ending === "reset") {
-        // A read error behind a committed head is dev's reset lane: the fresh attempt's body is
-        // published under the head the client already holds, metadata differences included.
         expect(replacement.cancelled).toBe(false);
         expect(text).toContain("resp_replacement");
         expect(text).not.toContain("resp_original");
@@ -741,6 +772,26 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
     expect(response.headers.get("x-ratelimit-remaining-requests")).not.toBe("6");
   });
 
+  test.each([true, false])("hardening: a pre-head replacement refusal publishes a sanitized HTTP error (stream=%s)", async stream => {
+    let sends = 0;
+    const code = "upstream_response_refused";
+    globalThis.fetch = (async () => {
+      sends++;
+      if (sends === 1) return preludeThenEnd("eof", metadataHeaders("first", "first-id", "7"));
+      return Response.json({ error: { code, message: "provider-private-detail" } }, {
+        status: 503, headers: { "retry-after": "7", "x-ratelimit-remaining-requests": "0" },
+      });
+    }) as typeof fetch;
+    const response = await call(metadataBody(stream, false), {}, metadataConfig(false));
+    expect(sends).toBe(2); // The original and the single authorized replacement.
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
+    expect(await response.json()).toEqual({ error: {
+      type: "upstream_error", code, message: REPLAY_REFUSAL_MESSAGE,
+    } });
+  });
+
   test("client abort ends pre-head selection although upstream cancellation never settles", async () => {
     let sends = 0;
     let sourceCancels = 0;
@@ -772,7 +823,6 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
     const stallConfig: OcxConfig = { ...config, stallTimeoutSec: STALL_MS / 1_000, providers: { openai: { ...provider, retryOnReset: {} } } };
     const created = sseEvent("response.created", { response: { id: "resp_original", status: "in_progress", output: [] } });
     const heartbeat = sseEvent("response.heartbeat", {});
-    /** An upstream body that yields only what the test sends, at the fake time it sends it. */
     const scripted = () => {
       const queue: (string | Error)[] = [];
       let wake: (() => void) | undefined;
@@ -818,7 +868,6 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
       expect(text).toContain("stalled before completing");
       expect(elapsed).toBeGreaterThan(STALL_MS - 100);
       expect(elapsed).toBeLessThanOrEqual(STALL_MS);
-      // A stall is not a reset: nothing is sent again, and the silent body is released.
       expect(sends).toBe(1);
       expect(original.cancels()).toBeGreaterThanOrEqual(1);
     }));
@@ -889,12 +938,10 @@ describe("canonical ChatGPT transport for non-streaming Responses callers (#6162
         return original.response;
       }) as typeof fetch;
       const { response, elapsed, text } = await settle(call(requestBody(false, false), {}, stallConfig), () => sentAt);
-      // The replacement arrived at the reset and never spoke: one budget from its own head.
       expect(response.status).toBe(502);
       expect(text).toContain("stalled before completing");
       expect(elapsed).toBeGreaterThan(resetAt + STALL_MS - 100);
       expect(elapsed).toBeLessThanOrEqual(resetAt + STALL_MS);
-      // One replacement for the reset; its stall is final and its body is released.
       expect(sends).toBe(2);
       expect(replacement.cancels()).toBeGreaterThanOrEqual(1);
     }));

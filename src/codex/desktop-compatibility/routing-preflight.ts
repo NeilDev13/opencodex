@@ -10,7 +10,7 @@ const record = (value: unknown): value is Record<string, unknown> => !!value && 
 // changes revoke the observed context even if the loopback URL stays the same.
 const ROUTING_KEYS = ["providers", "defaultProvider", "defaultModelAliases", "customModels", "combos", "routingProfiles",
   "subagentModelFallback", "subagentModelFallbackByModel", "injectionModel", "compactionRouting", "compactionRecovery",
-  "blockedModelRedirects", "shadowCallIntercept", "protocols", "memoryModels", "codexMainAccountHardLockFallback"] as const satisfies readonly (keyof OcxConfig)[];
+  "blockedModelRedirects", "deniedModels", "shadowCallIntercept", "protocols", "memoryModels", "codexMainAccountHardLockFallback"] as const satisfies readonly (keyof OcxConfig)[];
 function routingDigest(text: string, owner: NativeCompatibilityOwner): string {
   const native = Bun.TOML.parse(text) as Record<string, unknown>;
   // Desktop refreshes MCP endpoints after launch. Tool transport metadata and TOML
@@ -23,7 +23,6 @@ function routingDigest(text: string, owner: NativeCompatibilityOwner): string {
   if (Buffer.byteLength(serialized) > 1048576) throw new Error("Routing snapshot too large");
   return createHash("sha256").update(serialized).digest("hex");
 }
-/** Validates the effective root/profile routing only; it does not prove a thread's selected provider. */
 export function matchesNativeCompatibilityRouting(text: string, owner: NativeCompatibilityOwner | null): boolean {
   if (!owner || owner.config.codexDesktopAuthless === true || owner.config.runtimeRole === "client") return false;
   try {

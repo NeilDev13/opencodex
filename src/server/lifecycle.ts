@@ -43,6 +43,9 @@ export interface ActiveTurnLease extends AdmissionLease {
   beginCodexAccountSelection(): CodexAccountSelectionAdmission;
   isTransferred(): boolean;
 }
+interface AdmittedTurnLease extends ActiveTurnLease {
+  releaseCapacity(): void;
+}
 const activeTurns = new Map<AbortController, ActiveTurnLease>();
 const admittedTurns = new Set<ActiveTurnLease>();
 const activeSessionLaneRefCounts = new Map<string, number>();
@@ -136,7 +139,6 @@ export function waitForTemporaryDrains(): Promise<void> {
   return new Promise(resolve => temporaryDrainWaiters.add(resolve));
 }
 
-/** Wait for scoped drains without allowing them to outlive the shutdown deadline. */
 async function waitForTemporaryDrainsUntil(deadlineMs: number): Promise<boolean> {
   if (temporaryDrainCount() === 0) return true;
   const remainingMs = Math.max(0, deadlineMs - Date.now());
@@ -174,7 +176,7 @@ export function resetLifecycleDrainStateForTests(): void {
   serverStartupReleaseFlights = new WeakMap<ReturnType<typeof Bun.serve>, Promise<void>>();
   releaseServerStartupLifecycleImpl = releaseNativeMainStartupLifecycle;
 }
-export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal): ActiveTurnLease | null {
+export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal): AdmittedTurnLease | null {
   if (isDraining()) return null;
   const opaqueSessionLaneId = sessionLaneId
     ? createHash("sha256").update(sessionLaneId).digest("hex").slice(0, SESSION_LANE_ID_BYTES)
@@ -202,7 +204,8 @@ export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal)
   let active = true;
   let transferred = false;
   let nativeMainClaimed = false;
-  const lease: ActiveTurnLease = {
+  let capacityHeld = true;
+  const lease: AdmittedTurnLease = {
     attach(attachedLease) {
       if (!active) attachedLease.release();
       else attachedLeases.add(attachedLease);
@@ -288,6 +291,12 @@ export function tryAdmitTurn(sessionLaneId?: string, clientSignal?: AbortSignal)
       for (const attachedLease of attachedLeases) attachedLease.release();
       attachedLeases.clear();
       nativeMainTurns.delete(lease);
+      lease.releaseCapacity();
+    },
+    releaseCapacity() {
+      // Late stream cleanup must not decrement a new turn's reference to the same lane.
+      if (!capacityHeld) return;
+      capacityHeld = false;
       if (opaqueSessionLaneId) {
         const currentRefCount = activeSessionLaneRefCounts.get(opaqueSessionLaneId);
         if (currentRefCount === 1) activeSessionLaneRefCounts.delete(opaqueSessionLaneId);
@@ -384,7 +393,6 @@ export function abortAndReleaseAllTurns(reason: unknown = new Error("server shut
     owner.release();
   }
 }
-/** Live listen port of the Bun server, when started. */
 export function getServerListenPort(): number | undefined {
   const port = _serverRef?.port;
   return typeof port === "number" && port > 0 ? port : undefined;
@@ -395,28 +403,11 @@ export function getServerListenPort(): number | undefined {
  * ordinary drain's finally block; both callers must observe the same stop result
  * before any replacement process is allowed to bind the port.
  */
-/**
- * Run every shutdown step, then report whether any of them failed.
- *
- * Extracted from `startServer`'s composite `stop` because the two properties it has to hold
- * pull in opposite directions and neither is testable in place:
- *
- * - Cleanup COMPLETES. A listener whose stop rejects cannot prevent the other listener, or the
- *   native lifecycle release, from running.
- * - Failure PROPAGATES. `stopServerListener` deliberately surfaces a stop rejection so every
- *   caller sees the same result before a replacement binds the port. Swallowing it would let
- *   `drainAndShutdown` report success while a socket is still held.
- *
- * `always` runs after the listeners regardless of their outcome and receives whether every
- * listener stop succeeded. Its own failure joins the reported set rather than replacing it.
- */
 export async function runListenerShutdown(
   steps: Array<() => Promise<void>>,
   always: (listenersStopped: boolean) => Promise<void>,
 ): Promise<void> {
   const failures: unknown[] = [];
-  // Close admission and start connection-owner cleanup before waiting for any drain.
-  // A graceful listener stop can itself depend on a later owner closing its sockets.
   const results = await Promise.allSettled(steps.map(async step => { await step(); }));
   for (const result of results) {
     if (result.status === "rejected") failures.push(result.reason);

@@ -1,53 +1,45 @@
-/**
- * Derived candidate index for filtered usage queries (#7846).
- *
- * `usage.jsonl` stays the only authority. This module maintains a rebuildable SQLite
- * projection that records, per complete ledger row, its byte offset and the few fields a
- * filtered `GET /api/usage` selects on: timestamp, API-key id, client/surface/admission
- * labels, and one row per provider/model attribution the row can match. A filtered query
- * asks the index which rows qualify, then re-reads and normalizes only those rows.
- *
- * The alternative was a per-filter full scan: 143k rows cost roughly 25 seconds each time a
- * new provider/model/key/window combination is requested, and the work was repeated for
- * every distinct filter. Here the expensive pass happens once -- the initial build, and
- * again only when the ledger is replaced -- and every later query, including a brand-new
- * filter, reads a bounded candidate set.
- *
- * Crash and multi-process contract:
- * - Rows belong to a generation. Meta names the one published generation; readers only ever
- *   select rows of that generation, bounded by the published byte offset.
- * - A rebuild stages a fresh generation and publishes it in one short transaction that
- *   re-checks the generation it started from. Nothing deletes another writer's staged rows
- *   while it is still ingesting; only a successful publish prunes other generations. An
- *   interrupted rebuild therefore leaves the previously published generation intact, so a
- *   crash can never turn a complete projection into a complete-looking zero.
- * - An append writes into the published generation and publishes its new offset, digest,
- *   counts and span in the same transaction. A crash mid-append leaves rows beyond the
- *   published offset, which readers ignore and the next append replays idempotently.
- * - Two writers that stage concurrently get distinct generations, so neither can mix the
- *   other's rows. The loser's publish is fenced out and it retries against the winner.
- * - Metadata is written by one transaction; there is no window where the cursor, digest,
- *   counts and span describe different scans.
- *
- * Bounds and identity:
- * - Ingest reuses `scanUsageLedgerCooperatively`, so the 1 MiB row ceiling, the 1 MiB
- *   chunk, the cooperative yield, the opened-EOF snapshot boundary, and the
- *   path/dev/inode/birthtime identity with its 64 KiB boundary digest all stay owned by the
- *   ledger scanner rather than being re-implemented here.
- * - A replaced, truncated, or same-size rewritten ledger rebuilds the projection. Rows are
- *   only ever appended to the projection; the ledger is never truncated or rewritten.
- * - An index that disagrees with the ledger (a recorded offset no longer frames a complete
- *   row) is discarded and rebuilt rather than served partially.
- * - A file at the index path that is not this projection is never modified, and a passive
- *   management read never creates, writes or registers anything.
- *
- * Rebuild cost: the initial build normalizes every row once. It is cooperative, so the
- * event loop yields between chunks, and it is persisted, so a restart does not repeat it.
- * The projection stores offsets and keys, not row bodies, which keeps it far smaller than
- * the ledger it indexes. A nonselective filter (no provider/model/key, `client=all`,
- * `device=all`) still has to normalize every row in its window; the index makes the
- * selection exact, not sublinear.
- */
+/** Derived candidate index for filtered usage queries. */
+import {
+  BATCH_BUSY_RETRIES,
+  BATCH_BUSY_RETRY_MS,
+  BUSY_RETRY_DELAYS_MS,
+  MAX_REFRESH_ATTEMPTS,
+  META_KEYS,
+  META_TABLE,
+  REBUILD_RETRY_DELAYS_MS,
+  RETAINED_WAL_LIMIT_BYTES,
+  SCHEMA_DDL,
+  SQLITE_BUSY_TIMEOUT_MS,
+  USAGE_FILTER_INDEX_DB_FILENAME,
+  USAGE_FILTER_INDEX_INSERT_BATCH,
+  USAGE_FILTER_INDEX_SCHEMA_VERSION,
+  UsageFilterIndexForeignError,
+  UsageFilterIndexHomeChangedError,
+  UsageFilterIndexPageError,
+  UsageFilterIndexSourceError,
+  usageFilterIndexPath,
+  type IndexMeta,
+  type UsageFilterCandidateRead,
+  type UsageFilterIndexQuery,
+  type UsageFilterIndexSnapshot,
+  type UsageFilterIndexTestHooks,
+  type UsageFilterQueryStats,
+} from "./filter-index-contract";
+export {
+  USAGE_FILTER_INDEX_DB_FILENAME,
+  USAGE_FILTER_INDEX_INSERT_BATCH,
+  USAGE_FILTER_INDEX_SCHEMA_VERSION,
+  UsageFilterIndexForeignError,
+  UsageFilterIndexHomeChangedError,
+  UsageFilterIndexPageError,
+  UsageFilterIndexSourceError,
+  usageFilterIndexPath,
+  type UsageFilterCandidateRead,
+  type UsageFilterIndexQuery,
+  type UsageFilterIndexSnapshot,
+  type UsageFilterIndexTestHooks,
+  type UsageFilterQueryStats,
+};
 import { constants as sqliteConstants, Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync } from "node:fs";
@@ -59,274 +51,31 @@ import {
   UnsafeSqlitePathError,
 } from "../lib/private-sqlite-path";
 import { hardenSecretPath } from "../lib/windows-secret-acl";
+import { isPassiveRead } from "../lib/passive-read";
 import { baseProviderLabel } from "../providers/label";
 import {
   currentUsageLogRevision,
+  persistedUsageLogIdentityMatches,
+  reconcilePersistedUsageLogRevision,
   usageLogIdentityKey,
   usageLogRevisionKey,
   type PersistedUsageEntry,
   type UsageLogRevision,
 } from "./log";
+import { openUsageLedger, usageLedgerStoredBytes, type UsageLedgerFile } from "./ledger-file";
 import {
   readUsageLedgerRowsAtOffsets,
   scanUsageLedgerCooperatively,
+  usageLedgerBoundaryMatchesSync,
   UsageLedgerRebuildRequiredError,
   type UsageLedgerScanResult,
 } from "./ledger-scanner";
 import { USAGE_CODEX_CLIENT_LABELS, type UsageSourceFilter } from "./source-filter";
+import { trackHomeUsageFilterIndexWork } from "./filter-index-home-work";
 import { usageAttributions } from "./summary";
 import type { UsageTimeWindow } from "./time-range";
+import { holderPidMayBeAlive } from "../lib/process-holder.mjs";
 
-/**
- * Bumped to 5 when the candidate indexes moved `byte_offset` ahead of every other ordered column.
- * The shape of `usage_rows` is unchanged, but a version 4 projection carries indexes that cannot
- * deliver the pager's order; the derived tables are recreated and rebuilt from the ledger rather
- * than migrated, so no stale index survives to re-introduce the per-page sort.
- */
-export const USAGE_FILTER_INDEX_SCHEMA_VERSION = 5;
-export const USAGE_FILTER_INDEX_DB_FILENAME = "usage-filter-index.sqlite";
-/** Rows per SQLite transaction during ingest; also the peak pending-row allocation. */
-export const USAGE_FILTER_INDEX_INSERT_BATCH = 500;
-const META_TABLE = "usage_filter_index_meta";
-const MAX_REFRESH_ATTEMPTS = 3;
-// SQLite's busy handler blocks the thread, so the wait stays short and contention is retried
-// asynchronously instead of parking the event loop behind another writer. A single ingest batch
-// or publish holds the write lock for a few milliseconds.
-const SQLITE_BUSY_TIMEOUT_MS = 250;
-/** Bound on the WAL kept between checkpoints; it is truncated to empty on the last close. */
-const RETAINED_WAL_LIMIT_BYTES = 4 * 1024 * 1024;
-const BATCH_BUSY_RETRIES = 3;
-const BATCH_BUSY_RETRY_MS = 5;
-// Contention is retried briefly and then degrades to the streaming read, which answers the same
-// request from the ledger. A longer wait only holds a dashboard request (and, through SQLite's
-// synchronous busy timeout, the event loop) behind another writer.
-const BUSY_RETRY_DELAYS_MS = [10, 25, 50] as const;
-// A rebuild-required error resolves as soon as the competing publish settles, so it retries on
-// the original short schedule instead of parking behind the long busy backoff.
-const REBUILD_RETRY_DELAYS_MS = [10, 25, 50] as const;
-
-/**
- * The candidate tables and their indexes.
- *
- * Every candidate branch pages in ascending `byte_offset` with `byte_offset > cursor`, so the
- * ordered column must follow each equality prefix with nothing ordered-by-varying in between. A
- * `(generation, timestamp, byte_offset)` index cannot satisfy that order without sorting the whole
- * candidate range on every page, which made a deep page cost seconds instead of the streaming
- * scan's fraction of one. The window filter is therefore a residual predicate over
- * `idx_usage_rows_window`, whose monotonic cursor makes the scan one amortized pass. The same rule
- * is why `idx_usage_attr_provider_offset` and `idx_usage_attr_model_offset` exist: a lone provider
- * or model equality, like a lone client equality, still has to deliver `byte_offset` in order.
- */
-const SCHEMA_DDL = `
-CREATE TABLE IF NOT EXISTS ${META_TABLE} (
-  key TEXT PRIMARY KEY,
-  value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS usage_rows (
-  generation     TEXT NOT NULL,
-  byte_offset    INTEGER NOT NULL,
-  timestamp      INTEGER,
-  api_key_id     TEXT,
-  client         TEXT,
-  surface        TEXT,
-  admission_kind TEXT,
-  unattributable INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (generation, byte_offset)
-) WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS idx_usage_rows_window ON usage_rows(generation, byte_offset, timestamp);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_key ON usage_rows(generation, api_key_id, byte_offset);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_client ON usage_rows(generation, client, byte_offset, surface);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_admission ON usage_rows(generation, admission_kind, byte_offset, api_key_id);
-CREATE INDEX IF NOT EXISTS idx_usage_rows_unattributable ON usage_rows(generation, unattributable, byte_offset);
-
-CREATE TABLE IF NOT EXISTS usage_attributions (
-  generation  TEXT NOT NULL,
-  byte_offset INTEGER NOT NULL,
-  provider    TEXT NOT NULL,
-  model       TEXT NOT NULL,
-  PRIMARY KEY (generation, byte_offset, provider, model)
-) WITHOUT ROWID;
-
-CREATE INDEX IF NOT EXISTS idx_usage_attr_provider ON usage_attributions(generation, provider, model, byte_offset);
-CREATE INDEX IF NOT EXISTS idx_usage_attr_provider_offset ON usage_attributions(generation, provider, byte_offset, model);
-CREATE INDEX IF NOT EXISTS idx_usage_attr_model_offset ON usage_attributions(generation, model, byte_offset, provider);
-
-CREATE TABLE IF NOT EXISTS usage_filter_index_writers (
-  generation   TEXT PRIMARY KEY,
-  pid          INTEGER NOT NULL,
-  started_at   INTEGER NOT NULL,
-  heartbeat_at INTEGER NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS usage_filter_index_generations (
-  generation TEXT PRIMARY KEY,
-  created_at INTEGER NOT NULL
-);
-`;
-
-const META_KEYS = {
-  schemaVersion: "schema_version",
-  generation: "generation",
-  sourcePath: "source_path",
-  sourceDev: "source_dev",
-  sourceIno: "source_ino",
-  sourceBirthtimeMs: "source_birthtime_ms",
-  sourceSize: "source_size",
-  sourceMtimeMs: "source_mtime_ms",
-  sourceCtimeMs: "source_ctime_ms",
-  indexedOffset: "indexed_offset",
-  boundaryDigest: "boundary_digest",
-  indexedRows: "indexed_rows",
-  invalidRows: "invalid_rows",
-  oversizedRows: "oversized_rows",
-  minTimestamp: "min_timestamp",
-  maxTimestamp: "max_timestamp",
-} as const;
-
-/** The file at the index path is not this projection. It is left untouched. */
-export class UsageFilterIndexForeignError extends Error {
-  constructor() {
-    super("usage filter index path holds a file this projection does not own");
-    this.name = "UsageFilterIndexForeignError";
-  }
-}
-
-/** Reading `usage.jsonl` itself failed; this is not an index problem and must not be hidden. */
-export class UsageFilterIndexSourceError extends Error {
-  constructor(readonly sourceError: unknown) {
-    super("usage ledger could not be read for the filtered usage index");
-    this.name = "UsageFilterIndexSourceError";
-  }
-}
-
-/** The config directory changed while a refresh was running; the projection must not mix homes. */
-export class UsageFilterIndexHomeChangedError extends Error {
-  constructor() {
-    super("usage filter index home changed during a refresh");
-    this.name = "UsageFilterIndexHomeChangedError";
-  }
-}
-
-/**
- * A candidate page could not be read from the index after the reader was handed out. The
- * projection cannot serve this query, so the caller streams the ledger instead of failing.
- */
-export class UsageFilterIndexPageError extends Error {
-  constructor(readonly pageError: unknown) {
-    super("usage filter index candidate page could not be read");
-    this.name = "UsageFilterIndexPageError";
-  }
-}
-
-/**
- * A retained filtered projection read this generation. A full rebuild replaces every offset,
- * so a projection from an older generation must be discarded even when the file identity and
- * size are unchanged.
- */
-export interface UsageFilterIndexSnapshot {
-  revision: UsageLogRevision | null;
-  identityKey: string;
-  generation: string;
-  indexedOffset: number;
-  processedThroughDigest: string;
-  indexedRows: number;
-  /** Whole-ledger diagnostics, monotonic across appends and reset by a rebuild. */
-  invalidRows: number;
-  oversizedRows: number;
-  minTimestamp: number | null;
-  maxTimestamp: number | null;
-  /** Full-file ingest passes this process has run for this home; the initial build counts. */
-  ingestPasses: number;
-  /** Rows this call ingested; a rebuild reports every row. */
-  ingestedRows: number;
-}
-
-export interface UsageFilterIndexQuery {
-  provider: string | null;
-  model: string | null;
-  apiKeyId: string | null;
-  sourceFilter?: UsageSourceFilter;
-  configuredApiKeyIds?: readonly string[];
-  window?: UsageTimeWindow;
-  /** Inclusive lower bound: the byte after the last row already folded in. */
-  afterOffset?: number;
-}
-
-export interface UsageFilterCandidateRead {
-  snapshot: UsageFilterIndexSnapshot;
-  /** Number of candidates returned by pages consumed so far. */
-  candidateRows: number;
-  /** Returns the next bounded page of ascending row-start offsets. */
-  nextPage(): number[];
-  /**
-   * Closes the database handle. Pages are not read from one long snapshot: each `nextPage()`
-   * re-checks schema and generation inside its own short transaction.
-   */
-  close(): void;
-}
-
-/**
- * Counts a caller can assert on.
- *
- * `candidateRows` is the number of ledger rows this query selected and normalized -- not the
- * number of SQL index entries SQLite examined. For a selective filter it is far below
- * `totalRows`; for a nonselective one it is every row in scope, which is inherent.
- */
-export interface UsageFilterQueryStats {
-  totalRows: number;
-  /** Rows selected for this call; an append selects only the rows after its retained cursor. */
-  candidateRows: number;
-  /** Whether those rows are the whole candidate set or only the appended suffix. */
-  scope: "rebuild" | "append" | "unchanged";
-  ingestedRows: number;
-  ingestPasses: number;
-}
-
-export interface UsageFilterIndexTestHooks {
-  /**
-   * Runs after a rebuild has staged its rows and before the publish transaction. Throwing
-   * simulates a crash at that boundary; the hook also lets a test publish from a second
-   * connection to exercise the generation fence.
-   */
-  beforePublish?: (info: {
-    dbPath: string;
-    stagedGeneration: string;
-    publishedGeneration: string;
-  }) => void | Promise<void>;
-  /** Runs after a publish committed, before the caller reads the projection. */
-  afterPublish?: (info: { dbPath: string; generation: string }) => void | Promise<void>;
-  /** Runs after a staging generation registered its lease, before its first row. */
-  afterStagingRegistered?: (info: { dbPath: string; generation: string }) => void | Promise<void>;
-  /** Runs inside the staging transaction, between the registry and lease writes. */
-  betweenStagingWrites?: (info: { dbPath: string; generation: string }) => void;
-  /** Runs after a reclamation pre-check, before its write transaction takes the lock. */
-  betweenReclaimCheckAndLock?: (info: { dbPath: string; candidates: string[] }) => void;
-  /** Runs after a refresh, before the candidate select reads the projection. */
-  afterRefresh?: (info: { dbPath: string }) => void;
-  /** Runs when a read met another writer's lock, before its back-off and retry. */
-  beforeBusyRetry?: (info: { dbPath: string; attempt: number }) => void;
-  /**
-   * Runs instead of the real back-off before a retry, with the delay the caller would use.
-   * Returning `true` means the hook supplied the wait; a test can then advance its own clock
-   * instead of racing a real timer. Returning nothing keeps the production delay.
-   */
-  beforeRetryDelay?: (info: { dbPath: string; attempt: number; delayMs: number }) => boolean | void;
-}
-
-interface IndexMeta {
-  schemaVersion: number;
-  generation: string;
-  revision: UsageLogRevision | null;
-  indexedOffset: number;
-  digest: string;
-  indexedRows: number;
-  invalidRows: number;
-  oversizedRows: number;
-  minTimestamp: number | null;
-  maxTimestamp: number | null;
-}
 
 let ingestFlight: { path: string; promise: Promise<UsageFilterIndexSnapshot> } | null = null;
 const ingestPassesByPath = new Map<string, number>();
@@ -334,10 +83,6 @@ const rebuildRequestedPaths = new Set<string>();
 /** Index paths whose kept sidecars this process has already registered for uninstall. */
 const sidecarOwnershipChecked = new Set<string>();
 let testHooks: UsageFilterIndexTestHooks | null = null;
-
-export function usageFilterIndexPath(configDir: string): string {
-  return `${configDir.replace(/[\\/]+$/, "")}/${USAGE_FILTER_INDEX_DB_FILENAME}`;
-}
 
 function indexPathForCurrentHome(): string {
   return usageFilterIndexPath(getConfigDir());
@@ -407,7 +152,12 @@ function readMeta(db: Database): IndexMeta {
     oversizedRows: metaNumber(db, META_KEYS.oversizedRows),
     minTimestamp: minTimestamp === "" ? null : Number(minTimestamp),
     maxTimestamp: maxTimestamp === "" ? null : Number(maxTimestamp),
+    tornSuffix: tornSuffixFrom(metaText(db, META_KEYS.tornSuffix)),
   };
+}
+
+function tornSuffixFrom(value: string): IndexMeta["tornSuffix"] {
+  return value === "none" || value === "invalid" || value === "oversized" ? value : "unknown";
 }
 
 function writeMetaStatements(db: Database, meta: IndexMeta): void {
@@ -427,6 +177,7 @@ function writeMetaStatements(db: Database, meta: IndexMeta): void {
   setMeta(db, META_KEYS.oversizedRows, meta.oversizedRows);
   setMeta(db, META_KEYS.minTimestamp, meta.minTimestamp === null ? "" : meta.minTimestamp);
   setMeta(db, META_KEYS.maxTimestamp, meta.maxTimestamp === null ? "" : meta.maxTimestamp);
+  setMeta(db, META_KEYS.tornSuffix, meta.tornSuffix);
 }
 
 function emptyMeta(generation: string): IndexMeta {
@@ -441,6 +192,7 @@ function emptyMeta(generation: string): IndexMeta {
     oversizedRows: 0,
     minTimestamp: null,
     maxTimestamp: null,
+    tornSuffix: "none",
   };
 }
 
@@ -451,11 +203,7 @@ function tableNames(db: Database): string[] {
   return rows.map(row => row.name);
 }
 
-/**
- * `fresh` is an empty database, `ours` carries this projection's meta table, anything else is
- * foreign. Contention is not an answer: a lock held by another writer rethrows, so the caller
- * retries instead of classifying a projection it simply could not read yet as someone else's.
- */
+/** `fresh` is an empty database, `ours` carries this projection's meta table, anything else is foreign. */
 function classifyDatabase(db: Database): "fresh" | "ours" | "foreign" {
   let names: string[];
   try {
@@ -472,14 +220,7 @@ function classifyDatabase(db: Database): "fresh" | "ours" | "foreign" {
   return ours ? "ours" : "foreign";
 }
 
-/**
- * Create the schema in one transaction, deciding under the write lock.
- *
- * Two processes can both see the empty file. Created table by table, the second could observe the
- * meta table without the data tables and classify a half-built projection as foreign, giving up
- * the index for that request. One transaction makes the schema appear whole, and re-reading the
- * table list under the lock adopts a schema another process finished first.
- */
+/** Create the schema in one transaction, deciding under the write lock. */
 function createSchema(db: Database): void {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -499,14 +240,7 @@ function createSchema(db: Database): void {
   }
 }
 
-/**
- * Recreate the projection's own tables. Only called for a database already classified as
- * ours, so a file this module did not create is never dropped.
- *
- * `onlyIfStale` re-reads the schema under the write lock first: two processes that both saw an
- * outdated schema must not have the second drop the tables (and any staged rows) the first just
- * recreated.
- */
+/** Recreate the projection's own tables. */
 function recreateSchema(db: Database, options: { onlyIfStale?: boolean } = {}): void {
   db.exec("BEGIN IMMEDIATE");
   try {
@@ -573,16 +307,7 @@ function keepWalSidecars(db: Database): void {
   db.exec(`PRAGMA journal_size_limit = ${RETAINED_WAL_LIMIT_BYTES}`);
 }
 
-/**
- * Register the WAL sidecars that now persist beside this projection.
- *
- * Creation registers the sidecar names up front, but an existing file skips that: a 0-byte
- * projection left by a crash between the private create and the first open, or one whose names
- * were never recorded. Its sidecars now persist and would otherwise survive uninstall. Called only
- * after the file classified as this projection and WAL mode is on, so every sidecar present is
- * this database's own. Sidecars appear only once SQLite has used the WAL, so the path is
- * remembered only when both exist and were offered for registration; until then each open checks.
- */
+/** Register the WAL sidecars that now persist beside this projection. */
 function registerKeptSidecars(dir: string, path: string): void {
   if (sidecarOwnershipChecked.has(path)) return;
   // The same crash leaves the projection file itself unrecorded; it is this projection now.
@@ -643,10 +368,8 @@ function openIndexForRead(path: string): Database {
   try {
     return new Database(path, { readonly: true });
   } catch (error) {
-    // A WAL left without its index (a crash, or a writer that exited abruptly) cannot be
-    // opened read-only; the read-write handle recovers it on open. Never create a database
-    // that vanished: a missing file means the projection is gone, not that it should be
-    // recreated without the private-path and ownership checks.
+    // A WAL left without its index (a crash, or a writer that exited abruptly) cannot be opened
+    // read-only; the read-write handle recovers it on open.
     if (!existsSync(path)) throw error;
     const db = new Database(path, { create: false });
     try {
@@ -673,6 +396,7 @@ async function ingest(
   startAtBytes: number,
   expected: { identityKey: string; digest: string } | null,
   onBatch?: () => void,
+  signal?: AbortSignal,
 ): Promise<IngestResult> {
   const insertRow = db.prepare(
     "INSERT OR REPLACE INTO usage_rows (generation, byte_offset, timestamp, api_key_id, client, surface, admission_kind, unattributable) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -716,14 +440,7 @@ async function ingest(
       }
     }
   };
-  /**
-   * Commit one batch under `BEGIN IMMEDIATE`.
-   *
-   * A deferred `BEGIN` that later upgrades can fail with SQLITE_BUSY without consulting the
-   * busy handler, which is exactly the shape two concurrent rebuilds produce. Taking the write
-   * lock up front makes the handler apply, and the short synchronous retry rides out a batch
-   * another process is committing.
-   */
+  /** Commit one batch under `BEGIN IMMEDIATE`. */
   const commit = (batch: Array<{ offset: number; entry: PersistedUsageEntry }>): void => {
     for (let attempt = 0; ; attempt += 1) {
       db.exec("BEGIN IMMEDIATE");
@@ -749,6 +466,7 @@ async function ingest(
     try {
       scan = await scanUsageLedgerCooperatively({
         startAtBytes,
+        ...(signal ? { signal } : {}),
         ...(expected
           ? { expectedIdentityKey: expected.identityKey, expectedProcessedThroughDigest: expected.digest }
           : {}),
@@ -774,6 +492,9 @@ async function ingest(
     } catch (error) {
       if (error instanceof UsageLedgerRebuildRequiredError) throw error;
       if (callbackError !== null) throw callbackError;
+      // A stopped Home maintenance cancelled this refresh. That is the index giving up, not the
+      // ledger failing, so a reader that joined the refresh falls back to the streaming read.
+      if (signal?.aborted) throw error;
       // A ledger read failure is the authoritative read failing, not the index: surface it.
       throw new UsageFilterIndexSourceError(error);
     }
@@ -805,6 +526,7 @@ function snapshotFrom(meta: IndexMeta, ingestedRows: number, ingestPasses: numbe
     indexedRows: meta.indexedRows,
     invalidRows: meta.invalidRows,
     oversizedRows: meta.oversizedRows,
+    tornSuffix: meta.tornSuffix,
     minTimestamp: meta.minTimestamp,
     maxTimestamp: meta.maxTimestamp,
     ingestPasses,
@@ -831,25 +553,13 @@ function discardGeneration(db: Database, generation: string): void {
   db.query("DELETE FROM usage_filter_index_generations WHERE generation = ?").run(generation);
 }
 
-/** Whether the process that staged a generation is still running. EPERM means it exists. */
+/** Whether the process that staged a generation may still run: false only on ESRCH. */
 function processAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return errorCode(error) === "EPERM";
-  }
+  return holderPidMayBeAlive(pid);
 }
 
-/**
- * Record the writer that owns a staging generation.
- *
- * The lease is written before the first staged row and removed with the rows, so a generation
- * with rows but no lease cannot belong to a live writer. Reclamation uses the recorded pid as
- * owner evidence; a timestamp alone never deletes a generation whose writer is alive.
- */
 function beginStaging(db: Database, path: string, generation: string): void {
   // Registry and lease must become visible together: a reclaimer that saw the registry row
   // without the lease would treat a live writer's generation as abandoned.
@@ -878,15 +588,6 @@ function endLease(db: Database, generation: string): void {
   db.query("DELETE FROM usage_filter_index_writers WHERE generation = ?").run(generation);
 }
 
-/**
- * Remove staging generations left behind by writers that are gone.
- *
- * Every staging generation writes its lease before its first row and removes it with the rows,
- * so the lease table is the complete set of in-flight generations. A generation is reclaimed
- * only when it is not published and its recorded writer pid is dead; a live writer's staging is
- * never touched, which is what keeps this from repeating the multi-writer row loss it cleans up
- * after. The published generation never has a lease and is never a candidate.
- */
 function reclaimAbandonedStaging(db: Database, path: string, published: string): void {
   // Cheap pre-check without the write lock: most refreshes have nothing to reclaim.
   const generations = db.query(
@@ -938,15 +639,7 @@ interface PublishFence {
   indexedOffset: number;
 }
 
-/**
- * Publish one consistent meta snapshot, fenced on the watermark the writer started from.
- *
- * The fence covers the generation and its cursor: a stale append that started at an older offset
- * must not publish over a newer one, because that would regress the cursor and hide the rows in
- * between until the next read. Returns false when another writer moved the watermark first; the
- * caller then discards its staging set and retries. Pruning other generations happens here,
- * inside the fence, and never while they may still be the rows another writer is ingesting.
- */
+/** Publish one consistent meta snapshot, fenced on the watermark the writer started from. */
 function publish(
   db: Database,
   fence: PublishFence,
@@ -998,13 +691,14 @@ async function rebuild(
   dir: string,
   path: string,
   prior: IndexMeta,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot | null> {
   const staging = randomUUID();
   beginStaging(db, path, staging);
   let published = false;
   try {
     await testHooks?.afterStagingRegistered?.({ dbPath: path, generation: staging });
-    const result = await ingest(db, staging, 0, null, () => heartbeatLease(db, staging));
+    const result = await ingest(db, staging, 0, null, () => heartbeatLease(db, staging), signal);
     const next: IndexMeta = {
       schemaVersion: USAGE_FILTER_INDEX_SCHEMA_VERSION,
       generation: staging,
@@ -1016,6 +710,7 @@ async function rebuild(
       oversizedRows: result.scan.oversizedRows,
       minTimestamp: result.minTimestamp,
       maxTimestamp: result.maxTimestamp,
+      tornSuffix: result.scan.tornSuffix,
     };
     await testHooks?.beforePublish?.({
       dbPath: path,
@@ -1025,6 +720,8 @@ async function rebuild(
     // The ledger this ingest read is the live home's; publishing it under another home would
     // mix two installations.
     assertHomeUnchanged(dir);
+    // A stopped Home maintenance never publishes after its owner released it.
+    signal?.throwIfAborted();
     if (!publish(db, { generation: prior.generation, indexedOffset: prior.indexedOffset }, next)) {
       return null;
     }
@@ -1046,21 +743,25 @@ async function append(
   dir: string,
   path: string,
   meta: IndexMeta,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot | null> {
   const result = await ingest(db, meta.generation, meta.indexedOffset, {
     identityKey: usageLogIdentityKey(meta.revision),
     digest: meta.digest,
-  });
+  }, undefined, signal);
   const next: IndexMeta = {
     ...meta,
     revision: result.scan.revision,
     indexedOffset: result.scan.processedThroughBytes,
     digest: result.scan.processedThroughDigest,
     indexedRows: meta.indexedRows + result.rows,
-    invalidRows: meta.invalidRows + result.scan.invalidRows,
-    oversizedRows: meta.oversizedRows + result.scan.oversizedRows,
+    // The append re-read the suffix the previous scan left unterminated, so its old diagnostic is
+    // replaced: a line the writer has since finished must stop counting as torn.
+    invalidRows: meta.invalidRows - (meta.tornSuffix === "invalid" ? 1 : 0) + result.scan.invalidRows,
+    oversizedRows: meta.oversizedRows - (meta.tornSuffix === "oversized" ? 1 : 0) + result.scan.oversizedRows,
     minTimestamp: earlier(meta.minTimestamp, result.minTimestamp),
     maxTimestamp: later(meta.maxTimestamp, result.maxTimestamp),
+    tornSuffix: result.scan.tornSuffix,
   };
   await testHooks?.beforePublish?.({
     dbPath: path,
@@ -1068,6 +769,7 @@ async function append(
     publishedGeneration: meta.generation,
   });
   assertHomeUnchanged(dir);
+  signal?.throwIfAborted();
   if (!publish(db, { generation: meta.generation, indexedOffset: meta.indexedOffset }, next)) {
     return null;
   }
@@ -1076,17 +778,44 @@ async function append(
   return snapshotFrom(next, result.rows, ingestPassesFor(path));
 }
 
-/**
- * Bring the projection up to the ledger's current EOF, appending only new complete rows.
- *
- * A same-size file whose revision metadata moved is a rewrite or replacement, not an append,
- * so it rebuilds. An append is verified by the scanner's boundary digest before any of its
- * rows are retained. Returns null when another writer won the publish race.
- */
+// Verify that the live ledger at `meta.revision` still matches the persisted 64 KiB boundary digest
+// before accepting a macOS/APFS reboot `st_dev` change.
+function verifyDriftedBoundaryMatches(
+  meta: IndexMeta,
+  options: { requireExactRevision?: boolean } = {},
+): boolean {
+  if (!meta.revision) return false;
+  let ledger: UsageLedgerFile;
+  try {
+    ledger = openUsageLedger(meta.revision.path);
+  } catch {
+    return false;
+  }
+  try {
+    const expectedIdentity = usageLogIdentityKey(meta.revision);
+    const expectedRevision = options.requireExactRevision ? usageLogRevisionKey(meta.revision) : null;
+    const matchesExpected = (candidate: UsageLogRevision | null): boolean => (
+      candidate !== null
+      && candidate.path === meta.revision!.path
+      && usageLogIdentityKey(candidate) === expectedIdentity
+      && candidate.size >= meta.revision!.size
+      && (expectedRevision === null || usageLogRevisionKey(candidate) === expectedRevision)
+    );
+    if (!matchesExpected(ledger.revision())) return false;
+    if (!usageLedgerBoundaryMatchesSync(ledger, meta.indexedOffset, meta.digest)) return false;
+    testHooks?.afterDriftedBoundaryRead?.({ path: meta.revision.path });
+    return matchesExpected(ledger.revision()) && matchesExpected(currentUsageLogRevision());
+  } finally {
+    ledger.close();
+  }
+}
+
+/** Bring the projection up to the ledger's current EOF, appending only new complete rows. */
 async function refreshOnce(
   db: Database,
   dir: string,
   path: string,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot | null> {
   assertHomeUnchanged(dir);
   const meta = readMeta(db);
@@ -1094,28 +823,59 @@ async function refreshOnce(
   const revision = currentUsageLogRevision();
   if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_VERSION
     || !meta.generation
-    || usageLogIdentityKey(meta.revision) !== usageLogIdentityKey(revision)) {
-    return rebuildOrRetry(db, dir, path, meta);
+    || !persistedUsageLogIdentityMatches(meta.revision, revision)) {
+    return rebuildOrRetry(db, dir, path, meta, signal);
   }
   if (revision === null) return snapshotFrom(meta, 0, ingestPassesFor(path));
+  const reconciledRevision = reconcilePersistedUsageLogRevision(meta.revision, revision);
+  const devDrifted = meta.revision !== null && reconciledRevision !== null
+    && meta.revision.dev !== reconciledRevision.dev;
+  const reconciledMeta: IndexMeta = devDrifted
+    ? { ...meta, revision: reconciledRevision }
+    : meta;
   // Growth is measured against the physical size the snapshot recorded, not the processed
   // boundary: a torn suffix leaves the file larger than the boundary without being new content,
   // and treating that as growth would let a same-size rewrite masquerade as an append.
   const recordedSize = meta.revision?.size ?? 0;
-  if (revision.size < recordedSize) return rebuildOrRetry(db, dir, path, meta);
+  if (revision.size < recordedSize) return rebuildOrRetry(db, dir, path, meta, signal);
+  // A projection from before the torn suffix was recorded may still count a line the writer has
+  // since finished, and an idle ledger would keep that warning forever. Only a rebuild can tell;
+  // it runs once, and a projection without diagnostics keeps its rows.
+  if (meta.tornSuffix === "unknown" && (meta.invalidRows > 0 || meta.oversizedRows > 0)) {
+    return rebuildOrRetry(db, dir, path, meta, signal);
+  }
   if (revision.size === recordedSize) {
-    if (meta.revision && usageLogRevisionKey(meta.revision) === usageLogRevisionKey(revision)) {
-      return snapshotFrom(meta, 0, ingestPassesFor(path));
+    if (reconciledRevision && usageLogRevisionKey(reconciledRevision) === usageLogRevisionKey(revision)) {
+      if (devDrifted) {
+        if (!verifyDriftedBoundaryMatches(reconciledMeta, { requireExactRevision: true })) {
+          // If the same ledger simply grew during boundary verification, retry so refreshOnce
+          // takes the append path rather than forcing a full rebuild.
+          const latest = currentUsageLogRevision();
+          if (latest
+            && usageLogIdentityKey(latest) === usageLogIdentityKey(reconciledMeta.revision)
+            && latest.size > recordedSize) {
+            return null;
+          }
+          return rebuildOrRetry(db, dir, path, meta, signal);
+        }
+        assertHomeUnchanged(dir);
+        signal?.throwIfAborted();
+        if (!publish(db, { generation: meta.generation, indexedOffset: meta.indexedOffset }, reconciledMeta)) {
+          return null;
+        }
+        hardenSidecars(path);
+      }
+      return snapshotFrom(reconciledMeta, 0, ingestPassesFor(path));
     }
-    return rebuildOrRetry(db, dir, path, meta);
+    return rebuildOrRetry(db, dir, path, meta, signal);
   }
   try {
-    return await append(db, dir, path, meta);
+    return await append(db, dir, path, reconciledMeta, signal);
   } catch (error) {
     // The append suffix failed the boundary digest: the ledger was rewritten under the
     // projection, so the answer is a full rebuild, not another attempt at the same suffix.
     if (error instanceof UsageLedgerRebuildRequiredError) {
-      return rebuildOrRetry(db, dir, path, meta);
+      return rebuildOrRetry(db, dir, path, meta, signal);
     }
     throw error;
   }
@@ -1126,9 +886,10 @@ async function rebuildOrRetry(
   dir: string,
   path: string,
   meta: IndexMeta,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot | null> {
   try {
-    return await rebuild(db, dir, path, meta);
+    return await rebuild(db, dir, path, meta, signal);
   } catch (error) {
     if (error instanceof UsageLedgerRebuildRequiredError) return null;
     throw error;
@@ -1139,11 +900,12 @@ async function refreshWithRetry(
   db: Database,
   dir: string,
   path: string,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot> {
   let lastError: unknown;
   for (let attempt = 0; attempt < MAX_REFRESH_ATTEMPTS; attempt += 1) {
     try {
-      const snapshot = await refreshOnce(db, dir, path);
+      const snapshot = await refreshOnce(db, dir, path, signal);
       if (snapshot) return snapshot;
     } catch (error) {
       if (error instanceof UsageLedgerRebuildRequiredError) {
@@ -1168,16 +930,17 @@ async function refreshWithRetry(
 async function refreshUsageFilterIndex(
   dir: string,
   path: string,
+  signal?: AbortSignal,
 ): Promise<UsageFilterIndexSnapshot> {
   if (ingestFlight?.path === path) return ingestFlight.promise;
   const promise = (async () => {
     const db = openIndexForWrite(dir, path);
     try {
       if (rebuildRequestedPaths.delete(path)) {
-        const rebuilt = await rebuild(db, dir, path, readMeta(db));
-        return rebuilt ?? await refreshWithRetry(db, dir, path);
+        const rebuilt = await rebuild(db, dir, path, readMeta(db), signal);
+        return rebuilt ?? await refreshWithRetry(db, dir, path, signal);
       }
-      return await refreshWithRetry(db, dir, path);
+      return await refreshWithRetry(db, dir, path, signal);
     } finally {
       // A reader in another process can still pin the WAL; then this checkpoint is partial (SQLite
       // reports that as a result row, not an error) and a later writer's TRUNCATE empties it once
@@ -1187,6 +950,8 @@ async function refreshUsageFilterIndex(
     }
   })();
   ingestFlight = { path, promise };
+  // A passive read waits for this instead of streaming the ledger past a projection it cannot use.
+  trackHomeUsageFilterIndexWork(path, promise);
   try {
     return await promise;
   } finally {
@@ -1201,17 +966,7 @@ interface CandidateBranch {
   values: Array<string | number>;
 }
 
-/**
- * One branch of the candidate select. `paged` adds the keyset bound `byte_offset > ?`; the caller
- * appends the cursor value at the end of each branch's values.
- *
- * Every branch is served by an index whose key order is `(generation, <equality prefix>,
- * byte_offset, ...)`, so `ORDER BY byteOffset` walks the index and the `LIMIT` stops the scan.
- * That is the whole point of the split: a compound `UNION` cannot keep that order, because
- * SQLite sorts each compound operand, so the previous single-statement pager re-materialized and
- * sorted the entire candidate range on every page. The branches are merged in JS by offset
- * instead, which keeps the one ascending-order contract the accumulator and the tests rely on.
- */
+/** One branch of the candidate select. */
 function candidateBranches(
   query: UsageFilterIndexQuery,
   snapshot: UsageFilterIndexSnapshot,
@@ -1248,12 +1003,7 @@ function candidateBranches(
     }
   }
   const client = query.sourceFilter?.client;
-  // Each alternative is its own index-friendly predicate. Keeping the Codex and unknown
-  // expansions as an OR inside one scan made SQLite walk the whole generation; as separate
-  // branches each one searches the client index. The Codex roster is expanded one label per
-  // branch for the same reason a pager needs it: `client IN (...)` matches across several key
-  // values, so SQLite cannot also deliver ascending `byte_offset` from the index and sorts the
-  // whole match set on every page. Separate equalities keep each branch a single ordered seek.
+  // Each alternative is its own index-friendly predicate.
   const clientAlternatives: Array<{ clauses: string[]; values: Array<string | number> }> = [];
   if (client === "codex") {
     for (const label of USAGE_CODEX_CLIENT_LABELS) {
@@ -1308,10 +1058,8 @@ function candidateBranches(
       };
     });
   }
-  // Drive from the attribution index rather than scanning the row range: SQLite's default
-  // estimate otherwise prefers the row primary key, which examines every row in the ledger.
-  // A provider+model equality pair uses the tight `(provider, model, byte_offset)` index; a lone
-  // provider or model still needs an offset-ordered index or the page would sort every match.
+  // Drive from the attribution index rather than scanning the row range: SQLite's default estimate
+  // otherwise prefers the row primary key, which examines every row in the ledger.
   const attrIndex = query.provider !== null && query.model !== null
     ? "idx_usage_attr_provider"
     : query.provider !== null
@@ -1350,22 +1098,16 @@ function rowAccessIndexWithoutClient(query: UsageFilterIndexQuery): string | nul
   const device = query.sourceFilter?.device;
   if (device?.kind === "no-key" || device?.kind === "key") return "idx_usage_rows_key";
   if (device?.kind === "unconfigured") return "idx_usage_rows_admission";
-  // The window is a residual predicate over a byte-offset-ordered index rather than a seek into
-  // a timestamp-ordered one. A timestamp prefix cannot also deliver ascending `byte_offset`
-  // without sorting, so the choice is a sort of every match on every page or one monotonic pass
-  // over the generation's index entries; the latter is what a streaming scan would cost anyway.
+  // The window is a residual predicate over a byte-offset-ordered index rather than a seek into a
+  // timestamp-ordered one.
   if (query.window) return "idx_usage_rows_window";
   return null;
 }
 
 export const CANDIDATE_PAGE_SIZE = 2_000;
 
-/**
- * The page statements behind the candidate pager: each branch seeks from the page cursor and
- * stops at the page size, so a late page reads at most `CANDIDATE_PAGE_SIZE` rows per branch and
- * never sorts. The pager merges the branch pages by offset; the cursor value is appended at the
- * end of each branch's values, followed by the page size, when the statement runs.
- */
+// The page statements behind the candidate pager: each branch seeks from the page cursor and stops at the
+// page size, so a late page reads at most `CANDIDATE_PAGE_SIZE` rows per branch and never sorts.
 function candidatePageStatements(
   query: UsageFilterIndexQuery,
   snapshot: UsageFilterIndexSnapshot,
@@ -1377,17 +1119,7 @@ function candidatePageStatements(
   }));
 }
 
-/**
- * Keyset pager over the candidate select: bounded pages, each validated in its own transaction.
- *
- * Each branch is its own statement so its index order supplies `ORDER BY byteOffset`, and each
- * keeps its own fetch cursor plus the rows it fetched but the last page did not need. Those rows
- * are carried into the next page instead of being fetched again: the whole read therefore touches
- * each candidate about once, bounded by one page of surplus per branch, and never grows with the
- * number of pages already served. Merging the branch heads yields one ascending, de-duplicated
- * page; an offset that appears in two branches is emitted once because every head at that value is
- * consumed together.
- */
+/** Keyset pager over the candidate select: bounded pages, each validated in its own transaction. */
 function candidatePager(
   db: Database,
   snapshot: UsageFilterIndexSnapshot,
@@ -1409,10 +1141,8 @@ function candidatePager(
   let cursor = startCursor;
   const pager = {
     candidateRows: 0,
-    /**
-     * Returns the next bounded page of ascending offsets, re-validating schema and generation
-     * inside its own transaction; a changed generation throws `UsageLedgerRebuildRequiredError`.
-     */
+    // Returns the next bounded page of ascending offsets, re-validating schema and generation inside its
+    // own transaction; a changed generation throws `UsageLedgerRebuildRequiredError`.
     nextPage(): number[] {
       try {
         db.exec("BEGIN");
@@ -1484,15 +1214,14 @@ function hasPublishedRows(db: Database, generation: string): boolean {
     .get(generation) !== null;
 }
 
-/**
- * Refreshes the projection, then returns a paged reader for the published generation. Throws
- * `UsageLedgerRebuildRequiredError` when the published meta moved under the open.
- */
-async function readActive(
-  dir: string,
-  path: string,
-  query: UsageFilterIndexQuery,
-): Promise<UsageFilterCandidateRead> {
+/** A validated, open handle on the published generation; the caller closes `db`. */
+interface PublishedProjection {
+  db: Database;
+  snapshot: UsageFilterIndexSnapshot;
+}
+
+/** Refreshes the projection, then opens the published generation. */
+async function openActive(dir: string, path: string): Promise<PublishedProjection> {
   const refreshed = await refreshUsageFilterIndex(dir, path);
   testHooks?.afterRefresh?.({ dbPath: path });
   const db = openIndexForRead(path);
@@ -1516,14 +1245,8 @@ async function readActive(
         requestUsageFilterIndexRebuild();
         throw new UsageLedgerRebuildRequiredError("content_changed");
       }
-      const pager = candidatePager(db, snapshot, query);
       db.exec("COMMIT");
-      return {
-        snapshot,
-        get candidateRows() { return pager.candidateRows; },
-        nextPage: () => pager.nextPage(),
-        close: () => db.close(),
-      };
+      return { db, snapshot };
     } catch (error) {
       try { db.exec("ROLLBACK"); } catch { /* nothing to roll back */ }
       throw error;
@@ -1534,34 +1257,53 @@ async function readActive(
   }
 }
 
-/**
- * Refresh the projection, then select the candidate offsets for one filter.
- *
- * Returns null when the projection cannot be used -- a foreign file at its path, an unsafe or
- * unwritable path, a full disk, or sustained write contention -- so the caller falls back to
- * the streaming read. A failure to read `usage.jsonl` itself is rethrown: that is the
- * authoritative source failing, not the acceleration.
- */
+/** Wraps an open projection in the keyset pager; the reader owns and closes the handle. */
+function candidateReader(
+  { db, snapshot }: PublishedProjection,
+  query: UsageFilterIndexQuery,
+): UsageFilterCandidateRead {
+  try {
+    const pager = candidatePager(db, snapshot, query);
+    return {
+      snapshot,
+      get candidateRows() { return pager.candidateRows; },
+      nextPage: () => pager.nextPage(),
+      close: () => db.close(),
+    };
+  } catch (error) {
+    db.close();
+    throw error;
+  }
+}
+
+/** Refresh the projection, then select the candidate offsets for one filter. */
 export async function readUsageFilterCandidates(
   query: UsageFilterIndexQuery,
 ): Promise<UsageFilterCandidateRead | null> {
+  return withActiveProjection(projection => candidateReader(projection, query));
+}
+
+// Refresh and open the published projection, retrying a moved publish or brief contention, then hand it
+// to `use`, which owns the handle.
+async function withActiveProjection<T>(
+  use: (projection: PublishedProjection) => T | Promise<T>,
+): Promise<T | null> {
   // Capture the home once: every open and ownership registration for this call must target the
   // directory the flight was keyed on, even if the environment changes mid-flight.
   const dir = getConfigDir();
   const path = usageFilterIndexPath(dir);
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await readActive(dir, path, query);
+      return await use(await openActive(dir, path));
     } catch (error) {
       if (error instanceof UsageFilterIndexSourceError) throw error;
       // A changed home never heals on a re-check; every later open targets the new directory.
       if (error instanceof UsageFilterIndexHomeChangedError) {
         return null;
       }
-      // A foreign classification or unsafe-path flag can still be a transient view: the file at
-      // this path can be replaced mid-flight, or a sidecar appears or vanishes mid-stat while
-      // another writer transacts. Give them the short re-check schedule before degrading, exactly
-      // like a moved publish.
+      // A foreign classification or unsafe-path flag can still be a transient view: the file at this path
+      // can be replaced mid-flight, or a sidecar appears or vanishes mid-stat while another writer
+      // transacts.
       if (error instanceof UsageLedgerRebuildRequiredError
         || error instanceof UsageFilterIndexForeignError
         || error instanceof UnsafeSqlitePathError) {
@@ -1591,12 +1333,135 @@ export async function readUsageFilterCandidates(
   }
 }
 
-/**
- * Read the projection without writing anything, for a passive management read.
- *
- * Returns null unless the projection is current for the exact ledger revision, in which case
- * the caller keeps its streaming read. No database, WAL or ownership write happens here.
- */
+/** One distinct source combination in a window and how many rows carry it. */
+export interface UsageSourceGroup {
+  client: string | null;
+  surface: string | null;
+  apiKeyId: string | null;
+  admissionKind: string | null;
+  requests: number;
+}
+
+export interface UsageSourceGroupRead {
+  snapshot: UsageFilterIndexSnapshot;
+  groups: UsageSourceGroup[];
+}
+
+/** Ledger bytes folded per SQL statement; each slice is its own short transaction. */
+export const USAGE_SOURCE_GROUP_SLICE_BYTES = 32 * 1024 * 1024;
+/** More distinct combinations than this means the projection is not the right tool; stream. */
+export const MAX_USAGE_SOURCE_GROUPS = 65_536;
+
+/** Count rows per (client, surface, API key, admission) combination inside `window`. */
+export async function readUsageSourceGroups(window: UsageTimeWindow): Promise<UsageSourceGroupRead | null> {
+  return withActiveProjection(async ({ db, snapshot }) => {
+    try {
+      const statement = db.query(
+        "SELECT client, surface, api_key_id AS apiKeyId, admission_kind AS admissionKind, COUNT(*) AS requests "
+        + "FROM usage_rows WHERE generation = ? AND byte_offset >= ? AND byte_offset < ? "
+        + "AND timestamp >= ? AND timestamp <= ? GROUP BY client, surface, api_key_id, admission_kind",
+      );
+      const groups = new Map<string, UsageSourceGroup>();
+      for (let start = 0; start < snapshot.indexedOffset; start += USAGE_SOURCE_GROUP_SLICE_BYTES) {
+        if (start > 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        const end = Math.min(start + USAGE_SOURCE_GROUP_SLICE_BYTES, snapshot.indexedOffset);
+        db.exec("BEGIN");
+        try {
+          const meta = readMeta(db);
+          if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_VERSION || meta.generation !== snapshot.generation) {
+            throw new UsageLedgerRebuildRequiredError("content_changed");
+          }
+          const rows = statement.all(snapshot.generation, start, end, window.since, window.until) as UsageSourceGroup[];
+          db.exec("COMMIT");
+          for (const row of rows) {
+            const key = JSON.stringify([row.client, row.surface, row.apiKeyId, row.admissionKind]);
+            const existing = groups.get(key);
+            if (existing) existing.requests += row.requests;
+            else groups.set(key, { ...row });
+          }
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch { /* nothing to roll back */ }
+          if (isCorruptError(error)) requestUsageFilterIndexRebuild();
+          throw error;
+        }
+        if (groups.size > MAX_USAGE_SOURCE_GROUPS) return null;
+      }
+      // The slices yielded: a ledger replaced or rewritten meanwhile (retention, a restore) has not
+      // been re-indexed yet, so these counts may include rows it no longer holds. The same check
+      // the candidate reader runs before trusting its offsets raises a rebuild, which retries.
+      await readUsageLedgerRowsAtOffsets({
+        offsets: [],
+        expectedIdentityKey: snapshot.identityKey,
+        expectedRevisionKey: usageLogRevisionKey(snapshot.revision),
+        expectedProcessedThroughBytes: snapshot.indexedOffset,
+        expectedProcessedThroughDigest: snapshot.processedThroughDigest,
+        expectedFileSize: snapshot.revision?.size,
+      });
+      return { snapshot, groups: [...groups.values()] };
+    } finally {
+      db.close();
+    }
+  });
+}
+
+export interface UsageApiKeyRollupGroup {
+  apiKeyId: string;
+  totalRequests: number;
+  requests7d: number;
+  lastUsedAt: number | null;
+}
+
+/** Group attribution in bounded slices of the validated published projection. */
+export async function readUsageApiKeyRollupGroups(configuredIds: string[], cutoff: number): Promise<{
+  snapshot: UsageFilterIndexSnapshot;
+  groups: UsageApiKeyRollupGroup[];
+  attributionSince: number | null;
+} | null> {
+  const ids = [...new Set(configuredIds.filter(Boolean))];
+  if (configuredIds.length > 900) return null;
+  return withActiveProjection(async ({ db, snapshot }) => {
+    try {
+      const usable = "timestamp BETWEEN -8640000000000000 AND 8640000000000000";
+      const groupStatement = ids.length ? db.query(
+        `SELECT api_key_id AS apiKeyId, COUNT(*) AS totalRequests, SUM(CASE WHEN ${usable} AND timestamp >= ? THEN 1 ELSE 0 END) AS requests7d, MAX(CASE WHEN ${usable} THEN timestamp END) AS lastUsedAt, SUM(CASE WHEN ${usable} AND (timestamp < -62167219200000 OR timestamp >= 253402300800000) THEN 1 ELSE 0 END) AS extendedYears FROM usage_rows WHERE generation = ? AND byte_offset >= ? AND byte_offset < ? AND admission_kind = 'configured' AND api_key_id IN (${ids.map(() => "?").join(",")}) GROUP BY api_key_id`,
+      ) : null;
+      const sinceStatement = db.query(`SELECT MIN(timestamp) AS since FROM usage_rows WHERE generation = ? AND byte_offset >= ? AND byte_offset < ? AND admission_kind IS NOT NULL AND admission_kind != '' AND ${usable}`);
+      const groups = new Map<string, UsageApiKeyRollupGroup>();
+      let attributionSince: number | null = null;
+      for (let start = 0; start < snapshot.indexedOffset; start += USAGE_SOURCE_GROUP_SLICE_BYTES) {
+        if (start > 0) await new Promise<void>(resolve => setTimeout(resolve, 0));
+        const end = Math.min(start + USAGE_SOURCE_GROUP_SLICE_BYTES, snapshot.indexedOffset);
+        db.exec("BEGIN");
+        try {
+          const meta = readMeta(db);
+          if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_VERSION || meta.generation !== snapshot.generation) throw new UsageLedgerRebuildRequiredError("content_changed");
+          const rows = groupStatement ? groupStatement.all(cutoff, snapshot.generation, start, end, ...ids) as (UsageApiKeyRollupGroup & { extendedYears: number })[] : [];
+          const since = (sinceStatement.get(snapshot.generation, start, end) as { since: number | null }).since;
+          db.exec("COMMIT");
+          if (since !== null && (attributionSince === null || since < attributionSince)) attributionSince = since;
+          // The accumulator compares ISO strings; extended years do not sort chronologically.
+          if (rows.some(row => row.extendedYears > 0)) return null;
+          for (const row of rows) {
+            const old = groups.get(row.apiKeyId);
+            if (!old) groups.set(row.apiKeyId, { apiKeyId: row.apiKeyId, totalRequests: row.totalRequests, requests7d: row.requests7d, lastUsedAt: row.lastUsedAt });
+            else {
+              old.totalRequests += row.totalRequests; old.requests7d += row.requests7d;
+              if (row.lastUsedAt !== null && (old.lastUsedAt === null || row.lastUsedAt > old.lastUsedAt)) old.lastUsedAt = row.lastUsedAt;
+            }
+          }
+        } catch (error) {
+          try { db.exec("ROLLBACK"); } catch { /* nothing to roll back */ }
+          if (isCorruptError(error)) requestUsageFilterIndexRebuild();
+          throw error;
+        }
+      }
+      await readUsageLedgerRowsAtOffsets({ offsets: [], expectedIdentityKey: snapshot.identityKey, expectedRevisionKey: usageLogRevisionKey(snapshot.revision), expectedProcessedThroughBytes: snapshot.indexedOffset, expectedProcessedThroughDigest: snapshot.processedThroughDigest, expectedFileSize: snapshot.revision?.size });
+      return { snapshot, groups: [...groups.values()], attributionSince };
+    } finally { db.close(); }
+  });
+}
+
+/** Read the projection without writing anything, for a passive management read. */
 export async function readUsageFilterCandidatesPassive(
   query: UsageFilterIndexQuery,
 ): Promise<UsageFilterCandidateRead | null> {
@@ -1624,13 +1489,22 @@ export async function readUsageFilterCandidatesPassive(
       if (meta.schemaVersion !== USAGE_FILTER_INDEX_SCHEMA_VERSION || !meta.generation) {
         throw new UsageLedgerRebuildRequiredError("content_changed");
       }
-      if (usageLogIdentityKey(meta.revision) !== usageLogIdentityKey(revision)
-        || !revision
-        || meta.indexedOffset !== revision.size
-        || usageLogRevisionKey(meta.revision) !== usageLogRevisionKey(revision)) {
+      if (!revision
+        || !persistedUsageLogIdentityMatches(meta.revision, revision)
+        || revision.size < meta.indexedOffset
+        || (meta.tornSuffix === "unknown" && (meta.invalidRows > 0 || meta.oversizedRows > 0))) {
         throw new UsageLedgerRebuildRequiredError("content_changed");
       }
-      const snapshot = snapshotFrom(meta, 0, 0);
+      const reconciledRevision = reconcilePersistedUsageLogRevision(meta.revision, revision);
+      const devDrifted = meta.revision !== null && reconciledRevision !== null
+        && meta.revision.dev !== reconciledRevision.dev;
+      const effectiveMeta: IndexMeta = devDrifted
+        ? { ...meta, revision: reconciledRevision }
+        : meta;
+      if (devDrifted && !verifyDriftedBoundaryMatches(effectiveMeta)) {
+        throw new UsageLedgerRebuildRequiredError("content_changed");
+      }
+      const snapshot = snapshotFrom(effectiveMeta, 0, 0);
       // The exact revision match above already proves the ledger is the one indexed; the
       // empty read keeps the passive path on the same validation as the active one.
       await readUsageLedgerRowsAtOffsets({
@@ -1652,7 +1526,9 @@ export async function readUsageFilterCandidatesPassive(
         snapshot,
         get candidateRows() { return pager.candidateRows; },
         nextPage: () => pager.nextPage(),
-        close: () => db.close(),
+        close: () => {
+          db.close();
+        },
       };
     } catch (error) {
       try { db.exec("ROLLBACK"); } catch { /* read-only transaction */ }
@@ -1665,13 +1541,7 @@ export async function readUsageFilterCandidatesPassive(
   }
 }
 
-/**
- * Test seam: the SQLite plan for one filter's candidate statements, one labeled block per branch.
- * `paged` explains the statement the pager actually runs, including its keyset bound and `LIMIT`;
- * the unpaged form is the same branch without the cursor. Neither form may sort: an index-ordered
- * branch is the contract that keeps a page proportional to its page size rather than to the
- * candidate set.
- */
+/** Test seam: the SQLite plan for one filter's candidate statements, one labeled block per branch. */
 export function usageFilterCandidatePlan(
   query: UsageFilterIndexQuery,
   options: { paged?: boolean } = {},
@@ -1698,9 +1568,143 @@ export function usageFilterCandidatePlan(
   }
 }
 
-/** Test seam: simulate a crash or a competing writer at the publish boundary. */
 export function setUsageFilterIndexTestHooksForTests(hooks: UsageFilterIndexTestHooks | null): void {
   testHooks = hooks;
+}
+
+/** What a passive read would find at the projection path, read without writing anything. */
+export type UsageFilterIndexHealth =
+  | { state: "missing"; ledgerBytes: number }
+  | { state: "foreign" }
+  | { state: "busy" }
+  | {
+    state: "stale";
+    reason: "schema" | "unpublished" | "ledger_replaced" | "diagnostics" | "rows_missing" | "unreadable";
+  }
+  | { state: "current"; lagBytes: number };
+
+export function inspectUsageFilterIndexHealth(): UsageFilterIndexHealth {
+  const path = indexPathForCurrentHome();
+  if (!existsSync(path)) return { state: "missing", ledgerBytes: usageLedgerStoredBytes() };
+  let ledger: UsageLedgerFile | undefined;
+  let db: Database;
+  try {
+    db = new Database(path, { readonly: true });
+  } catch (error) {
+    return isBusyError(error) ? { state: "busy" } : { state: "stale", reason: "unreadable" };
+  }
+  try {
+    // One read transaction: the meta and the row check must describe the same published state, or
+    // a sibling process publishing in between makes a healthy projection look rowless.
+    db.exec("BEGIN");
+    const classification = classifyDatabase(db);
+    if (classification === "foreign") return { state: "foreign" };
+    if (classification === "fresh") return { state: "stale", reason: "unpublished" };
+    // The stored version alone is not enough: a projection missing one of its tables is one the
+    // passive reader rejects, and the active refresh repairs it through ensureSchema.
+    if (!schemaIsCurrent(db)) return { state: "stale", reason: "schema" };
+    const meta = readMeta(db);
+    if (!meta.generation) return { state: "stale", reason: "unpublished" };
+    testHooks?.afterHealthMetaRead?.({ dbPath: path, generation: meta.generation });
+    // One open ledger for all questions, because dropped parts move the offsets.
+    try { ledger = openUsageLedger(); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    const revision = ledger?.revision() ?? null;
+    // A projection of a ledger that has since disappeared is stale; the refresh republishes it empty.
+    if (!ledger || !revision) return meta.revision ? { state: "stale", reason: "ledger_replaced" } : { state: "current", lagBytes: 0 };
+    // Mirrors refreshOnce: growth is measured against the physical size the snapshot recorded, so a
+    // shrink, or a same-size file whose revision moved, is a rewrite and needs a rebuild.
+    const reconciledRevision = reconcilePersistedUsageLogRevision(meta.revision, revision);
+    const devDrifted = meta.revision !== null && reconciledRevision !== null
+      && meta.revision.dev !== reconciledRevision.dev;
+    const recordedSize = meta.revision?.size ?? 0;
+    if (!persistedUsageLogIdentityMatches(meta.revision, revision)
+      || revision.size < meta.indexedOffset
+      || revision.size < recordedSize
+      || (revision.size === recordedSize && usageLogRevisionKey(reconciledRevision) !== usageLogRevisionKey(revision))) {
+      return { state: "stale", reason: "ledger_replaced" };
+    }
+    let verifiedSize = revision.size;
+    if (devDrifted) {
+      const liveIdentity = usageLogIdentityKey(revision);
+      let checkedRevision = revision;
+      let boundaryVerified = false;
+      for (let attempt = 0; attempt < 2; attempt += 1) {
+        if (!usageLedgerBoundaryMatchesSync(ledger, meta.indexedOffset, meta.digest)) {
+          return { state: "stale", reason: "ledger_replaced" };
+        }
+        if (attempt === 0) testHooks?.afterDriftedBoundaryRead?.({ path: checkedRevision.path });
+        const afterOpened = ledger.revision();
+        const afterPath = currentUsageLogRevision();
+        const sameLiveLedger = (candidate: UsageLogRevision | null): candidate is UsageLogRevision => (
+          candidate !== null
+          && candidate.path === revision.path
+          && usageLogIdentityKey(candidate) === liveIdentity
+          && candidate.size >= meta.indexedOffset
+          && candidate.size >= recordedSize
+        );
+        if (!sameLiveLedger(afterOpened) || !sameLiveLedger(afterPath)) {
+          return { state: "stale", reason: "ledger_replaced" };
+        }
+        const checkedKey = usageLogRevisionKey(checkedRevision);
+        const afterOpenedKey = usageLogRevisionKey(afterOpened);
+        const afterPathKey = usageLogRevisionKey(afterPath);
+        if (afterOpenedKey === checkedKey && afterPathKey === checkedKey) {
+          verifiedSize = afterOpened.size;
+          boundaryVerified = true;
+          break;
+        }
+        if (afterOpenedKey !== afterPathKey) {
+          return { state: "stale", reason: "ledger_replaced" };
+        }
+        // The live ledger changed during verification (append or in-place edit); retry once
+        // against the new revision instead of treating size growth as proof of prefix stability.
+        checkedRevision = afterOpened;
+      }
+      if (!boundaryVerified) {
+        return { state: "stale", reason: "ledger_replaced" };
+      }
+    }
+    if (meta.tornSuffix === "unknown" && (meta.invalidRows > 0 || meta.oversizedRows > 0)) {
+      return { state: "stale", reason: "diagnostics" };
+    }
+    // Same guard as both readers: a published generation that lost its rows is never served.
+    if (meta.indexedRows > 0 && !hasPublishedRows(db, meta.generation)) {
+      return { state: "stale", reason: "rows_missing" };
+    }
+    return { state: "current", lagBytes: ledger.storedBytes(meta.indexedOffset, verifiedSize) };
+  } catch (error) {
+    return isBusyError(error) ? { state: "busy" } : { state: "stale", reason: "unreadable" };
+  } finally {
+    ledger?.close();
+    try { db.exec("ROLLBACK"); } catch { /* no transaction was open */ }
+    db.close();
+  }
+}
+
+/**
+ * The Home's own refresh of its projection, for its maintenance loop: rebuilds a stale or missing
+ * projection and appends a lagging one.
+ */
+export async function refreshUsageFilterIndexForHome(
+  options: { signal?: AbortSignal; rebuild?: boolean } = {},
+): Promise<UsageFilterIndexSnapshot> {
+  if (isPassiveRead()) throw new Error("a passive read cannot refresh the usage filter index");
+  options.signal?.throwIfAborted();
+  const dir = getConfigDir();
+  const path = usageFilterIndexPath(dir);
+  // A projection whose cursor still matches the ledger refreshes as unchanged; only an explicit
+  // request makes the refresh discard it.
+  if (options.rebuild) rebuildRequestedPaths.add(path);
+  const joined = ingestFlight?.path === path;
+  const refresh = refreshUsageFilterIndex(dir, path, options.signal);
+  const signal = options.signal;
+  if (!joined || !signal) return refresh;
+  // A refresh an active read started keeps running for that read; a stopped loop just stops waiting.
+  return new Promise<UsageFilterIndexSnapshot>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason);
+    signal.addEventListener("abort", onAbort, { once: true });
+    refresh.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+  });
 }
 
 /** Discard the projection on the next refresh; used when an offset no longer frames a row. */

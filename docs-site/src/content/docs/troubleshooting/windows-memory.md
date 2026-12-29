@@ -10,7 +10,7 @@ what is actually happening and what you can do about it, honestly.
 
 ## Root cause: upstream Bun runtime issues
 
-Older OpenCodex versions bundled Bun **1.3.14**. The issue table below records the investigation as of July 23, 2026; it is historical evidence, not a statement of current upstream issue status. The current package bundles Bun **1.4.4**, and the stream-capability gate recognizes stable Bun 1.4.0 or newer as carrying the async-pull cancellation fix. This does not prove that every source of Windows memory growth is resolved.
+Older OpenCodex versions bundled Bun **1.3.14**. The issue table below records the investigation as of July 23, 2026; it is historical evidence, not a statement of current upstream issue status. The current package bundles Bun **1.5.0**, and the stream-capability gate recognizes stable Bun 1.4.0 or newer as carrying the async-pull cancellation fix. This does not prove that every source of Windows memory growth is resolved.
 
 | Bun issue | State (checked 2026-07-23) |
 |---|---|
@@ -28,14 +28,28 @@ Bounded mitigation and visibility help diagnose retention; they do not establish
   rate-limited warning when observed memory crosses 4 GiB. Observed memory is
   the largest of RSS, `external`, and `arrayBuffers` (not their sum), because
   Windows working-set/RSS counters can under-report committed external
-  retention.
+  retention. When zero turns are active and free JavaScriptCore heap reserve
+  (`heapCapacity - heapSize` from `bun:jsc`) is at least 32 MiB, the watchdog
+  also runs a conservative idle `Bun.gc(true)` at most once every 60 seconds so
+  reclaimed reserve does not sit idle between bursts.
+- **Reclaim while other turns run** — overlapping sessions may never leave a
+  moment with zero active turns, so the watchdog also counts the decoded request
+  bodies of turns that ended, including history restored for
+  `previous_response_id`. Once they add up to 32 MiB, which one turn with many
+  screenshots can reach, it runs one `Bun.gc(true)` even if other turns are still
+  active ([#10279](https://github.com/lidge-jun/opencodex/issues/10279)). A full
+  collection briefly pauses the proxy. The next one therefore waits at least one
+  second and at least 20 times as long as the last one took, up to 60 seconds.
+  Sessions with small text requests rarely trigger it.
 - **`ocx doctor`** — a "Memory / runtime" section shows the *service*
   process's Bun version, RSS, external/ArrayBuffers counters, JS-heap context,
   and stream-mode decision. On older Bun 1.3.14 runtimes, `heapUsed` /
   `jscHeap` alone are not a leak discriminator; compare observed memory with
   `responseState` and repeated samples before assigning an app-level leak.
 - **`GET /api/system/memory`** — the same data over the authenticated
-  management API for dashboards or scripts. Alongside RSS/heap/external counters
+  management API for dashboards or scripts, including `watchdog.gcRuns` (the
+  cumulative count of collections this watchdog instance ran, idle or not).
+  Alongside RSS/heap/external counters
   it reports a scalar `responseState` block (entry count, total/largest
   serialized bytes, oldest-entry age) for the proxy's in-memory
   `previous_response_id` continuation store. This further attributes growth: a
@@ -110,7 +124,7 @@ restart it.
 
 ## Your options
 
-1. **Check the selected runtime and actual stream decision.** The current package bundles Bun 1.4.4 and the capability gate accepts stable releases from 1.4.0. Windows `auto` can already select bounded eager relay when applicable; another bundled update is not required to enable it. An explicit `legacy-tee` selection preserves tee. This does not prove every source of memory growth is fixed.
+1. **Check the selected runtime and actual stream decision.** The current package bundles Bun 1.5.0 and the capability gate accepts stable releases from 1.4.0. Windows `auto` can already select bounded eager relay when applicable; another bundled update is not required to enable it. An explicit `legacy-tee` selection preserves tee. This does not prove every source of memory growth is fixed.
 
 2. **Run a Bun runtime you trust with `OPENCODEX_BUN_PATH`.** Set the variable before launching `ocx` from that shell, then run `ocx service repair` to bake the selected runtime into the service definition. A later project `.env` does not change selection; changing the environment alone does not update an installed service.
 

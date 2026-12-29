@@ -1,13 +1,15 @@
 import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from "react";
 import { useI18n, type TFn, type Locale } from "../i18n/shared";
-import { EmptyState, Select } from "../ui";
+import { EmptyState, Notice, Select } from "../ui";
 import { IconRefresh } from "../icons";
 import { formatBytes } from "../format-bytes";
+import { formatTimestamp } from "../intl-formatters";
 import { NumberStepper } from "../components/NumberStepper";
 import { clampNumberDraft } from "../clamp-draft";
 import StorageWorkspace, {
   type StorageReport,
 } from "../components/storage-workspace/StorageWorkspace";
+import UsageLedgerCompressionCard from "../components/storage-workspace/UsageLedgerCompressionCard";
 import { readSessionListCache, writeSessionListCache } from "../session-list-cache";
 import { useDataSurface } from "../data-surface";
 import { DataSurfaceSkeleton, DataSurfaceStatus } from "../components/data-surface";
@@ -456,12 +458,6 @@ function QuarantineTrashPanel({
     }
   };
 
-  const formatWhen = (entry: TrashEntry) => {
-    const ms = entry.quarantinedAt ?? Number(entry.epoch.split("-")[0]);
-    if (!Number.isFinite(ms) || ms <= 0) return "—";
-    return new Date(ms).toLocaleString(locale);
-  };
-
   const modeLabel = (mode: TrashEntry["mode"]) => {
     if (mode === "permanent") return t("storage.trash.mode.permanent");
     if (mode === "quarantine") return t("storage.trash.mode.quarantine");
@@ -503,7 +499,7 @@ function QuarantineTrashPanel({
             <tbody>
               {entries.map(entry => (
                 <tr key={entry.id}>
-                  <td className="muted">{formatWhen(entry)}</td>
+                  <td className="muted">{formatTimestamp(entry.quarantinedAt ?? Number(entry.epoch.split("-")[0]), locale)}</td>
                   <td className="num">{entry.fileCount}</td>
                   <td className="num mono">{formatBytes(entry.bytes, locale)}</td>
                   <td className="muted">{modeLabel(entry.mode)}</td>
@@ -927,9 +923,6 @@ function AutoCleanupPolicyPanel({
     }
   };
 
-  const formatWhen = (ms: number | undefined) =>
-    ms === undefined ? t("storage.policy.never") : new Date(ms).toLocaleString(locale);
-
   if (loading && !policy) {
     return (
       <section className="storage-cleanup-pane">
@@ -941,7 +934,7 @@ function AutoCleanupPolicyPanel({
   if (!policy) {
     return (
       <section className="storage-cleanup-pane">
-        {error && <p className="err" role="alert">{error}</p>}
+        {error && <Notice tone="err" role="alert">{error}</Notice>}
       </section>
     );
   }
@@ -1184,7 +1177,7 @@ function AutoCleanupPolicyPanel({
           </label>
         </div>
         {policy.mode === "permanent" && (
-          <p className="err storage-policy-warn" role="status">{t("storage.policy.permanentWarn")}</p>
+          <Notice tone="warn">{t("storage.policy.permanentWarn")}</Notice>
         )}
       </div>
 
@@ -1192,7 +1185,7 @@ function AutoCleanupPolicyPanel({
         <div className="storage-policy-meta-item">
           <span className="muted">{t("storage.policy.lastRun")}</span>
           <span className="storage-policy-meta-value">
-            {formatWhen(policy.lastRun?.at)}
+            {formatTimestamp(policy.lastRun?.at, locale, t("storage.policy.never"))}
             {policy.lastRun
               ? ` · ${t("storage.policy.lastRunDetail", {
                 count: String(policy.lastRun.removed),
@@ -1203,16 +1196,16 @@ function AutoCleanupPolicyPanel({
         </div>
         <div className="storage-policy-meta-item">
           <span className="muted">{t("storage.policy.nextRun")}</span>
-          <span className="storage-policy-meta-value">{formatWhen(policy.nextRun)}</span>
+          <span className="storage-policy-meta-value">{formatTimestamp(policy.nextRun, locale, t("storage.policy.never"))}</span>
         </div>
       </div>
 
       <div className="storage-policy-actions">
-        <button type="button" className="btn btn-ghost btn-sm" disabled={saving || running} onClick={() => void savePolicy()}>
-          {t("storage.policy.save")}
-        </button>
-        <button type="button" className="btn btn-sm" disabled={saving || running} onClick={() => void runNow()}>
+        <button type="button" className="btn btn-ghost btn-sm" disabled={saving || running} onClick={() => void runNow()}>
           {running ? t("storage.policy.running") : t("storage.policy.runNow")}
+        </button>
+        <button type="button" className="btn btn-primary btn-sm" disabled={saving || running} onClick={() => void savePolicy()}>
+          {t("storage.policy.save")}
         </button>
         <span
           className={`storage-policy-actions__status${error ? " is-error" : ""}`}
@@ -1406,11 +1399,11 @@ export default function Storage({ apiBase }: { apiBase: string }) {
   return (
     <div className="storage-v2 flex min-w-0 flex-col gap-4 font-sans text-fg">
       <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="flex min-w-0 flex-1 basis-80 flex-col gap-1">
+        <div className="flex min-w-0 flex-1 basis-60 flex-col gap-1">
           <h2 id="storage-page-title" className="m-0 text-title font-semibold tracking-[-0.025em]">{t("storage.title")}</h2>
           <p className="m-0 text-[13px] leading-5 text-fg-muted">{t("storage.subtitle")}</p>
         </div>
-        <div className="storage-page-head-actions flex items-center gap-2">
+        <div className="storage-page-head-actions ml-auto flex shrink-0 items-center gap-2">
           <span className="storage-page-head-feedback text-[13px] text-fg-muted" role="status" aria-live="polite">
             {scanStatus ?? ""}
           </span>
@@ -1435,18 +1428,16 @@ export default function Storage({ apiBase }: { apiBase: string }) {
         <DataSurfaceSkeleton label={t("storage.loading")} rows={5} />
       ) : reportState.kind === "failed-cold" && !data ? (
         <>
-          <div className="alert alert-err" role="alert">
+          <Notice tone="err" role="alert">
             {reportState.error instanceof Error ? reportState.error.message : t("storage.error")}
-          </div>
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => refreshReport()}>{t("common.retry")}</button>
+          </Notice>
+          <button type="button" className="btn btn-ghost btn-sm" style={{ alignSelf: "flex-start" }} onClick={() => refreshReport()}>{t("common.retry")}</button>
         </>
       ) : reportFailed ? (
-        <>
-          <div className="alert alert-err" role="alert">{t("storage.error")}</div>
-        </>
+        <Notice tone="err" role="alert">{t("storage.error")}</Notice>
       ) : (
         <>
-          {reportState.showError && <div className="alert alert-err" role="alert">{t("storage.error")}</div>}
+          {reportState.showError && <Notice tone="err" role="alert">{t("storage.error")}</Notice>}
           {empty ? <EmptyState title={t("storage.empty")} /> : data && data.total.fileCount > 0 && <StorageWorkspace report={data} locale={locale} apiBase={apiBase} />}
         </>
       )}
@@ -1454,6 +1445,13 @@ export default function Storage({ apiBase }: { apiBase: string }) {
       {data && data.error === undefined && reportState.refreshing && !reportState.showSkeleton && (
         <DataSurfaceStatus live={!reportState.showError}>{t("storage.loading")}</DataSurfaceStatus>
       )}
+
+      <UsageLedgerCompressionCard
+        apiBase={apiBase}
+        locale={locale}
+        t={t}
+        reloadToken={trashReloadToken}
+      />
 
       {showBody && (
         <StorageCleanupCard

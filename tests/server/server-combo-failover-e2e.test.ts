@@ -39,7 +39,7 @@ import { startServer } from "../../src/server";
 import { fakeChatGptJwt } from "../helpers/fake-chatgpt-jwt";
 import { catalogConvergenceFactory } from "../helpers/catalog-convergence";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
-import { chatErrorStream, chatStream, chatSuccess, chatTruncatedZeroOutputStream, responsesSuccess } from "../helpers/combo-failover-upstream";
+import { chatErrorStream, chatStream, chatSuccess, chatTruncatedZeroOutputStream, responsesSuccess, responsesFailedUsageResponse } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { heldResponse } from "../helpers/held-response";
 import {
@@ -911,8 +911,6 @@ describe("server combo failover 030 activation matrix", () => {
           expect(chunk.done).toBe(false);
           text += decoder.decode(chunk.value, { stream: true });
         }
-        // Client-visible content proves preflight committed and copied childLog.
-        // There is still no terminal to inspect, so no finalized parent receipt.
         expect(logsFromApiBody(await (await fetch(new URL("/api/logs?tail=1", server.url))).json())).toHaveLength(0);
         held.release();
         for (;;) {
@@ -1062,8 +1060,6 @@ describe("server combo failover 030 activation matrix", () => {
         model: "m1",
         reason: "combo-pick",
       });
-      // Selection trace stays immutable: exactly one physical attempt happened
-      // and the trace still describes the combo decision, not the child route.
       expect(receipt.attempts).toHaveLength(1);
       expect(receipt.attempts![0]).toMatchObject({ provider: "a", model: "m1" });
     }
@@ -1491,7 +1487,7 @@ describe("server combo failover 030 activation matrix", () => {
     saveCodexAccountCredential(rawAccountId, {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 300_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-safe",
     });
     customTransientResponse = async () => Response.json(responsesSuccess("pool success", "gpt-5.6-luna"));
@@ -1539,7 +1535,7 @@ describe("server combo failover 030 activation matrix", () => {
     saveCodexAccountCredential(rawAccountId, {
       accessToken: "combo-terminal-access",
       refreshToken: "combo-terminal-refresh",
-      expiresAt: Date.now() + 300_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-combo-terminal",
     });
     customTransientResponse = async () => new Response([
@@ -1584,10 +1580,9 @@ describe("server combo failover 030 activation matrix", () => {
     saveCodexAccountCredential(rawAccountId, {
       accessToken: "combo-reset-access",
       refreshToken: "combo-reset-refresh",
-      expiresAt: Date.now() + 300_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-combo-reset",
     });
-    // A manually saved target can still dispatch; retirement removes native support and evidence.
     expect(codexQuotaScopeForModel("gpt-5.3-codex-spark")).toBe("shared");
     let calls = 0;
     customTransientResponse = async () => {
@@ -1649,7 +1644,7 @@ describe("server combo failover 030 activation matrix", () => {
     saveCodexAccountCredential(rawAccountId, {
       accessToken: "combo-retry-after-access",
       refreshToken: "combo-retry-after-refresh",
-      expiresAt: Date.now() + 300_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-combo-retry-after",
     });
     let calls = 0;
@@ -1702,7 +1697,7 @@ describe("server combo failover 030 activation matrix", () => {
     saveCodexAccountCredential(rawAccountId, {
       accessToken: "pool-access-token",
       refreshToken: "pool-refresh-token",
-      expiresAt: Date.now() + 300_000,
+      expiresAt: Date.now() + 60 * 60_000,
       chatgptAccountId: "acct-pool-spark",
     });
 
@@ -1779,35 +1774,21 @@ describe("server combo failover 030 activation matrix", () => {
       .toEqual({ inputTokens: 11, outputTokens: 2, totalTokens: 13 });
   });
 
-  test("captures passthrough failed usage from its original bounded body exactly once", async () => {
+  test.each([false, true])("captures passthrough failed usage once before projection (terminal replacement=%s)", async replacement => {
     let passthroughReads = 0;
     let passthroughResponses = 0;
     customTransientResponse = async () => {
       passthroughResponses += 1;
-      const body = new ReadableStream<Uint8Array>({
-        start(controller) {
-        controller.enqueue(new TextEncoder().encode(JSON.stringify({
-          error: { message: "passthrough failed" },
-          usage: { input_tokens: 17, output_tokens: 3, total_tokens: 20 },
-        })));
-        controller.close();
-        },
-      });
-      const response = new Response(body, { status: 503, headers: { "content-type": "application/json" } });
-      Object.defineProperty(response, "body", {
-        configurable: true,
-        get() {
-          passthroughReads += 1;
-          return body;
-        },
-      });
+      const response = responsesFailedUsageResponse(() => { passthroughReads += 1; }, replacement ? 429 : 503,
+        replacement ? { "x-should-retry": "false" } : {});
+      if (replacement) actualRetry.markTerminalResetReplacement(response);
       return response;
     };
     const passthroughConfig = comboConfig({
       a: provider("openai-responses", "https://passthrough.test/v1", "key-a"),
     });
     const passthrough = await postLogged(passthroughConfig);
-    expect(passthrough.status).toBe(503);
+    expect(passthrough.status).toBe(replacement ? 429 : 503);
     const passthroughBody = await passthrough.json() as Record<string, unknown>;
     expect(passthroughBody).not.toHaveProperty("usage");
     expect(passthroughResponses).toBe(1);
@@ -1860,7 +1841,7 @@ describe("server combo failover 030 activation matrix", () => {
       a: provider("openai-chat", "http://127.0.0.1:1/v1", "key-a"),
       b: provider("openai-chat", baseUrl(b), "key-b"),
     });
-    config.connectTimeoutMs = 250;
+    config.connectTimeoutMs = 10_000;
     const response = await post(config);
     expect(response.status).toBe(200);
     expect(bHits).toBe(1);
@@ -2355,7 +2336,6 @@ describe("server combo failover 030 activation matrix", () => {
     });
     expect(response.status).toBe(200);
     expect(hits).toBe(1);
-    // openai-chat upstream receives the bare model id after concrete routing.
     expect(bodies[0]?.model).toBe("m1");
   });
 
@@ -2402,7 +2382,6 @@ describe("server combo failover 030 activation matrix", () => {
     expect(response.status).toBe(200);
     expect(bodies).toHaveLength(1);
     const child = bodies[0]!;
-    // Parent already expanded; child must not keep previous_response_id (would double-prepend).
     expect(child.previous_response_id).toBeUndefined();
     const inputText = JSON.stringify(child.input ?? child.messages ?? child);
     expect(inputText.split("earlier text")).toHaveLength(2);
@@ -3046,12 +3025,6 @@ describe("server combo failover 030 activation matrix", () => {
     expect(response.status).toBe(200);
     expect(JSON.stringify(bodies[0]!.body)).not.toContain("data:image/png");
     expect(JSON.stringify(bodies[1]!.body)).toContain("data:image/png");
-    // #3108: the combo default is resolved against each target's ladder rather than
-    // dropped on an exact-membership miss. This combo's advertised default IS "low" —
-    // the catalog intersects member ladders (a: ["low"], b: ["low","high"]) to ["low"]
-    // and effectiveComboDefault("high", ["low"]) yields "low" — so sending "low" to the
-    // first target is what the served catalog promised. Previously nothing was sent and
-    // the provider default silently applied.
     expect(bodies[0]!.body.reasoning_effort).toBe("low");
     expect(bodies[1]!.body.reasoning_effort).toBe("high");
 
@@ -3434,10 +3407,6 @@ describe("server combo failover 030 activation matrix", () => {
       const parentTrace = parent.routeDecision;
       const parentAttempts = parent.attempts;
       parent.firstOutputMs = 17;
-      // Scope-boundary regression, not a claim about WS scheduling: the WS
-      // bridge can inspect into its parent log independently of child inspection.
-      // Populate that state through the real inspector after preflight committed;
-      // the held child terminal deliberately defines none of these four fields.
       inspectResponseLogSsePayload(parent, JSON.stringify({
         type: "response.incomplete",
         response: {
@@ -3598,13 +3567,17 @@ describe("server combo failover 030 activation matrix", () => {
     await expectCancelledAttemptReceipt(config, { provider: "a", model: "m1", adapter: "test-response" });
   });
 
-  test("oversized ordinary failure is canceled once, leaks no prefix, and advances", async () => {
+  test("oversized ordinary failure is canceled once and never advances to a backup", async () => {
     const hostile = `hostile-prefix-${"x".repeat(70_000)}`;
     let reads = 0;
     let cancels = 0;
+    let backupSends = 0;
     customFetchResponse = async request => {
       const model = (JSON.parse(String(request.body)) as { model?: string }).model;
-      if (model === "m2") return chatSuccess("safe backup", "m2");
+      if (model === "m2") {
+        backupSends++;
+        return chatSuccess("unexpected backup", "m2");
+      }
       return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           reads += 1;
@@ -3618,10 +3591,12 @@ describe("server combo failover 030 activation matrix", () => {
       b: provider("test-response", "https://test.invalid/v1", "key-b"),
     });
     const response = await postLogged(config);
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
     const text = await response.text();
-    expect(text).toContain("safe backup");
     expect(text).not.toContain("hostile-prefix");
+    expect(backupSends).toBe(0);
     expect(reads).toBe(1);
     expect(cancels).toBe(1);
     const attempt = (await latestAttemptReceipts(config)).usage.attempts?.[0];
@@ -3629,7 +3604,7 @@ describe("server combo failover 030 activation matrix", () => {
     expect(attempt).not.toHaveProperty("usage");
   });
 
-  test("stalled passthrough JSON is canceled at five seconds and advances once", async () => {
+  test("stalled passthrough JSON is canceled at five seconds without a backup send", async () => {
     let reads = 0;
     let cancels = 0;
     let bHits = 0;
@@ -3655,12 +3630,13 @@ describe("server combo failover 030 activation matrix", () => {
     const started = performance.now();
     const response = await postLogged(config);
     const elapsed = performance.now() - started;
-    expect(response.status).toBe(200);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(response.headers.get("retry-after")).toBeNull();
     const text = await response.text();
-    expect(text).toContain("bounded backup");
     expect(text).not.toContain("hostile-stalled-prefix");
     await within(cancelled.promise);
-    expect([reads, cancels, bHits]).toEqual([1, 1, 1]);
+    expect([reads, cancels, bHits]).toEqual([1, 1, 0]);
     expect(elapsed).toBeGreaterThanOrEqual(4_500);
     const attempt = (await latestAttemptReceipts(config)).usage.attempts?.[0];
     expect(attempt).toMatchObject({ provider: "a", status: 429, usageStatus: "unreported" });
@@ -3930,8 +3906,6 @@ describe("combo compact failover", () => {
     const json = await response.json() as { output?: unknown[] };
     expect(JSON.stringify(json.output)).toContain("compact backup");
 
-    // The backup child received the synthetic summarizer turn as SSE, with the
-    // summarizer prompt present in its chat wire body.
     expect(childBodies).toHaveLength(1);
     expect(childBodies[0]!.stream).toBe(true);
     expect(JSON.stringify(childBodies[0]!.messages)).toContain("CONTEXT CHECKPOINT COMPACTION");
@@ -3978,15 +3952,11 @@ describe("combo compact failover", () => {
       if (!url.includes("api.openai.com")) {
         return originalFetch(input as RequestInfo, init);
       }
-      // Only the codex/responses child turn is under test; side probes (e.g. the
-      // wham/usage quota check) just get a tolerated non-2xx.
       if (!url.includes("api.openai.com/v1/responses")) {
         return Response.json({ error: { message: "probe not under test" } }, { status: 403 });
       }
       const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
       bodies.push(body);
-      // Canonical ChatGPT Responses rejects non-streaming turns; a stream:false child
-      // request would strand every canonical-only combo here before the SSE coercion.
       if (body.stream !== true) {
         return Response.json({ error: { message: "non-streaming turns are rejected" } }, { status: 400 });
       }

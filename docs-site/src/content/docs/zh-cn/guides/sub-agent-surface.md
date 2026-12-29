@@ -37,9 +37,9 @@ opencodex 会把这一点作为最后一步同时应用到实时的 `/v1/models`
 
 ## `spawn_agent` 列出哪些模型
 
-Codex 在 `spawn_agent` 工具描述中最多列出五个模型，并由 Codex 自己挑选：它把选择器中可见的目录行按 `priority` 升序排序，取前五个。**Subagents** 页面上的 roster（`subagentModels`）只能通过按 roster 顺序为其中的模型分配最低的 priority（没有账号选择器时为 `0` 到 `4`）来影响这份列表，不会把列表限制在 roster 之内。
+Codex 在 `spawn_agent` 工具描述中最多列出 16 个模型（Codex 0.171 之前为五个），并由 Codex 自己挑选：它把选择器中可见的目录行按 `priority` 升序排序，取前 16 个。**Subagents** 页面上的 roster（`subagentModels`）只能通过按 roster 顺序为其中的模型分配最低的 priority（没有账号选择器时为 `0` 到 `15`）来影响这份列表，不会把列表限制在 roster 之内。
 
-如果只设置一到四个模型，Codex 会按 priority 用接下来的行填满剩余位置。这些行不是你选的，仪表板也不会显示是哪些模型。具体是哪些行取决于目录：
+如果设置的模型少于 16 个，Codex 会按 priority 用接下来的行填满剩余位置。这些行不是你选的，仪表板也不会显示是哪些模型。具体是哪些行取决于目录：
 
 | 目录 | 填补剩余位置的行 |
 | --- | --- |
@@ -59,17 +59,17 @@ Codex 在 `spawn_agent` 工具描述中最多列出五个模型，并由 Codex �
 | 3 | `deepseek/deepseek-v4-flash` | `5` | 按字母顺序第一个剩余的路由行 |
 | 4 | `google/gemini-3-pro` | `5` | 下一个路由行 |
 | 5 | `moonshot/kimi-k3` | `5` | 下一个路由行 |
-| 6+ | `zai/glm-5.2`，然后是原生 GPT 行 | `5`，然后是 `102 + sourcePriority` | 不在前五之内 |
+| 6–16 | `zai/glm-5.2`，然后是原生 GPT 行 | `5`，然后是 `102 + sourcePriority` | 其余行，总共不超过 16 个 |
 
-roster 为空时，opencodex 不固定任何行，前五个按目录原有的 priority 决定。
+roster 为空时，opencodex 不固定任何行，前 16 个按目录原有的 priority 决定。
 
-被填补的位置和普通列出的模型一样，主代理可能会选用它们。这份列表也不是允许列表：主代理写出确切名称时，Codex 也接受前五之外的目录模型。要控制 Codex 列出的模型：
+被填补的位置和普通列出的模型一样，主代理可能会选用它们。这份列表也不是允许列表：主代理写出确切名称时，Codex 也接受前 16 之外的目录模型。要控制 Codex 列出的模型：
 
-- 设置五个模型。roster 满了就没有可填补的位置。
+- 设置 16 个模型。roster 满了就没有可填补的位置。
 - 对于永远不想被提供的模型，将其禁用，或不放进其 provider 的 `selectedModels`。被禁用或未选中的模型会离开选择器，不会填补位置。
 - `modelPickerOrder` 会改变 Codex 排序所用的 priority。只含路由行的列表会把列出的未设置行移到 `1000` 及以上，因此未列出的路由行会先填补位置。包含裸原生 id 的列表会对整个选择器排序（包括已设置的行）：列出的行排在前面，先于任何未列出的行占据列出位置。参见 [Model ordering](/guides/model-ordering/)。
 
-在 v2 上，Codex 会在取前五个之前跳过固定为 `"disabled"` 的行；其余机制相同。opencodex 的 v2 指引 roster（`{{roster}}`）只列出位于前五之内的已配置 roster 模型，因此填补的模型只出现在 Codex 的工具描述中，不会出现在 opencodex 指引里。Codex 在会话开始时读取目录，因此 roster 的更改从新会话开始生效。
+在 v2 上，Codex 会在取前 16 个之前跳过固定为 `"disabled"` 的行；其余机制相同。opencodex 的 v2 指引 roster（`{{roster}}`）只列出位于前 16 之内的已配置 roster 模型，因此填补的模型只出现在 Codex 的工具描述中，不会出现在 opencodex 指引里。Codex 在会话开始时读取目录，因此 roster 的更改从新会话开始生效。
 
 ## 委派模型与推理强度
 
@@ -149,14 +149,14 @@ ocx v2 mode v2
 ocx v2 threads 8
 ```
 
-使用 `ocx agent` 管理委派、roster、effort 上限和 fallback 设置：
+使用 `ocx agent` 管理委派、代理列表和回退设置。使用 `ocx effort` 设置推理强度上限。
 
 ```bash
 ocx agent status
 ocx agent injection set --model anthropic/claude-sonnet-5 --effort xhigh
 ocx agent subagents set gpt-5.6-sol,anthropic/claude-sonnet-5
 ocx agent fallback set gpt-5.6-luna,xai/grok-4.5 --poll-ms 60000
-ocx agent effort set --subagent max
+ocx effort set --subagent max
 ```
 
 传入 `-` 可清除可空的 `ocx agent injection` 值，或者对 roster / fallback list 使用相应的 `clear` 操作。所有命令族请参见 [CLI reference](/reference/cli/)。
@@ -170,7 +170,7 @@ ocx agent effort set --subagent max
 | `/api/v2` | 界面模式、原生功能开关和线程设置 |
 | `/api/injection-model` | 首选模型、effort、自定义提示词、指引和原生默认值同步 |
 | `/api/effort-caps` | 主代理和子代理的 effort 上限 |
-| `/api/subagent-models` | 最多五个模型的有序 roster |
+| `/api/subagent-models` | 最多 16 个模型的有序 roster |
 | `/api/subagent-model-fallback` | 全局 fallback 顺序和轮询间隔 |
 
 例如：
@@ -199,11 +199,11 @@ curl -X PUT http://localhost:10100/api/injection-model \
 
 ### 为什么配置的模型没有出现在 v2 roster 中？
 
-它可能在 picker 中被隐藏、超出了五个模型的显示上限、从目录中缺失，或者被固定到 v1。`"v2"`、`null` 或缺失的界面值都可以；真正的 `"v1"` 固定值不可以。
+它可能在 picker 中被隐藏、超出了 16 个模型的显示上限、从目录中缺失，或者被固定到 v1。`"v2"`、`null` 或缺失的界面值都可以；真正的 `"v1"` 固定值不可以。
 
 ### 为什么 `spawn_agent` 列出了我没有设置的模型？
 
-Codex 按 priority 从目录中填充最多五个列出位置。设置的模型少于五个时，接下来的行会占据剩余位置。参见上文“`spawn_agent` 列出哪些模型”一节。
+Codex 按 priority 从目录中填充最多 16 个列出位置。设置的模型少于 16 个时，接下来的行会占据剩余位置。参见上文“`spawn_agent` 列出哪些模型”一节。
 
 ### 模式更改会影响正在运行的会话吗？
 
@@ -220,7 +220,8 @@ Codex 按 priority 从目录中填充最多五个列出位置。设置的模型�
 新配置不会写入实验性的 `plaintextV2AgentMessages` 字段；显式设置为 `true` 或选择 `v2-plaintext` 模式均会启用编译器。该模式为新会话选择 V2 并关闭全局强制，不覆盖独立字段。编译器遵循当前设置，也影响已有 V2 会话的后续符合条件的请求；已有密文不会被解密，已保存的历史不会被改写，禁用不会删除已保留的副本。
 调用方必须使用 Responses 格式，最终目标必须采用 `adapter: "openai-responses"`、
 `authMode: "forward"` 和准确的基础地址 `https://chatgpt.com/backend-api/codex`。OpenAI API key
-provider、自定义兼容网关、最终发往其他 provider 的请求，以及非 Responses 调用都不会被改写。
+provider、自定义兼容网关、最终发往其他 provider 的请求，以及非 Responses 调用默认都不会被改写。
+实验性进程开关 `OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT=1` 只额外放行向 `https://api.openai.com/v1/responses` 发送、使用 key 认证的 `openai-responses` provider。
 对于符合条件的新原生 ChatGPT v2 工具调用，该选项会临时改写 namespace 和三个保留工具名，
 并删除消息字段的加密标记；响应返回 Codex 前会恢复原 namespace 与工具名。它处理
 `spawn_agent`、`send_message` 和 `followup_task`，不会增加恢复请求。

@@ -3,8 +3,9 @@ import { closeSync, constants, fstatSync, fsyncSync, ftruncateSync, lstatSync, m
   renameSync, rmdirSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join } from "node:path";
-import { inspectUpdateMarker, tryAcquireUpdateSyncMutex } from "./sync-update-mutex.mjs";
+import { inspectUpdateMarker, pathStatMatchesDescriptor, tryAcquireUpdateSyncMutex } from "./sync-update-mutex.mjs";
 import { assertNotRealHomeUnderTest } from "./test-home-guard.mjs";
+import { selfHolderIdentity } from "../lib/process-holder.mjs";
 
 function atomicJson(path, value) {
   const temp = join(dirname(path), `.${basename(path)}.${process.pid}.${randomUUID()}.tmp`);
@@ -79,7 +80,8 @@ export function createOrchestratedResultChannel() {
       let readFd;
       try {
         const before = lstatSync(resultPath, EXACT);
-        if (!before.isFile() || before.isSymbolicLink() || !sameIdentity(before, fileStat)) return null;
+        // fileStat is the creating descriptor's fstat; before is path-based (see pathStatMatchesDescriptor).
+        if (!before.isFile() || before.isSymbolicLink() || !pathStatMatchesDescriptor(before, fileStat)) return null;
         readFd = openSync(resultPath, constants.O_RDONLY | NOFOLLOW);
         const opened = fstatSync(readFd, EXACT);
         if (!sameIdentity(opened, fileStat) || opened.size > BigInt(MAX_RESULT_BYTES)) return null;
@@ -121,7 +123,7 @@ function openResultDestination(resultPath, capability) {
     const opened = fstatSync(fd, EXACT);
     const expected = capabilityDocument(capability);
     // Size first: nothing is read from a file that cannot be the capability document.
-    if (!sameIdentity(opened, file) || opened.size !== file.size || opened.nlink !== 1n || opened.size !== BigInt(Buffer.byteLength(expected))) throw invalidDestination();
+    if (!pathStatMatchesDescriptor(file, opened) || opened.size !== file.size || opened.nlink !== 1n || opened.size !== BigInt(Buffer.byteLength(expected))) throw invalidDestination();
     if (readAll(fd, Number(opened.size)) !== expected) throw invalidDestination();
     return fd;
   } catch {
@@ -171,7 +173,7 @@ export function decodeOrchestratedExpect(encoded) {
   return validateExpect(parsed);
 }
 
-export function createOrchestratedChildSession({ home, resultPath, resultCapability, expect, notAfter, now = Date.now, pid = process.pid, verifyIdentity }) {
+export function createOrchestratedChildSession({ home, resultPath, resultCapability, expect, notAfter, now = Date.now, pid = process.pid, verifyIdentity, holder }) {
   if (expect !== undefined) validateExpect(expect);
   if ((expect !== undefined && expect.home !== home)
     || (notAfter !== undefined && (!Number.isSafeInteger(notAfter) || notAfter <= 0))
@@ -184,20 +186,29 @@ export function createOrchestratedChildSession({ home, resultPath, resultCapabil
   let resultFd = resultPath === undefined && resultCapability === undefined ? undefined : openResultDestination(resultPath, resultCapability);
   const result = value => { if (resultFd !== undefined) publishResult(resultFd, value); };
   const closeResult = () => { if (resultFd !== undefined) { const fd = resultFd; resultFd = undefined; closeSync(fd); } };
-  let state = "new", mutex, startedAt, untrackedPending = false, retainFence = false;
-  const marker = (phase, preserveInstaller = false, terminationUnconfirmed = false, retainFence = false, dropWindowsWitness = false) => {
+  let state = "new", mutex, startedAt, untrackedPending = false, retainFence = false, undone = false;
+  // The worker's own creation identity and scope, so a later reader tells this worker apart from a
+  // process that is given its PID afterwards (src/lib/process-holder.mjs). A worker recorded under
+  // another PID than this process's carries the scope only.
+  const selfIdentity = selfHolderIdentity(holder);
+  const ownIdentity = pid === process.pid ? selfIdentity : { ownerScope: selfIdentity.ownerScope };
+  const marker = (phase, preserveInstaller = false, terminationUnconfirmed = false, retainFence = false, dropWitness = "none") => {
     let installer = {};
     if (preserveInstaller) {
       const current = JSON.parse(readFileSync(markerPath, "utf8"));
       if (current.pid !== pid || current.startedAt !== startedAt) throw new Error("orchestrated marker changed");
       // A Windows supervisor pid (no POSIX group beside it) only witnesses an unconfirmed installer;
-      // once its exit is confirmed it is dropped so a later run in this session can record its own.
-      if (current.installerPid !== undefined && !(dropWindowsWitness && current.installerPgid === undefined)) {
+      // a POSIX group witness is dropped once runPosixInstallerSync confirms the group exited, so
+      // a finished update leaves no stale installer pid behind.
+      const dropWindows = dropWitness === "windows" && current.installerPgid === undefined;
+      const dropPosix = dropWitness === "posix" && current.installerPgid !== undefined;
+      if (current.installerPid !== undefined && !dropWindows && !dropPosix) {
         installer.installerPid = current.installerPid;
+        if (current.installerStartTime !== undefined) installer.installerStartTime = current.installerStartTime;
       }
-      if (current.installerPgid !== undefined) installer.installerPgid = current.installerPgid;
+      if (current.installerPgid !== undefined && !dropPosix) installer.installerPgid = current.installerPgid;
     }
-    atomicJson(markerPath, { pid, phase, startedAt, ...installer,
+    atomicJson(markerPath, { pid, phase, startedAt, ...ownIdentity, ...installer,
       ...((phase === "mutating" || retainFence) ? { fenceUntil: startedAt + 900000 } : {}),
       ...(terminationUnconfirmed ? { terminationUnconfirmed: true } : {}) });
   };
@@ -229,8 +240,15 @@ export function createOrchestratedChildSession({ home, resultPath, resultCapabil
       marker("failed");
       mutex.release(); mutex = undefined; state = "finished"; closeResult();
     },
+    refuse(error) {
+      if (state !== "preflight") return;
+      marker("refused");
+      result({ phase: "refused", error });
+      mutex.release(); mutex = undefined; state = "refused"; closeResult();
+    },
+    /** Asked again after a download that ran beside the proxy, right before the stop. Nothing is replaced in between. */
     async enterMutation() {
-      if (state !== "preflight") throw new Error("orchestrated session is not in preflight");
+      if (state !== "preflight" && (state !== "mutating" || untrackedPending || retainFence)) throw new Error("orchestrated session is not in preflight");
       state = "entering";
       marker("mutating");
       result({ phase: "mutating" });
@@ -243,26 +261,35 @@ export function createOrchestratedChildSession({ home, resultPath, resultCapabil
       if (!error && notAfter !== undefined && now() > notAfter) error = "deadline-passed";
       if (error) {
         marker("refused");
-        result({ phase: "refused", error });
+        result({ phase: "refused", error, ...(undone ? { rollbackPerformed: true } : {}) });
         mutex.release(); mutex = undefined; state = "refused"; closeResult();
         return { ok: false, error };
       }
       state = "mutating";
       return { ok: true };
     },
+    /** A swap was undone. A refusal of the next attempt has to say so too. */
+    noteRollback() { undone = true; },
     noteUntrackedInstaller() {
       if (state !== "mutating") throw new Error("orchestrated session is not mutating");
       marker("mutating", true, true); untrackedPending = true;
     },
     confirmInstallerExit() {
       if (state !== "mutating" || !untrackedPending) throw new Error("no untracked installer");
-      marker("mutating", true, false, false, true); untrackedPending = false;
+      marker("mutating", true, false, false, "windows"); untrackedPending = false;
+    },
+    confirmPosixInstallerExit() {
+      if (state !== "mutating") throw new Error("orchestrated session is not mutating");
+      if (retainFence || untrackedPending) return;
+      marker("mutating", true, false, false, "posix");
     },
     retainInstallerFence() {
       if (state !== "mutating") throw new Error("orchestrated session is not mutating");
       retainFence = true;
     },
     finish(outcome) {
+      // The second question was answered with no, and that is already recorded.
+      if (state === "refused") return;
       if (state !== "mutating") throw new Error("orchestrated session is not mutating");
       if (!outcome || (outcome.phase !== "installed" && outcome.phase !== "failed")) throw new Error("invalid final outcome");
       if (untrackedPending) outcome = { phase: "failed", error: "installer-termination-unconfirmed", terminationConfirmed: false };

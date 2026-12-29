@@ -166,6 +166,14 @@ describe("Reserve catalog metadata is not permission", () => {
     expect(createReserveCatalogProjection(config(), [], null, luna())).toBeUndefined();
   });
 
+  test("Reserve never inherits a native soft budget restoration record from Luna", () => {
+    const source = { ...luna(), opencodex_native_compaction: { slug: RESERVE_LUNA_METADATA_SOURCE } };
+    const projection = createReserveCatalogProjection(config(), ["personal"], null, source);
+    expect(projection).toBeDefined();
+    expect(projection!.source).not.toHaveProperty("opencodex_native_compaction");
+    expect(source).toHaveProperty("opencodex_native_compaction");
+  });
+
   test("a real hidden Reserve source wins without mutating its metadata", () => {
     const original = actualReserve();
     const before = structuredClone(original);
@@ -273,8 +281,6 @@ describe("Reserve catalog metadata is not permission", () => {
       ],
       default_reasoning_level: "ultra",
     });
-    // Other rows in the merged catalog legitimately lose rungs against {medium}; the point
-    // is that nothing clampable was taken from the Reserve row.
     expect(diagnostic.removedEfforts).not.toContain("max");
     expect(diagnostic.removedEfforts).not.toContain("ultra");
     expect(diagnostic.affectedModels).not.toContain("personal/gpt-reserve");
@@ -297,12 +303,6 @@ describe("Reserve catalog metadata is not permission", () => {
   });
 });
 
-/**
- * #4811: the Reserve row is account-qualified, so an authless install with no main-account
- * selector produces nothing at all. An omission has no row to carry a reason, so the two
- * properties that matter are that the explanation reaches the operator who opted in, and that
- * it stays silent for the default install that never asked for a Reserve row.
- */
 describe("reserve catalog suppression reason", () => {
   const selectors = { mainSelectors: [], includeAccountBoundNativeOpenAi: true } as const;
 

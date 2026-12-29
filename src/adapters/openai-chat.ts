@@ -1,4 +1,6 @@
 import { applyChatDestinationPolicy } from "./openai-chat/destination-policy";
+import { stripOpenAIReasoningSampling } from "./openai-chat/reasoning-sampling";
+import { chatToolCallGoogleMetadata } from "./openai-chat/google-thought-signature";
 import { withRequiredChatToolResult } from "./openai-chat/required-tool-result";
 import { prepareOpenAIChatImages } from "./openai-chat-images";
 import { registryEntryForProviderDestination } from "../providers/registry";
@@ -15,7 +17,7 @@ import { openRouterProviderPayload, resolveOpenRouterRouting } from "../provider
 import { resolveVercelGatewayRouting, vercelGatewayProviderPayload } from "../providers/vercel-gateway-routing";
 import { fastPolicyForModel } from "../providers/service-tier";
 import { applyGithubCopilotContextTier } from "../providers/github-copilot-context";
-import { createAdapterTierMetadata, decideTier, emittedFastWire, type AdapterTierMetadata } from "../providers/fastwire";
+import { captureServiceTier, createAdapterTierMetadata, decideTier, emittedFastWire, type AdapterTierMetadata } from "../providers/fastwire";
 import {
   isTranslatorBudgetExceededError,
   retainTranslatedEventBatch,
@@ -52,6 +54,7 @@ import { toolChoiceToChatFormat, toolsToChatFormatForProvider } from "./openai-c
 import { freeformToolsByWireName, type FreeformToolIdentity, reconcileStructuredToolCall, reconcileStructuredToolCalls } from "./openai-chat/serialized-tool-call-content";
 import { StandaloneBareToolCallBuffer, reconcileStandaloneBareToolCallEvents } from "./openai-chat/standalone-bare-tool-calls";
 import { COMPLETED_TOOL_BLOCKS_PROTOCOL, completedToolBlocksEnabled, completedToolPrefix, observeCompletedToolBlock, type PendingChatToolCall } from "./openai-chat/completed-tool-blocks";
+import { observeChatResponseFacts, observeChatResponseProvider } from "./openai-chat/response-facts";
 
 export { stripBracketedModelSuffix } from "./openai-chat/wire";
 export { buildOpenAIChatPassthroughRequest } from "./openai-chat/passthrough";
@@ -81,11 +84,8 @@ function canSerializeOpenAIChatServiceTier(
   if (tierDecision !== undefined) {
     return tierDecision.kind === "set" || tierDecision.kind === "forward-caller";
   }
-  // No decision from the router means this call did not go through the tier state machine, so
-  // ask that machine rather than re-deriving a looser answer beside it. The previous fallback
-  // returned true whenever foreign forwarding was allowed at all, which let a caller tier
-  // reach the wire in cases `decideTier` would have dropped — the two paths disagreeing is
-  // precisely the bug, so there is now only one authority.
+  // No decision from the router means this call did not go through the tier state machine, so ask that
+  // machine rather than re-deriving a looser answer beside it.
   const callerTier = typeof serviceTier === "string" ? serviceTier : undefined;
   const decision = decideTier(fastPolicyForModel(provider, modelId, undefined, "chat"), undefined, callerTier);
   return decision.kind === "set" || decision.kind === "forward-caller";
@@ -102,7 +102,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
     buildRequest(parsed: OcxParsedRequest, incoming?: IncomingMeta) {
       lastRequestedModelId = parsed.modelId;
       const completedToolBlocks = incoming?.completedToolBlocks === true;
-      const { url, headers, hasCredential } = openAIChatTransport(provider);
+      const { url, headers, hasCredential } = openAIChatTransport(provider, { parsed, incomingHeaders: incoming?.headers });
       if (!completedToolBlocks) {
         for (const key of Object.keys(headers)) if (key.toLowerCase() === "x-opencodex-tool-completion") delete headers[key];
       }
@@ -145,15 +145,9 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             : toolChoice;
         }
         if (maxTokens !== undefined) body.max_tokens = maxTokens;
-        if (parsed.options.temperature !== undefined && !modelInList(provider.noTemperatureModels, parsed.modelId)) {
-          body.temperature = parsed.options.temperature;
-        }
-        if (parsed.options.topP !== undefined && !modelInList(provider.noTopPModels, parsed.modelId)) {
-          body.top_p = parsed.options.topP;
-        }
-        if (parsed.options.stopSequences !== undefined && !modelInList(provider.noStopModels, parsed.modelId)) {
-          body.stop = parsed.options.stopSequences;
-        }
+        if (parsed.options.temperature !== undefined && !modelInList(provider.noTemperatureModels, parsed.modelId)) body.temperature = parsed.options.temperature;
+        if (parsed.options.topP !== undefined && !modelInList(provider.noTopPModels, parsed.modelId)) body.top_p = parsed.options.topP;
+        if (parsed.options.stopSequences !== undefined && !modelInList(provider.noStopModels, parsed.modelId)) body.stop = parsed.options.stopSequences;
         const reasoningDisabled = modelInList(provider.noReasoningModels, parsed.modelId);
         const requestedEffort = protectGlmSummaryBudget(body, provider.baseUrl, parsed.options.reasoning)
           ? "low" : parsed.options.reasoning;
@@ -199,6 +193,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             };
           }
         }
+        stripOpenAIReasoningSampling(body, provider, parsed.modelId, body.reasoning_effort);
         if (parsed.options.presencePenalty !== undefined && !modelInList(provider.noPenaltyModels, parsed.modelId)) {
           body.presence_penalty = parsed.options.presencePenalty;
         }
@@ -208,10 +203,8 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         if (provider.promptCacheKey && parsed.options.promptCacheKey !== undefined) {
           body.prompt_cache_key = parsed.options.promptCacheKey;
         }
-        // Structured-output support varies by the physical upstream model even when one
-        // gateway exposes a uniform OpenAI-compatible endpoint. Keep the #1137 translation
-        // as the default, but let an exact model opt out instead of forcing a provider-wide
-        // rollback that would silently return prose for siblings that support JSON Schema.
+        // Structured-output support varies by the physical upstream model even when one gateway exposes a
+        // uniform OpenAI-compatible endpoint.
         if (!provider.noStructuredOutputModels?.includes(parsed.modelId)) {
           const textFormat = parsed.options.textFormat;
           if (textFormat?.type === "json_object") {
@@ -239,11 +232,12 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         }
         if (parsed.stream) body.stream_options = { include_usage: true };
         applyChatDestinationPolicy(body, provider);
-        const bodyJson = JSON.stringify(applyGithubCopilotContextTier(body, provider, parsed.modelId, incoming?.providerName));
+        const wireBody = applyGithubCopilotContextTier(body, provider, parsed.modelId, incoming?.providerName);
+        const bodyJson = JSON.stringify(wireBody);
         const tierLog = createAdapterTierMetadata(
           parsed.options.tierObservation,
           parsed.options.tierDecision,
-          ...emittedFastWire(parsed, body),
+          ...emittedFastWire(parsed, wireBody),
         );
         if (isDebugEnabled()) {
           let host = "upstream";
@@ -264,6 +258,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           method: "POST",
           headers,
           body: bodyJson,
+          outboundServiceTier: captureServiceTier(bodyJson, wireBody),
           ...(reasoningLog ? { reasoningLog } : {}),
           ...(tierLog ? { tierLog } : {}),
         };
@@ -333,7 +328,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         for (const call of calls) {
           if (call.emittedEarly) continue;
           if (!call.id) call.id = `call_${++toolCallSeq}`;
-          yield { type: "tool_call_start", id: call.id, name: toolNames.restore(call.name) };
+          yield { type: "tool_call_start", id: call.id, name: toolNames.restore(call.name), ...(call.providerMetadata ? { providerMetadata: call.providerMetadata } : {}) };
           if (call.args.length > 0) yield { type: "tool_call_delta", arguments: call.args };
           yield { type: "tool_call_end" };
         }
@@ -350,10 +345,8 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
       let pendingUsage: OcxUsage | undefined;
       let finishReason: string | undefined;
       let sawUserFacingOutput = false;
-      // MiniMax-style structured reasoning: each stream chunk repeats a detail's
-      // full text-so-far, so deltas are derived by prefix-diffing per segment key.
-      // A piece that does not extend the previous snapshot is appended whole, which
-      // keeps incremental senders parseable on the same path.
+      // MiniMax-style structured reasoning: each stream chunk repeats a detail's full text-so-far, so
+      // deltas are derived by prefix-diffing per segment key.
       const reasoningDetailTracker = createReasoningDetailSnapshotTracker(budget);
       // Gate on the routed model, not list length: a mixed openai-chat provider
       // can list MiniMax ids without putting every sibling on MiniMax semantics.
@@ -393,17 +386,16 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         }
         if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return "continue";
         const chunk = parsed as Record<string, unknown>;
-        if (Object.hasOwn(chunk, "service_tier")) {
-          tierMetadata?.observeResponseServiceTier(chunk.service_tier);
-        }
+        observeChatResponseFacts(tierMetadata, chunk);
 
-        if (chunk.error !== undefined && chunk.error !== null) {
-          const event = upstreamErrorEvent(chunk.error, pendingUsage);
+        if (chunk.usage) pendingUsage = usageFromOpenAIChat(chunk.usage as Record<string, unknown>);
+
+        const chunkError = chunk.error ?? chunk.last_error;
+        if (chunkError !== undefined && chunkError !== null) {
+          const event = upstreamErrorEvent(chunkError, pendingUsage, chunk);
           debugProviderDiagnostic("openai-chat", "stream-error", { message: event.message });
           return yield* terminateWithError(event);
         }
-
-        if (chunk.usage) pendingUsage = usageFromOpenAIChat(chunk.usage as Record<string, unknown>);
 
         const choices = chunk.choices;
         if (choices === undefined) return "continue";
@@ -419,7 +411,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           error?: unknown;
         };
         if (choice.finish_reason === "error") {
-          const event = upstreamErrorEvent(choice.error, pendingUsage);
+          const event = upstreamErrorEvent(choice.error, pendingUsage, { ...chunk, error: choice.error });
           debugProviderDiagnostic("openai-chat", "stream-error", { message: event.message });
           return yield* terminateWithError(event);
         }
@@ -444,9 +436,8 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           const rawToolCalls = delta.tool_calls;
           if (rawToolCalls !== undefined && rawToolCalls !== null) {
             // A non-null claimed tool-call payload is not benign padding. Dropping it can leave the
-            // matching result permanently orphaned, so malformed nested shapes fail closed
-            // through the adapter error channel instead of escaping as TypeError (#1325). Null is
-            // tolerated as absent because OpenAI-compatible providers may emit it as stream padding.
+            // matching result permanently orphaned, so malformed nested shapes fail closed through the
+            // adapter error channel instead of escaping as TypeError.
             if (!Array.isArray(rawToolCalls)) {
               logInvalidToolCalls("stream", rawToolCalls);
               return yield* terminateWithError(invalidToolCallsEvent(rawToolCalls, "stream", pendingUsage));
@@ -494,10 +485,6 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
                 });
               }
 
-              // Resolve the pending call BEFORE judging repeated string fields. Some OpenAI-compatible
-              // streamers repeat an already-sent field as a non-string placeholder on a
-              // continuation delta; judging first meant the whole stream died with a 502 even
-              // though the value being repeated was already held in canonical form.
               const indexKey = typeof rawIndex === "number" ? `i:${rawIndex}` : undefined;
               const key = indexKey ?? (idDelta
                 ? `id:${idDelta}`
@@ -527,10 +514,7 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
               // observed index binds: a repeated ID on a different index must not alias both.
               if (indexKey !== undefined && call.indexKey === undefined) call.indexKey = indexKey;
 
-              // Tolerance is per FIELD, keyed on that field's own provenance. A canonical name
-              // says nothing about whether `arguments` was ever sent as a string, so it cannot
-              // authorize a malformed arguments value — that would silently drop a real
-              // argument payload the model intended to send.
+              // Tolerance is per FIELD, keyed on that field's own provenance.
               const rejection: InvalidToolCallDiagnostic | undefined =
                 isInvalidStreamStringField(rawName) && call.name.trim() === ""
                   ? { reason: "tool_call_function_name_invalid", callIndex, valueType: typeof rawName }
@@ -547,20 +531,9 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
               if (idDelta && !call.id) call.id = idDelta;
               if (typeof rawName === "string" && rawName && !call.name) call.name = rawName;
               if (typeof rawArguments === "string") call.sawArgumentsString = true;
-              // Tool-call deltas are BUFFERED until a terminal signal, so this adapter can
-              // consume upstream frames for a long time while yielding nothing. The Responses
-              // bridge reads adapter activity, not socket activity, so a model that streams a
-              // large argument payload looks identical to a hung upstream and the stall
-              // watchdog can abort a turn that was progressing normally.
-              //
-              // Found while investigating #2156, but it is NOT that bug: a stall abort emits
-              // `response.incomplete` with `upstream_stall_timeout` from the bridge, whereas
-              // that report shows the adapter's own end-of-stream error after `reader.read()`
-              // returned EOF with tool calls still pending. Different path, different frame.
-              //
-              // A heartbeat is invisible downstream — the bridge consumes it to re-arm the
-              // watchdog and emits nothing — which is the same remedy the Cursor, Anthropic,
-              // Google, and Kiro adapters already use for their own silent phases.
+              if (!call.providerMetadata) { const meta = chatToolCallGoogleMetadata(rawToolCall, provider.baseUrl); if (meta) { budget.chargeRetained(budgetEncoder.encode(meta.google.thoughtSignature).byteLength, { kind: "tool_args", callId: call.key }); call.providerMetadata = meta; } }
+              // Tool-call deltas are BUFFERED until a terminal signal, so this adapter can consume
+              // upstream frames for a long time while yielding nothing.
               yield { type: "heartbeat" };
               if (typeof rawArguments === "string" && rawArguments) {
                 const previousBytes = call.argsBytes;
@@ -630,10 +603,9 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         yield* emitContent(inlineThink.flush());
         const sawFinish = finishReason !== undefined;
         if (!sawFinish && pendingToolCalls.length > 0) {
-          // Some OpenAI-compatible gateways close immediately after a complete function-call
-          // delta and omit both terminal conventions. Keep the default fail-closed policy, and
-          // let an opted-in provider recover only calls whose assembled argument payload is a
-          // complete JSON object. A partial JSON prefix still takes the truncation path below.
+          // Some OpenAI-compatible gateways close immediately after a complete function-call delta and
+          // omit both terminal conventions. Keep the default fail-closed policy, and let an opted-in
+          // provider recover only calls whose assembled argument payload is a complete JSON object.
           if (provider.openaiChatEofTolerance === true && pendingToolCallsAreCompleteJsonObjects()) {
             if ((yield* flushToolCalls()) === "terminate") return;
             yield { type: "done", usage: pendingUsage };
@@ -701,22 +673,22 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
         throw new Error("upstream response was not a JSON object");
       }
       const json = parsed as Record<string, unknown>;
-      if (Object.hasOwn(json, "service_tier")) {
-        tierMetadata?.observeResponseServiceTier(json.service_tier);
-      }
+      observeChatResponseFacts(tierMetadata, json);
       const responseBytes = Buffer.byteLength(JSON.stringify(json), "utf8");
       budget.chargeRetained(responseBytes, { kind: "retained_collectors" });
       try {
         const payload = unwrapChatCompletionPayload(json);
+        if (payload !== json) observeChatResponseProvider(tierMetadata, payload);
         const usage = usageFromOpenAIChat(payload.usage as Record<string, unknown> | undefined);
-        if (json.success === false && payload.error === undefined) {
+        const error = payload.error ?? payload.last_error;
+        if (json.success === false && error === undefined) {
           return [{
             type: "error",
             message: "upstream reported failure without an error payload",
             ...(usage ? { usage } : {}),
           }];
         }
-        if (payload.error !== undefined && payload.error !== null) return [upstreamErrorEvent(payload.error, usage)];
+        if (error !== undefined && error !== null) return [upstreamErrorEvent(error, usage, payload)];
 
         const events: AdapterEvent[] = [];
         const choices = payload.choices as {
@@ -732,24 +704,12 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
           return [invalidChoicesEvent(usage)];
         }
         const choice = rawChoice;
-        if (choice.finish_reason === "error") return [upstreamErrorEvent(choice.error, usage)];
+        if (choice.finish_reason === "error") return [upstreamErrorEvent(choice.error, usage, { ...payload, error: choice.error })];
         if (!choice.message) return [{ type: "error", message: "upstream response contained no choices", ...(usage ? { usage } : {}) }];
         // `!choice.message` splits this input class on TRUTHINESS, not on shape: `null` and `0` fail
         // closed here, while `"text"`, `true` and `[{...}]` pass and every property read below yields
-        // `undefined` — so a choice claiming an assistant message completed as a SUCCESSFUL EMPTY
-        // turn, stranding any tool call it claimed. The one line above already validates the choice
-        // container this way; its message was left on a truthiness test.
-        //
-        // Every non-record is rejected, arrays included. The google adapter does carve out `[]` for
-        // `content`, but that carve-out is specific to a protobuf-derived wire where a repeated
-        // field can spell an empty message — and `content` is genuinely an ARRAY of blocks there.
-        // `message` is a record on a plain-JSON wire that already has `{}`, so importing the
-        // exception would be an analogy rather than evidence. `[{"content":"…"}]` is the case that
-        // matters: it discards a complete answer, #2232's `content: [{ parts: [...] }]` one adapter over.
-        //
-        // Read through `unknown` rather than the declared type: `choices` is a cast over wire data,
-        // so its `message?: Record<string, unknown>` is an assertion the upstream never made, and
-        // narrowing against it is what let the missing check look type-safe.
+        // `undefined` — so a choice claiming an assistant message completed as a SUCCESSFUL EMPTY turn,
+        // stranding any tool call it claimed.
         const rawMessage: unknown = choice.message;
         if (!isRecord(rawMessage)) {
           return [invalidChoicesEvent(usage)];
@@ -797,7 +757,8 @@ export function createOpenAIChatAdapter(provider: OcxProviderConfig): ProviderAd
             }
             const delta: Extract<AdapterEvent, { type: "tool_call_delta" }> = { type: "tool_call_delta", arguments: args };
             structuredCalls.push({ wireName: name, restoredName: toolNames.restore(name), argumentsText: args, freeformTool: freeformTools.get(name), delta });
-            events.push({ type: "tool_call_start", id, name: toolNames.restore(name) }, delta, { type: "tool_call_end" });
+            const meta = chatToolCallGoogleMetadata(rawToolCall, provider.baseUrl);
+            events.push({ type: "tool_call_start", id, name: toolNames.restore(name), ...(meta ? { providerMetadata: meta } : {}) }, delta, { type: "tool_call_end" });
           }
         }
         const references = reconcileStructuredToolCalls(structuredCalls, answerText, /(?:^|[/-])mimo-v2(?:\.|$)/i.test(lastRequestedModelId ?? ""));

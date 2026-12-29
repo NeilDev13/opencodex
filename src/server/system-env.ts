@@ -12,10 +12,12 @@ import { probeHostname } from "./proxy-liveness";
 import { providerContextCap } from "../providers/context-cap";
 import { OPENAI_CODEX_PROVIDER_ID } from "../providers/openai-tiers";
 import { siblingOfLivePort } from "../codex/sibling-start";
+import { clientWriteRefusal } from "../features/kill-switches";
 export { getShellEnvFilePath, installShellHook, uninstallShellHook, claudeCodeCliInstalled, reconcileShellHook } from "./system-env-shell";
 export type { SystemEnvDeps } from "./system-env-shell";
 import { systemEnvMarkerMode, withResolvedKeychainPresence, writeShellEnvFile, removeShellEnvFile } from "./system-env-shell";
 import type { SystemEnvDeps } from "./system-env-shell";
+import type { OlderClaudeCodeTier } from "../claude/shell-tier-fallback";
 
 const SYSTEM_ENV_NAMES = [
   "ANTHROPIC_BASE_URL",
@@ -30,7 +32,6 @@ const MANAGED_SYSTEM_ENV_NAMES = new Set<string>([
   "ANTHROPIC_DEFAULT_FABLE_MODEL",
   "ANTHROPIC_DEFAULT_HAIKU_MODEL",
   "ANTHROPIC_SMALL_FAST_MODEL",
-  // Picker labels paired with an alias tier slot this instance injected (#6926).
   ...CLAUDE_TIER_LABEL_SLOTS.map(slot => `${slot}_NAME`),
   "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
   "DISABLE_COMPACT",
@@ -41,7 +42,6 @@ const MANAGED_SYSTEM_ENV_NAMES = new Set<string>([
 
 interface SystemEnvTracking {
   pid: number;
-  /** The PUBLIC port of the owning proxy: its instance identity and its /healthz port. */
   port: number;
   /**
    * The host `/healthz` answers on — `probeHostname(config.hostname)` at injection time (#4236).
@@ -174,12 +174,8 @@ function rollbackInjectedKeys(port: number, injectedKeys: string[], tracked?: Tr
   try { unlinkSync(getSystemEnvTrackingPath()); } catch { /* already gone */ }
 }
 
-/**
- * Resolve model slots with the shared 3s context-map bound (audit R4#3).
- * Without the map, configured selectors still work and automatic tier fills are omitted.
- */
-async function computeEffectiveModelEnv(config: OcxConfig, auto?: AutoContextMode): Promise<{ modelEnv: Record<string, string>; windows: Record<string, number> }> {
-  const { boundedContextWindows, buildClaudeContextWindows, effectiveModelEnv } = await import("../claude/context-windows");
+async function computeEffectiveModelEnv(config: OcxConfig, auto?: AutoContextMode): Promise<{ modelEnv: Record<string, string>; windows: Record<string, number>; olderTiers: OlderClaudeCodeTier[] }> {
+  const { boundedContextWindows, buildClaudeContextWindows, effectiveModelEnv, olderClaudeCodeTiers, probeClaudeCodeVersionForTierFill } = await import("../claude/context-windows");
   const windows = (await boundedContextWindows(async () => {
     const { gatherRoutedModels, nativeContextLimits, visibleNativeSlugs } = await import("../codex/catalog");
     try {
@@ -191,10 +187,15 @@ async function computeEffectiveModelEnv(config: OcxConfig, auto?: AutoContextMod
       throw error;
     }
   })) ?? {};
-  const modelEnv = effectiveModelEnv(config.claudeCode, windows, auto);
+  const claudeCodeVersion = await probeClaudeCodeVersionForTierFill(config.claudeCode, windows);
+  const modelEnv = effectiveModelEnv(config.claudeCode, windows, auto, claudeCodeVersion);
   // A system-wide default would look like a user override to a launcher on a different PATH.
   if (config.claudeCode?.tierModels?.fable === undefined) delete modelEnv.ANTHROPIC_DEFAULT_FABLE_MODEL;
-  return { modelEnv, windows };
+  return { modelEnv, windows, olderTiers: olderClaudeCodeTiers(config.claudeCode, windows, auto ?? resolveAutoContext(config.claudeCode)) };
+}
+
+export function systemEnvConfigured(config: OcxConfig): boolean {
+  return config.claudeCode?.enabled !== false && config.claudeCode?.systemEnv === true;
 }
 
 export async function injectSystemEnv(
@@ -205,10 +206,9 @@ export async function injectSystemEnv(
   // The launchd domain is machine-wide; a sibling instance leaves it to the live owner.
   if (siblingOfLivePort() !== null) return { injected: false, reason: "sibling instance" };
   if (process.platform !== "darwin") return { injected: false, reason: "not macOS" };
-  if (config.claudeCode?.enabled === false) return { injected: false, reason: "claude disabled" };
-
-  // Default OFF — only inject when explicitly enabled by the user.
-  if (config.claudeCode?.systemEnv !== true) return { injected: false, reason: "systemEnv disabled" };
+  if (!systemEnvConfigured(config)) {
+    return { injected: false, reason: config.claudeCode?.enabled === false ? "claude disabled" : "systemEnv disabled" };
+  }
 
   await cleanStaleSystemEnv();
 
@@ -240,6 +240,8 @@ export async function injectSystemEnv(
     return { injected: false, reason: "local inference requires a data-plane credential" };
   }
 
+  // After the last await. Clearing a stale environment above is allowed while the switch is on.
+  if (clientWriteRefusal() !== null) return { injected: false, reason: "client writers disabled" };
   const currentBaseUrl = launchctlGetenv("ANTHROPIC_BASE_URL");
   // Ours is loopback in every topology but one: with the listener off and a non-loopback bind
   // the value WE wrote names the bind address, and rejecting it as "user has custom" would make
@@ -277,7 +279,6 @@ export async function injectSystemEnv(
     inject("CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY", "1");
     if (markerMode === "proxy") {
       if (hostAdmissionToken) {
-        // The guard above proved this exists whenever the destination demands one.
         inject("ANTHROPIC_AUTH_TOKEN", hostAdmissionToken);
       } else if (config.apiKeys?.length) {
         inject("ANTHROPIC_AUTH_TOKEN", config.apiKeys[0].key);
@@ -317,7 +318,7 @@ export async function injectSystemEnv(
       ? undefined
       : launchctlGetenv("CLAUDE_CODE_AUTO_COMPACT_WINDOW");
     const auto = resolveAutoContext(config.claudeCode, userAutoCompact);
-    const { modelEnv, windows } = await computeEffectiveModelEnv(config, auto);
+    const { modelEnv, windows, olderTiers } = await computeEffectiveModelEnv(config, auto);
     for (const [name, value] of Object.entries(modelEnv)) {
       if (name === "ANTHROPIC_MODEL") continue; // legacy slot handled by shell file only (back-compat)
       injectLever(name, value);
@@ -363,7 +364,7 @@ export async function injectSystemEnv(
     }
 
     // Shell-hook env file: works for new shells in already-running Terminal.app.
-    writeShellEnvFile(port, config, modelEnv, auto, resolvedDeps);
+    writeShellEnvFile(port, config, modelEnv, auto, resolvedDeps, olderTiers);
 
     // Gateway-model cache pre-write (devlog 030): plain `claude` sessions read the
     // picker list from ~/.claude/cache/gateway-models.json and cannot refresh it

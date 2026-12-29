@@ -1,9 +1,11 @@
 import { namespacedToolName, type AdapterEvent, type OcxParsedRequest, type OcxProviderConfig, type OcxUsage, type TierDecision } from "../../types";
-import { catalogModelSupportsReasoningSummaries } from "../../codex/catalog";
-import { decodeReasoningEnvelope, OCX_REASONING_PREFIX } from "../../responses/reasoning-envelope";
+import { catalogModelSupportsReasoningSummaries, nativeEffortClamp } from "../../codex/catalog";
+import { decodeReasoningEnvelope, isReasoningDisplayCopy, OCX_REASONING_PREFIX } from "../../responses/reasoning-envelope";
 import type { TranslatorBudget } from "../../lib/translator-budget";
-import { configuredReasoningEfforts, mapReasoningEffort, modelRecordValue } from "../../reasoning-effort";
+import { configuredReasoningEfforts, isPersistentReasoningEffort, mapReasoningEffort, modelRecordValue } from "../../reasoning-effort";
+import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-forward-destination";
 import { isPlainObject } from "./internal";
+import { isModelToolCallType } from "../../responses/client-tool-items";
 
 /** Drop only replayed Responses reasoning items; all other continuation input stays untouched. */
 export function dropResponsesReasoningInputItems(body: unknown): unknown {
@@ -27,26 +29,17 @@ function restoreRawReasoningChannel(rec: Record<string, unknown>, budget?: Trans
   if (typeof rec.encrypted_content !== "string" || !rec.encrypted_content.startsWith(OCX_REASONING_PREFIX)
     || !Array.isArray(rec.summary) || rec.summary.length === 0) return rec;
   const envelope = decodeReasoningEnvelope(rec.encrypted_content, budget);
-  if (envelope?.txt === undefined) return rec;
-  // Older bridge output used a txt-only envelope and a single verbatim display part.
-  const [part] = rec.summary;
-  const legacyDisplayCopy = rec.summary.length === 1 && isPlainObject(part)
-    && part.type === "summary_text" && part.text === envelope.txt
-    && Object.keys(envelope).length === 1;
-  if (envelope.rawSummary !== true && !legacyDisplayCopy) return rec;
+  if (envelope?.txt === undefined || !isReasoningDisplayCopy(rec, envelope)) return rec;
   const content = hasPlaintextReasoningContent(rec.content)
     ? rec.content : [{ type: "reasoning_text", text: envelope.txt }];
   return { ...rec, summary: [], content };
 }
 
 /**
- * Backfill for a reasoning item that would reach a plaintext-required wire with no
- * `reasoning_text`: its text lived only in ciphertext the provider cannot read and was
- * stripped, so replay the item's `summary_text` as `reasoning_text` — real model output,
- * unlike a fabricated chain — and fall back to the same minimal placeholder the chat
- * adapter emits for `requiresReasoningPlaceholderModels` (#5421). DeepSeek's thinking
- * mode answers a bare emptied item with `The reasoning_text in the thinking mode must
- * be passed back to the API` and aborts the turn.
+ * Backfill for a reasoning item that would reach a plaintext-required wire with no `reasoning_text`:
+ * its text lived only in ciphertext the provider cannot read and was stripped, so replay the item's
+ * `summary_text` as `reasoning_text` — real model output, unlike a fabricated chain — and fall back
+ * to the same minimal placeholder the chat adapter emits for `requiresReasoningPlaceholderModels`.
  */
 function plaintextReasoningBackfill(rec: Record<string, unknown>): unknown[] {
   const fromSummary = Array.isArray(rec.summary)
@@ -60,24 +53,7 @@ function plaintextReasoningBackfill(rec: Record<string, unknown>): unknown[] {
   return fromSummary.length > 0 ? fromSummary : [{ type: "reasoning_text", text: " " }];
 }
 
-/**
- * Sanitize reasoning input by field policy, not by preserving each item's shape. Retaining a
- * native `encrypted_content` guarantees only that blob value: `status` is always removed;
- * proxy-owned `ocxr1:` envelopes are always removed; and native blobs are removed when the caller
- * requests stripping after a route-identity change or opaque-blob recovery. On routed/non-OpenAI
- * destinations, a present non-array `content` field is omitted. Otherwise non-empty array content
- * is blanked unless raw reasoning preservation is enabled; removing an `ocxr1:` envelope selects
- * the same blanking path when non-array omission is not active.
- *
- * A reasoning item that arrives with no `summary` key at all also gets an empty one. The field is
- * required on a reasoning input item by the Responses API — a missing one is refused with
- * `Missing required parameter: 'input[N].summary'` before inference — while
- * responsesRequestSchema marks it optional, so such an item passes every local gate and fails only
- * on the wire. This is not gated on the destination, because it reshapes nothing a canonical
- * backend issued: every reasoning item Codex and this proxy emit already carries `summary`, so an
- * item missing the key came from a translated ingress (`/v1/chat/completions`, `/v1/messages`) or
- * a third-party client, and injecting the empty array is the whole shape it was missing.
- */
+/** Sanitize reasoning input by field policy, not by preserving each item's shape. */
 export function sanitizeReasoningInputContent(
   body: unknown,
   opts?: {
@@ -91,10 +67,8 @@ export function sanitizeReasoningInputContent(
      */
     dropForeignItemId?: boolean;
     /**
-     * The destination documents a strict plaintext-replay contract (DeepSeek's Responses
-     * thinking mode): every reasoning input item must carry `reasoning_text` content.
-     * An item left with none is backfilled from its summary, or with a minimal
-     * placeholder, rather than emitted in the shape the upstream 400s on.
+     * The destination documents a strict plaintext-replay contract (DeepSeek's Responses thinking
+     * mode): every reasoning input item must carry `reasoning_text` content.
      */
     requirePlaintextReasoning?: boolean;
     /**
@@ -128,30 +102,18 @@ export function sanitizeReasoningInputContent(
     // against its own store.
     const dropItemId = opts?.dropForeignItemId === true
       && Object.prototype.hasOwnProperty.call(rec, "id");
-    // Codex serializes an absent reasoning content channel as `"content": null`. The field is
-    // optional and null carries nothing, but a strict gateway rejects the item on its declared type
-    // — xAI answers `Could not decode the compaction blob`, naming the sibling `encrypted_content`
-    // rather than the field it actually refused, which is why this reads as a blob failure. Drop the
-    // key so the item matches the shape the upstream issued.
-    //
-    // Gated to routed destinations. An OpenAI-operated backend rejects a blob-bearing item when its
-    // null `content` channel is deleted (`The encrypted content ... could not be verified`); that
-    // live result establishes this channel constraint, not whole-item shape preservation. The gate
-    // is also why this drop may touch an item that keeps its blob: xAI demonstrably accepts its own
-    // blob without the null channel. This is independent of the output-only status removal below.
+    // Codex serializes an absent reasoning content channel as `"content": null`.
     const dropNullContentChannel = opts?.dropNullContentChannel === true
       && "content" in rec && !Array.isArray(rec.content);
-    // `status` is output-only. Measured OpenAI reasoning items never contain it, and Grok accepts
-    // its own encrypted_content with status removed. Keeping a foreign status beside a retained
-    // blob makes OpenAI reject the field before blob validation, starving the provenance recovery
-    // of the opaque-blob error it needs. Content blanking remains the separate pre-existing rule.
+    // `status` is output-only. Measured OpenAI reasoning items never contain it, and Grok accepts its own
+    // encrypted_content with status removed.
     const stripOutputStatus = hasOutputStatus;
     const blankContent = !dropNullContentChannel
       && !opts?.preserveRawReasoningContent
       && (hasRawContent || hasOcxEnvelope);
     // A strict plaintext-replay destination cannot consume a reasoning item emptied of its
-    // `reasoning_text` — the resumed-subagent shape (#5421), where the text lived only in
-    // ciphertext the provider cannot read. Backfill after every other strip has run.
+    // `reasoning_text` — the resumed-subagent shape, where the text lived only in ciphertext the provider
+    // cannot read.
     const missingPlaintextReasoning = opts?.requirePlaintextReasoning === true
       && !hasPlaintextReasoningContent(rec.content);
     if (
@@ -167,13 +129,7 @@ export function sanitizeReasoningInputContent(
     if (stripOutputStatus) delete next.status;
     if (stripEncryptedContent) delete next.encrypted_content;
     if (dropItemId) delete next.id;
-    // Routed models can produce raw `reasoning_text` output items. Codex echoes those in later
-    // native GPT requests, but ChatGPT's Responses backend accepts reasoning input only with empty
-    // `content`; keep summaries/ids and drop the raw content so native passthrough does not 400.
-    // DeepSeek's Responses API instead ACCEPTS plaintext reasoning replay (its compatibility
-    // guide merges reasoning items into the adjacent assistant message), so providers flagged
-    // `preserveResponsesReasoningContent` keep it — deleting valid replay content there breaks
-    // continuations after tool calls (issue #875 family).
+    // Routed models can produce raw `reasoning_text` output items.
     if (blankContent) {
       if (hasPlaintextReasoningContent(rec.content)) blankedPlaintext = true;
       next.content = [];
@@ -195,10 +151,7 @@ export function sanitizeReasoningInputContent(
 /** Assistant-authored history items: what DeepSeek merges into one assistant message. */
 function isAssistantTurnItem(item: unknown): boolean {
   if (!isPlainObject(item)) return false;
-  // Responses input accepts the message shorthand without `type`. ZCode sends its assistant
-  // text that way, directly ahead of the same turn's function calls; reading only a typed
-  // `message` would split the turn and place the placeholder backfill after the text, which
-  // DeepSeek refuses with the same reasoning_text 400.
+  // Responses input accepts the message shorthand without `type`.
   const type = typeof item.type === "string" ? item.type : "role" in item ? "message" : undefined;
   if (type === "reasoning") return true;
   if (type === "message") return item.role === "assistant";
@@ -206,25 +159,10 @@ function isAssistantTurnItem(item: unknown): boolean {
 }
 
 function isClientToolCallItem(item: unknown): boolean {
-  return isPlainObject(item)
-    && (item.type === "function_call" || item.type === "custom_tool_call" || item.type === "local_shell_call");
+  return isPlainObject(item) && typeof item.type === "string" && isModelToolCallType(item.type);
 }
 
-/**
- * Give every assistant tool-call turn that has NO reasoning item a minimal plaintext one (#7298).
- *
- * A Combo can serve the turn that issued a tool call on one model and the continuation on
- * another. When the issuing model was a GPT turn that produced no reasoning item (or the item
- * was dropped upstream), the strict destination sees a bare `function_call` and DeepSeek's
- * thinking mode refuses the whole request with `The reasoning_text in the thinking mode must be
- * passed back to the API`. The per-item backfill above cannot help, because there is no item to
- * backfill. This is the Responses-wire twin of the Chat adapter's `reasoning_content: " "`
- * placeholder (#5421): the same single-space text, never fabricated reasoning, inserted at the
- * head of the turn so it precedes the call exactly where a native turn's reasoning would be.
- *
- * A turn is a maximal run of assistant-authored items; any user message or tool output ends it.
- * Turns that already carry a reasoning item, and turns with no client tool call, are untouched.
- */
+/** Give every assistant tool-call turn that has NO reasoning item a minimal plaintext one. */
 export function backfillBareToolCallTurnReasoning(input: unknown[]): unknown[] {
   const bareTurnStarts = new Set<number>();
   let turnStart = -1;
@@ -261,8 +199,7 @@ export function backfillBareToolCallTurnReasoning(input: unknown[]): unknown[] {
 /**
  * `reasoning.summary: "none"` is an internal "hide the thinking summary" marker: Claude's
  * `thinking.display: "omitted"` maps to it, and the parser reads it into
- * `options.hideThinkingSummary`. It is not a Responses API value (valid: auto, concise,
- * detailed), so drop it from the body that is serialized to the upstream.
+ * `options.hideThinkingSummary`.
  */
 export function stripNoneReasoningSummary(body: unknown): unknown {
   if (!isPlainObject(body) || !isPlainObject(body.reasoning) || body.reasoning.summary !== "none") return body;
@@ -286,11 +223,7 @@ export function stripUnsupportedReasoningSummaryDelivery(body: unknown, modelId:
   return next;
 }
 
-/**
- * A false model capability prevents Codex from emitting summary fields after the catalog refresh.
- * Strip them here as well so an already-running client with a stale catalog cannot keep sending an
- * upstream-rejected `reasoning_summary_delivery` value (issue #323).
- */
+/** A false model capability prevents Codex from emitting summary fields after the catalog refresh. */
 export function stripDisabledReasoningSummaries(
   body: unknown,
   provider: OcxProviderConfig,
@@ -329,11 +262,7 @@ export function stripDisabledReasoningSummaries(
   };
 }
 
-/**
- * Hide a no-op Responses verbosity control from the wire as well as the catalog. This runs at
- * final serialization so a stale catalog or direct caller cannot bypass the capability. Other
- * `text` settings (notably structured-output `format`) remain untouched.
- */
+/** Hide a no-op Responses verbosity control from the wire as well as the catalog. */
 export function stripDisabledVerbosity(
   body: unknown,
   provider: OcxProviderConfig,
@@ -350,11 +279,7 @@ export function stripDisabledVerbosity(
   };
 }
 
-/**
- * `reasoning.enabled` is an OCX inbound compatibility extension, not an OpenAI Responses
- * parameter. Strip it at Responses egress unless a custom destination explicitly declares
- * the gateway-object wire; thinking capability alone does not declare a wire format.
- */
+/** `reasoning.enabled` is an OCX inbound compatibility extension, not an OpenAI Responses parameter. */
 export function stripInternalReasoningEnabled(body: unknown): unknown {
   if (!isPlainObject(body) || !isPlainObject(body.reasoning) || !Object.hasOwn(body.reasoning, "enabled")) {
     return body;
@@ -363,10 +288,7 @@ export function stripInternalReasoningEnabled(body: unknown): unknown {
   return { ...body, ...(Object.keys(reasoning).length > 0 ? { reasoning } : { reasoning: undefined }) };
 }
 
-/**
- * Normalize only the delivery enum Codex already emitted. Do not inject a field into callers that
- * did not request summaries, and leave every unconfigured provider/model byte-for-byte unchanged.
- */
+/** Normalize only the delivery enum Codex already emitted. */
 export function normalizeConfiguredReasoningSummaryDelivery(
   body: unknown,
   provider: OcxProviderConfig,
@@ -385,19 +307,23 @@ export function normalizeConfiguredReasoningSummaryDelivery(
   };
 }
 
-/**
- * Apply the routed provider's real effort ladder to an existing Responses reasoning field.
- * Native forward requests keep the server-owned native clamp; unknown third-party ladders stay
- * byte-equivalent instead of acquiring a policy from this adapter.
- */
+/** Apply the routed provider's real effort ladder to an existing Responses reasoning field. */
 export function mapRoutedResponsesReasoningEffort(
   body: unknown,
   provider: OcxProviderConfig,
   modelId: string,
 ): unknown {
-  if (provider.authMode === "forward") return body;
-  if (configuredReasoningEfforts(provider, modelId) === undefined) return body;
   if (!isPlainObject(body) || !isPlainObject(body.reasoning)) return body;
+  // Forward-auth endpoints keep their effort untouched, except Codex Persistent. On the canonical
+  // ChatGPT destination it takes the native clamp here too, because a provider entry under another
+  // name skips the server's native clamp; elsewhere only a routed per-model opt-in receives it.
+  if (provider.authMode === "forward") {
+    if (!isPersistentReasoningEffort(body.reasoning.effort)) return body;
+    if (isCanonicalOpenAiForwardProvider(provider)) {
+      const clamped = nativeEffortClamp(modelId, body.reasoning.effort);
+      return clamped ? { ...body, reasoning: { ...body.reasoning, effort: clamped } } : body;
+    }
+  }
   const declaredEfforts = modelRecordValue(provider.modelReasoningEfforts, modelId) ?? provider.reasoningEfforts;
   // An explicitly empty ladder means no effort control, not no reasoning output.
   // Omit only effort so the upstream default applies; unknown/non-rankable ladders stay untouched.
@@ -407,8 +333,13 @@ export function mapRoutedResponsesReasoningEffort(
   }
   const requested = body.reasoning.effort;
   if (typeof requested !== "string") return body;
+  if (configuredReasoningEfforts(provider, modelId) === undefined && !isPersistentReasoningEffort(requested)) return body;
 
   const mapped = mapReasoningEffort(provider, modelId, requested);
+  if (!mapped && isPersistentReasoningEffort(requested)) {
+    const { effort: _effort, ...reasoning } = body.reasoning;
+    return { ...body, reasoning: Object.keys(reasoning).length > 0 ? reasoning : undefined };
+  }
   if (!mapped || mapped === requested) return body;
   return { ...body, reasoning: { ...body.reasoning, effort: mapped } };
 }

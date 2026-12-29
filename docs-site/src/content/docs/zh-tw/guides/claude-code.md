@@ -17,7 +17,7 @@ sticky session affinity 與依用量的新工作階段選擇。它**不**控制 
 會在合格帳號之間選擇：`quota`（預設）保留現用帳號，直到 `anthropicAccountPool.quotaWindow` 所設定視窗的用量
 （`five-hour` 為預設，亦可選 `weekly` 或 `max-utilization`）達到 `autoSwitchThreshold`
 （預設 80），然後轉到用量最低的帳號，並優先選擇低於自身閾值的帳號；
-`round-robin` 平均分散（`stickyLimit`，預設 `1`）；`fill-first` 一直使用作用中帳號直到冷卻、重新認證
+`round-robin` 會將未綁定的新工作階段平均分配至在 `quotaWindow` 中仍低於各自有效 `autoSwitchThreshold` 的候選帳號（未知用量與有效門檻 `0` 也視為有餘量；候選篩選依序優先保留同時通過 `weekly` 5 小時視窗與模型耗盡檢查的帳號，若模型過濾不留任何候選則退回視窗可用帳號，僅在視窗過濾也不留候選時才放寬至全部合格帳號，再對該集合套用門檻餘量偏好；`stickyLimit`，預設 `1`）；`fill-first` 一直使用作用中帳號直到冷卻、重新認證
 或達到閾值，然後前進。它**預設關閉**，仍屬實驗性功能。
 
 儀表板會列出帳號池的適用條件：你本人擁有或獲授權使用的訂閱、官方 Claude Code 用戶端，以及有人看顧的工作階段。
@@ -34,7 +34,7 @@ Anthropic 未認可自動帳號池；同一組織的帳號可能共用配額（�
 - Token 更新失敗保留既有 `needsReauth` 規則。明確的訂閱或帳號計費 403 可在輸出前切換帳號，冷卻遵循 `Retry-After` 或預設十分鐘；一般權限拒絕不切換。詳見[帳號復原](/guides/claude-code/)。
 - 如果每個合格帳號都在冷卻，proxy 會回傳 **429**（不是 401），並在已知時附上 `Retry-After`。
 - 復原（包括 429 容錯移轉）會使用 `quotaWindow` 為合格的替代帳號排序，且不改變現有的冷卻或
-  容錯移轉上限；`round-robin` 會忽略 `quotaWindow`。
+  容錯移轉上限；`round-robin` 在 429 容錯移轉替代帳號維持一般環狀順序，而在配置未綁定新工作階段時會依 `quotaWindow` 評估各候選帳號的有效 `autoSwitchThreshold` 餘量。
 
 請見 [Configuration](/zh-tw/reference/configuration/providers/#anthropicaccountpool實驗性)。
 
@@ -54,7 +54,7 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 自動上下文壓縮閾值（預設 `829800`）；僅在啟用自動上下文時注入 |
 | `ANTHROPIC_MODEL` | `claudeCode.model`（可選） |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel`（可選，也包括舊版 `ANTHROPIC_SMALL_FAST_MODEL`） |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。使用訂閱在本機啟動時，若已啟用 `nativePassthrough`，且情境視窗的計算模式為 1M（預設），符合自動標記條件的未設定欄位會填入原生 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`。Fable 在 Claude Code 2.1.290 或更新版本中使用 `claude-fable-5-2[1m]`，版本較舊或未知時使用 `claude-fable-5-1[1m]`。將 `claudeCode.contextAccounting` 設為 `200k` 會停用自動加上 `[1m]` 標記，未設定的欄位會維持空白。 儀表板的手動啟動指令只會在已設定 Fable 欄位時匯出該變數。欄位空白時，由貼上指令的終端機中執行的 Claude Code 選擇 Fable 模型。 |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。使用訂閱在本機啟動時，若已啟用 `nativePassthrough`，且情境視窗的計算模式為 1M（預設），符合自動標記條件的未設定欄位會填入原生模型：Claude Code 2.1.354 或更新版本使用 `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]`，版本較舊或未知時使用 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`。Fable 在 Claude Code 2.1.290 或更新版本中使用 `claude-fable-5-2[1m]`，版本較舊或未知時使用 `claude-fable-5-1[1m]`。將 `claudeCode.contextAccounting` 設為 `200k` 會停用自動加上 `[1m]` 標記，未設定的欄位會維持空白。 儀表板的手動啟動指令只會在已設定 Fable 欄位時匯出該變數。欄位空白時，由貼上指令的終端機中執行的 Claude Code 選擇 Fable 模型。 |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex 將層級槽位設為路由別名時對應的 `/model` 標籤（例如 `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`）。launchd 系統環境與 shell 掛鉤中也成對寫入。模型 ID 仍為別名。您自行設定的槽位或標籤不會被修改 |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | 啟用 `alwaysEnableEffort` 時設為 `1`（條件注入） |
 | `ENABLE_TOOL_SEARCH` | 設定 `claudeCode.toolSearch` 時注入（條件注入；預設不注入，沿用 Claude Code 自身的預設值） |
@@ -89,7 +89,7 @@ ocx claude
 Claude Code 需要在 `ANTHROPIC_AUTH_TOKEN` 中有 token 才能與閘道器通訊，但設定該變數也會停用
 你的 claude.ai 登入及其聯結器。你要哪一種，取決於 opencodex 可以查到的狀態，因此預設會自動判斷。
 
-在 **連線 → Claude** 中把 **認證模式** 保持為 **自動**（預設值），opencodex 會在每次
+在 **路由 → Claude** 中把 **認證模式** 保持為 **自動**（預設值），opencodex 會在每次
 啟動時決定：
 
 | 偵測結果 | 行為 |
@@ -111,7 +111,7 @@ Claude Code 需要在 `ANTHROPIC_AUTH_TOKEN` 中有 token 才能與閘道器通�
 
 ## Claude Desktop 模式：閘道（預設）與第一方
 
-在儀表板的 **連線 → Claude Desktop → 連線模式**，或透過
+在儀表板的 **路由 → Claude Desktop → 連線模式**，或透過
 `ocx claude desktop apply --first-party|--gateway` 選擇互斥的模式。
 
 ### 閘道（預設）
@@ -140,7 +140,7 @@ Desktop 第一方模式透過 OpenCodex 處理 Code 分頁及其子代理。獨�
 
 ### Claude Code CLI 第一方模式
 
-在 連線 → Claude 開啟 CLI 開關，或執行 `ocx claude config set --first-party on`；關閉時使用 `off`。若本機代理無法使用、CA 無法準備、設定無法讀取，或代理鍵由其他程式擁有，開啟要求會被拒絕。關閉仍可儲存。只有 Desktop 第一方模式開啟時，若要讓終端機完全原生直連，請在 shell 設定 `NO_PROXY='*'`。上述帳號風險也適用於 CLI。 第一方模式開啟期間，OpenCodex 也會在 `~/.claude/settings.json` 的 `NO_PROXY` 加入 `127.0.0.1`、`localhost`、`::1` 和 `0.0.0.0`，讓本機 MCP 伺服器（包括 `*.localhost` 名稱）略過代理；其他 `127.x` 位址請自行加入。既有的 `NO_PROXY` 只會補上缺少的項目，關閉後，若 OpenCodex 已成功記錄原本的值且你之後未修改，就會還原原本的值；否則保留目前的值（包括新增的項目）。
+在 路由 → Claude 開啟 CLI 開關，或執行 `ocx claude config set --first-party on`；關閉時使用 `off`。若本機代理無法使用、CA 無法準備、設定無法讀取，或代理鍵由其他程式擁有，開啟要求會被拒絕。關閉仍可儲存。只有 Desktop 第一方模式開啟時，若要讓終端機完全原生直連，請在 shell 設定 `NO_PROXY='*'`。上述帳號風險也適用於 CLI。 第一方模式開啟期間，OpenCodex 也會在 `~/.claude/settings.json` 的 `NO_PROXY` 加入 `127.0.0.1`、`localhost`、`::1` 和 `0.0.0.0`，讓本機 MCP 伺服器（包括 `*.localhost` 名稱）略過代理；其他 `127.x` 位址請自行加入。既有的 `NO_PROXY` 只會補上缺少的項目，關閉後，若 OpenCodex 已成功記錄原本的值且你之後未修改，就會還原原本的值；否則保留目前的值（包括新增的項目）。
 關閉 Claude 路由會保留由 OpenCodex 管理的代理設定。監聽器仍執行時，所有 Messages 請求原樣轉送；停止後，執行 OpenCodex 或關閉 Desktop/CLI 第一方模式前，直接執行 `claude` 無法連線。`ocx claude` 原生啟動只在有自有設定且未繼承外部 HTTPS 代理時設定 `NO_PROXY=*`。否則保留外部代理，並警告設定中的攔截仍生效；請關閉第一方模式或取消該設定。
 介面會區分設定無法讀取（unknown）、帶有 opencodex 權杖的代理 URL 卻搭配外部 CA（foreign：手動修正 HTTPS_PROXY / NODE_EXTRA_CA_CERTS），以及 Claude 路由已關閉但監聽器仍原樣轉送要求（disabled：重新啟動前關閉第一方模式以移除設定）。沒有監聽器時為 stopped；使用受管理的 CA 但連接埠或權杖不符時為 broken。第一方模式開啟但無法提供攔截服務時，stopped 和 broken 都顯示 routingOff：Claude 路由或攔截功能已關閉，或這台裝置是另一個 opencodex 中樞的用戶端；請在這台裝置上重新啟用攔截服務，或關閉第一方模式以移除設定。只有攔截服務可用時，stopped 才提示啟動 opencodex，broken 才提示執行 `ocx ensure` 或重新啟動。CLI 已開啟但沒有代理設定時為未套用；只開啟一個用戶端且代理正常時提示共享轉送；兩者皆關閉但代理設定仍在時提示殘留。
 unknown 表示 opencodex 無法確定設定是否仍指向自己的代理。外部 CA 搭配 127.0.0.1 上沒有權杖的代理時顯示 local：無法確認歸屬；若不再使用，請從 ~/.claude/settings.json 移除 HTTPS_PROXY。disabled 僅在設定與執行中的監聽器相符時出現；連接埠或權杖不相符時，即使路由關閉也顯示 broken。
@@ -164,7 +164,7 @@ OpenCodex 設定目錄不會儲存明文 Picker 簽章金鑰。受限 CA 的完�
 Picker 模式開啟期間，Claude Desktop 會透過 OpenCodex 存取網路。如果 OpenCodex 停止，Desktop 會離線，
 直到你完全重新啟動 Desktop 或關閉 Picker 模式。使用 `ocx claude desktop picker status` 查看狀態，
 使用 `ocx claude desktop picker trust` 重複信任步驟，或使用 `ocx claude desktop picker off` 關閉。
-儀表板的 **連線 → Claude Desktop** 也有相同的切換開關。選取 Picker 設定檔後，請完全結束並重新開啟 Claude Desktop。
+儀表板的 **路由 → Claude Desktop** 也有相同的切換開關。選取 Picker 設定檔後，請完全結束並重新開啟 Claude Desktop。
 
 Picker 模式屬於第一方模式，因此[第一方帳號風險](#第一方自行選擇)同樣適用。
 
@@ -174,7 +174,7 @@ Picker 模式屬於第一方模式，因此[第一方帳號風險](#第一方自
 
 只有閘道模式會將以下設定檔寫入 Desktop。
 
-Claude Desktop 使用與 Claude Code 分開的設定檔。在儀表板開啟 **連線 → Claude Desktop**，可把每條
+Claude Desktop 使用與 Claude Code 分開的設定檔。在儀表板開啟 **路由 → Claude Desktop**，可把每條
 可用路由放到四個系列之一：Opus、Fable、Sonnet 或 Haiku。新設定檔中所有路由一開始都在 Opus。
 第一個 Opus 路由會成為整體初始預設，且每個非空系列都一定會有一個系列預設。
 
@@ -221,6 +221,10 @@ shell 不受影響，必須重新開啟。
 source hook，以自動載入該檔案，但僅限 `PATH` 中存在可執行的 Claude Code CLI。Claude Code
 不存在或系統環境整合未啟用時，啟動程序和 `ocx ensure` 會移除 OpenCodex 自己寫入的 hook。
 Claude Desktop 使用獨立 profile，不會觸發 shell hook 安裝。
+
+未設定 Opus 和 Sonnet 欄位時，共用值會依循代理找到的 Claude Code 版本。如果新 shell 自己的 `claude` 早於 2.1.354，`claude-env.sh` 會把該 shell 切換為 `claude-opus-5-5[1m]` 和 `claude-sonnet-5-5[1m]`。它依據載入該檔案時的 `PATH`，從已安裝的檔案讀取版本，不會啟動 Claude Code。如果無法確定版本，則保留共用值。只從 `launchctl` 取得環境的應用程式一律使用共用值。如果這類應用程式執行較舊的 Claude Code，請在 OpenCodex 中設定這兩個欄位。您在 shell 中匯出的值，或在 opencodex 注入該鍵之前用 `launchctl` 設定的值，仍然優先，因此請先修改或刪除它。
+
+每個欄位會個別處理。只有當欄位未在 OpenCodex 中設定、且其值與自動值完全一致時，`claude-env.sh` 才會切換它。您自己匯出的值會保留，除非它與自動值相同。
 
 可以在設定中設定 `claudeCode.systemEnv: false`，或使用 GUI 開關來停用。此功能僅適用於
 macOS；在其他平臺上，請使用 `ocx claude`。
@@ -289,7 +293,7 @@ ocx claude desktop bind claude-opus-4-6 native/gpt-6.1-sol
 ocx claude desktop unbind claude-opus-4-6
 ```
 
-也可以在儀表板中透過 **連線 → Claude Desktop → Code 分頁模型綁定** 完成同樣操作。綁定之後，在
+也可以在儀表板中透過 **路由 → Claude Desktop → Code 分頁模型綁定** 完成同樣操作。綁定之後，在
 Code 分頁選擇 **Sonnet 4.6** 時會由 `xai/grok-4.7` 回應。選擇器仍顯示 Anthropic 名稱，且
 Claude Code 的系統提示仍會把模型介紹為那個 Claude 模型，所以建議選擇平時不用的項目
 （**More models** 中的項目是不錯的候選）。綁定於下一個請求即生效，無需重新啟動 Desktop。
@@ -564,7 +568,7 @@ Search 和圖像描述沿用儲存庫已有的 Claude Code OAuth fingerprint 先
 
 | Messages 輸入 | Responses 輸出 |
 | --- | --- |
-| 頂層 `system` | `instructions`（文字塊以 `\n\n` 連線）；透過 Codex 登入使用 GPT-6.2 Sol 與 Astra 時，改為第一則 `developer` 訊息送出，以便快取 |
+| 頂層 `system` | `instructions`（文字塊以 `\n\n` 連線）；透過 Codex 登入使用 GPT-6.2 Sol/Astra 與 GPT-6.3 Astra 時，改為第一則 `developer` 訊息送出，以便快取 |
 | `messages[].role: "system"` | 在原位置轉為 `developer` 訊息 |
 | 使用者文字 / 圖像 | `input_text` / `input_image`（base64 → data URL） |
 | Assistant 文字 | `output_text` |
@@ -638,7 +642,7 @@ HMAC 等值標籤。**不會儲存提示文字、原始物件或跨執行穩定�
 
 ## GUI（Claude 頁面）
 
-儀表板的 **連線 → Claude** 在同一頁面顯示 Claude Code 設定。**Claude Desktop** 是 **連線** 下的另一個分頁。連線概覽中的 Claude 卡片也提供同一個連線開關。
+儀表板的 **路由 → Claude** 在同一頁面顯示 Claude Code 設定。**Claude Desktop** 是 **路由** 下的另一個分頁。路由概覽中的 Claude 卡片也提供同一個連線開關。
 頁面由上到下依序顯示：
 
 - **Claude Code CLI 第一方** 開關。
@@ -671,9 +675,7 @@ OAuth 活動帳號未標記 `needsReauth`。顯式選擇 Anthropic 卻沒有可�
 匯出，請取消設定。`ocx claude` 會注入 `ANTHROPIC_BASE_URL`、發現相關變數、自動上下文和已設定的模型槽位，但絕不會注入 `ANTHROPIC_API_KEY`。
 
 **模型未顯示在 /model 選擇器中**——確認已設定
-`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（使用 `ocx claude` 時會自動設定）。執行
-`ocx claude` 以重新整理 `~/.claude/cache/gateway-models.json` 中的閘道器模型快取。檢查
-`claudeCode.enabled` 不為 `false`。
+`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（使用 `ocx claude` 時會自動設定）。若要使用閘道器，先在 API 頁面開啟 Messages（`apiSurfaces.messages.enabled`），並確認 Claude 路由已啟用（`claudeCode.enabled` 不為 `false`）。對於模型清單，Messages 的明確設定優先。未設定時沿用舊規則：除非 `claudeCode.enabled` 為 `false`，否則啟用清單。`claudeCode.enabled` 獨立控制路由。然後執行 `ocx claude`，重新整理 `~/.claude/cache/gateway-models.json` 中的閘道器模型快取。
 
 **埠更改後環境變數過時**——如果代理埠發生變化，舊 shell 中的
 `ANTHROPIC_BASE_URL` 可能已經過時。請開啟一個新終端，或重新執行 `ocx claude`。

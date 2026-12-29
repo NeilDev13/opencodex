@@ -1,13 +1,3 @@
-/**
- * #4207: `ocx connect status` reported connected, catalog present and freshly synced, while
- * the installed Codex CLI exited before its first request because the downloaded catalog used
- * a reasoning level it does not know. Connection state proved the hub and the credential; it
- * never proved the selected local runtime could consume what was written.
- *
- * The gate fails closed: an incompatible catalog is refused before the write, so the previous
- * known-good file survives. It does not rewrite the hub's catalog into a local projection and
- * it does not touch running Codex processes.
- */
 import { describe, expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { catalogEffortCompatibility } from "../../src/codex/catalog/effort";
@@ -34,6 +24,57 @@ function catalogBody(levels: string[], slug = "gpt-5.6-sol", defaultLevel?: stri
 const OLD_CLI = new Set(["none", "minimal", "low", "medium", "high", "xhigh"]);
 const NEW_CLI = new Set([...OLD_CLI, "max", "ultra"]);
 
+test("the injected ladder and its own version stay paired", () => {
+  const deps = { supportedEfforts: () => new Set(["high"]), observedVersion: () => "0.138.0" };
+  expect(() => assertClientCatalogCompatible(catalogBody(["future"]), deps)).not.toThrow();
+  expect(inspectClientCatalogReadiness("present", catalogBody(["future"]), deps).kind).toBe("ready");
+});
+
+test("an unversioned observation does not borrow a different observation's version", () => {
+  const deps = { observeForWrite: () => ({ observedCatalog: { models: [{ slug: "native", supported_reasoning_levels: [{ effort: "high" }] }] },
+    observedVersion: null }), observedVersion: () => "0.179.0" };
+  expect(inspectClientCatalogReadiness("present", catalogBody(["future"]), deps).kind).toBe("incompatible");
+});
+
+test("empty levels are rejected even without a runtime observation", () => {
+  const deps = { supportedEfforts: () => null, recoverRuntime: () => false };
+  expect(() => assertClientCatalogCompatible(catalogBody([""]), deps)).toThrow(ClientCatalogIncompatibleError);
+  expect(inspectClientCatalogReadiness("present", catalogBody([""]), deps).kind).toBe("incompatible");
+  expect(inspectClientCatalogReadiness("present", catalogBody(["future"]), deps).kind).toBe("unverified");
+});
+
+test("observed runtime version governs custom reasoning levels", () => {
+  const observation = (version: string | null) => ({
+    observedCatalog: { models: [{ slug: "native", supported_reasoning_levels: [{ effort: "high" }] }] },
+    observedVersion: version,
+  });
+  for (const version of ["0.138.0", "0.179.0"]) {
+    const deps = { observeForWrite: () => observation(version) };
+    expect(() => assertClientCatalogCompatible(catalogBody(["future"]), deps)).not.toThrow();
+    expect(inspectClientCatalogReadiness("present", catalogBody(["future"]), deps).kind).toBe("ready");
+  }
+  for (const version of ["0.137.0", "0.138.0-rc.1", null]) {
+    expect(() => assertClientCatalogCompatible(catalogBody(["future"]), {
+      observeForWrite: () => observation(version), recoverRuntime: () => false,
+    })).toThrow(ClientCatalogIncompatibleError);
+  }
+  for (const [version, accepted] of [["0.176.0", false], ["0.177.0", true]] as const) {
+    const check = () => assertClientCatalogCompatible(catalogBody(["persistent"]), {
+      observeForWrite: () => observation(version), recoverRuntime: () => false,
+    });
+    if (accepted) expect(check).not.toThrow(); else expect(check).toThrow(ClientCatalogIncompatibleError);
+  }
+  expect(() => assertClientCatalogCompatible(catalogBody([""]), {
+    observeForWrite: () => observation("0.179.0"), recoverRuntime: () => false,
+  })).toThrow(ClientCatalogIncompatibleError);
+});
+
+test("a runtime whose own catalog lists persistent accepts it before 0.177.0", () => {
+  const models = JSON.parse(catalogBody(["low", "persistent"])).models;
+  expect(catalogEffortCompatibility(models, new Set(["low", "persistent"]), "0.177.0-alpha.2").compatible).toBe(true);
+  expect(catalogEffortCompatibility(models, new Set(["low"]), "0.177.0-alpha.2").unsupportedEfforts).toEqual(["persistent"]);
+});
+
 describe("#4207 catalog effort compatibility", () => {
   test("reports the levels an older runtime would reject, without changing the catalog", () => {
     const models = JSON.parse(catalogBody(["low", "high", "max"])).models;
@@ -44,8 +85,6 @@ describe("#4207 catalog effort compatibility", () => {
     expect(result.compatible).toBe(false);
     expect(result.unsupportedEfforts).toEqual(["max"]);
     expect(result.affectedModels).toEqual(["gpt-5.6-sol"]);
-    // The clamp beside it mutates; this one must not, or the client would silently disagree
-    // with hub truth.
     expect(JSON.stringify(models)).toBe(before);
   });
 
@@ -128,8 +167,6 @@ describe("#4207 client catalog gate", () => {
   });
 
   test("an unreadable body is unverified, not blamed on the runtime", () => {
-    // The hub client already rejects a malformed body with its own cause. Inventing a second
-    // one here would repeat #4169, where a refusal named a cause the server never reported.
     const assessment = assessClientCatalogCompatibility("not json", { supportedEfforts: () => OLD_CLI });
     expect(assessment.kind).toBe("unverified");
   });
@@ -145,9 +182,13 @@ describe("#4207 client catalog gate", () => {
       expect(gate).toBeGreaterThan(0);
       expect(gate).toBeLessThan(write);
     }
-    // Restoring a catalog this machine previously accepted must not be gated on a runtime that
-    // may since have changed — that would strand the client with no catalog at all.
-    expect(source).toContain("atomicWriteFile(DEFAULT_CATALOG_PATH, snapshot.body)");
+    const restore = readFileSync(repoPath("src", "client", "connect-catalog.ts"), "utf8");
+    expect(restore).toContain("atomicWriteFile(DEFAULT_CATALOG_PATH, snapshot.body)");
+    expect(restore).not.toContain("assertClientCatalogCompatible(");
+    // Disconnect restores the prior catalog on its own path (#9645); it must stay ungated too.
+    const disconnect = readFileSync(repoPath("src", "client", "disconnect.ts"), "utf8");
+    expect(disconnect).toContain("restorePriorCatalog");
+    expect(disconnect).not.toContain("assertClientCatalogCompatible(");
     expect(source.match(/assertClientCatalogCompatible\(/g)).toHaveLength(2);
   });
 });
@@ -195,8 +236,6 @@ describe("#4207 installed catalog readiness", () => {
   });
 
   test("an absent or non-regular catalog is a different fault, never an incompatibility", () => {
-    // Claiming an incompatibility here would name a cause nothing established -- the same
-    // mistake #4169 was filed for.
     for (const file of ["missing", "unsafe"] as const) {
       const readiness = inspectClientCatalogReadiness(file, null, { supportedEfforts: () => OLD_CLI });
       expect(readiness.kind).toBe("unverified");

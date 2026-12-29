@@ -1,35 +1,12 @@
-/**
- * Hard reasoning-effort caps (devlog/260710_subagent_effort_intercept).
- *
- * Prompt-side effort designation (injectionEffort) is advisory only: codex-rs inherits the
- * parent's effective effort when spawn_agent carries no model/effort args
- * (multi_agents_common.rs resolve defaults), rejects overrides on full-history forks, and a
- * non-empty agent-role file rebuilds the child Config and silently drops spawn-time
- * model/effort. So a session whose config default is ultra leaks max-tier children whenever
- * the parent model spawns bare. This module is the enforcement path: it rewrites the effort
- * of proxied turns at the single choke point every HTTP/WS turn passes through
- * (handleResponses), using the same dual-shape rewrite contract as nativeEffortClamp —
- * parsed.options.reasoning feeds routed adapters, _rawBody.reasoning.effort feeds the
- * ChatGPT passthrough serializer.
- */
 import type { OcxConfig, OcxParsedRequest, OcxProviderConfig } from "../types";
 import { modelInList } from "../types";
-import { codexEffortRank, configuredReasoningEfforts, isCodexReasoningEffort, isDeclaredReasoningEffort, modelRecordValue } from "../reasoning-effort";
+import { codexEffortRank, configuredPersistentReasoning, configuredReasoningEfforts, isCodexReasoningEffort, isNewReasoningLevel, isDeclaredReasoningEffort, isPersistentReasoningEffort, modelRecordValue } from "../reasoning-effort";
 import { catalogModelEfforts } from "../codex/catalog/effort";
+import { nativeModelSupportsPersistent } from "../codex/catalog/persistent-reasoning";
+import { isCanonicalOpenAiForwardProvider } from "../providers/openai-forward-destination";
+import { multiAgentModelModesSelectV2 } from "../config/multi-agent-surface";
 
-/**
- * True when the request carries codex-rs's spawned-child markers, matched EXACTLY.
- * Source of truth (openai/codex @ 6138909d): every collab-spawned child turn sends
- * `x-openai-subagent: collab_spawn` (core/src/responses_metadata.rs) and embeds
- * `"subagent_kind":"thread_spawn"` in the JSON `x-codex-turn-metadata` compatibility
- * header. Both are checked: the WS bridge rebuilds internal requests from the
- * FORWARD_HEADERS allowlist, so either header alone is sufficient evidence.
- *
- * Exact matching matters: upstream emits `x-openai-subagent` for OTHER internal
- * turn categories too (review, compact, memory_consolidation, arbitrary "other"
- * sources — responses_metadata.rs subagent_source). Those are maintenance turns,
- * not spawned children, and must never trip subagentEffortCap.
- */
+/** True when the request carries codex-rs's spawned-child markers, matched EXACTLY. */
 export function isThreadSpawnRequest(headers: Headers): boolean {
   return headers.get("x-openai-subagent") === "collab_spawn"
     || isThreadSpawnTurnMetadata(headers.get("x-codex-turn-metadata"));
@@ -45,7 +22,6 @@ export function isThreadSpawnTurnMetadata(turnMeta: unknown): boolean {
   }
 }
 
-/** The effective ceiling for this turn, or undefined when no configured cap applies. */
 export function effortCapFor(config: OcxConfig, subagent: boolean): string | undefined {
   const caps: string[] = [];
   if (config.effortCap && isCodexReasoningEffort(config.effortCap)) caps.push(config.effortCap);
@@ -56,21 +32,7 @@ export function effortCapFor(config: OcxConfig, subagent: boolean): string | und
   return caps.reduce((low, cap) => (codexEffortRank(cap) < codexEffortRank(low) ? cap : low));
 }
 
-/**
- * Whether the effort caps apply to this turn at all. Caps are a V2-surface feature
- * (v1 sub-agents are pinned via explicit spawn args + injectionEffort prompting, so
- * the ultra-default leak this module intercepts is v2-specific):
- *  - compaction turns are maintenance, not agent turns: they bypass caps entirely so
- *    native /v1/responses/compact (forwarded, never enters handleResponses) and routed
- *    compaction (synthesized internal request) get identical cap semantics.
- *  - multiAgentMode "v1" disables caps entirely (mirrors the GUI hiding the panel).
- *  - a main turn qualifies when its own tool list carries the v2 collab surface.
- *  - a CHILD turn is admitted by its spawned-child markers (isThreadSpawnRequest)
- *    REGARDLESS of tool surface: depth-limited leaves carry no collab tools (surface
- *    null) while children below the spawn-depth limit retain collab tools (spec_plan.rs
- *    leaf guard), so tool sniffing alone would cap siblings inconsistently.
- *  - a v1-surface MAIN turn (no child markers) never qualifies.
- */
+/** - a v1-surface MAIN turn (no child markers) never qualifies. */
 export function effortCapAppliesTo(
   surface: "v1" | "v2" | null,
   headers: Headers,
@@ -78,29 +40,10 @@ export function effortCapAppliesTo(
   compaction = false,
 ): boolean {
   if (compaction) return false;
-  if (config.multiAgentMode === "v1") return false;
+  if (config.multiAgentMode === "v1" && !multiAgentModelModesSelectV2(config)) return false;
   return surface === "v2" || isThreadSpawnRequest(headers);
 }
 
-/**
- * The routed model's supported effort ladder for cap resolution, from the ROUTE's
- * registry-merged provider (router.ts routedProviderConfig) — the persisted
- * config.providers entry misses registry seeds, and bare ids can route via
- * defaultModel/model-list/default-provider, so no "/" heuristic anywhere.
- *
- * - `[]`   -> the model intentionally exposes no effort control (noReasoningModels or
- *             an explicitly empty configured ladder): cap resolution strips.
- * - list   -> sanitized + healed ladder (configuredReasoningEfforts).
- * - undefined -> unknown. Includes the raw-nonempty-but-non-rankable case (e.g. a
- *             thinking-toggle ladder of ["enabled"]): sanitizing would flatten it to []
- *             and mis-classify it as "no effort control", so it stays unknown.
- *
- * Catalog fallback fires only for the ChatGPT-backend native passthrough IDENTITY
- * (adapter "openai-responses" + authMode "forward", the fresh-install `openai`
- * provider shape): the injected catalog is authoritative exactly for models Codex
- * validates against that backend. A custom responses provider (key mode) serving a
- * native-looking bare id must NOT inherit the unrelated native ladder.
- */
 /**
  * Empty ladders mean "no effort control", not "this model cannot emit reasoning".
  * Drop only `effort` so a Chat Completions `include_reasoning` / `reasoning.summary`
@@ -125,14 +68,23 @@ export function supportedLadderFor(route: { provider: OcxProviderConfig; modelId
   const raw = modelRecordValue(provider.modelReasoningEfforts, modelId) ?? provider.reasoningEfforts;
   if (raw !== undefined) {
     const sanitized = configuredReasoningEfforts(provider, modelId) ?? [];
+    if (supportsPersistent(route)) return [...sanitized, "persistent"];
     if (sanitized.length === 0 && raw.length > 0) return undefined;
     return sanitized;
   }
   if (provider.adapter === "openai-responses" && provider.authMode === "forward") {
-    const efforts = catalogModelEfforts([modelId]).get(modelId);
-    if (efforts && efforts.length > 0) return efforts;
+    // Catalog rows describe the native destination; another forward endpoint never inherits Persistent.
+    const persistent = supportsPersistent(route);
+    const efforts = catalogModelEfforts([modelId]).get(modelId)?.filter(effort => persistent || effort !== "persistent");
+    if (efforts && efforts.length > 0) return persistent && !efforts.includes("persistent") ? [...efforts, "persistent"] : efforts;
+    if (persistent) return ["persistent"];
   }
   return undefined;
+}
+
+export function supportsPersistent(route: { provider: OcxProviderConfig; modelId: string }): boolean {
+  return (isCanonicalOpenAiForwardProvider(route.provider) && nativeModelSupportsPersistent(route.modelId))
+    || configuredPersistentReasoning(route.provider, route.modelId);
 }
 
 /**
@@ -159,14 +111,6 @@ export function resolveCappedEffort(cap: string, supported: readonly string[] | 
   return best;
 }
 
-/**
- * Cap the turn's reasoning effort in BOTH request shapes. Non-strip resolution only
- * lowers: efforts at or below the resolved ceiling (and non-ladder/absent efforts) pass
- * untouched. Strip resolution (model exposes no effort control, or no supported rung
- * fits under the cap) removes whatever effort is present — regardless of its rank —
- * from both shapes while preserving `reasoning.summary`. Returns the applied rewrite
- * for request-log annotation (`to: "none"` on strip), or null when nothing changed.
- */
 export function applyEffortCap(
   parsed: OcxParsedRequest,
   headers: Headers,
@@ -179,31 +123,23 @@ export function applyEffortCap(
   const resolved = resolveCappedEffort(cap, supported);
   const requested = parsed.options.reasoning;
   const raw = parsed._rawBody as { reasoning?: { effort?: string } } | undefined;
+  if (isPersistentReasoningEffort(requested) && supported?.includes("persistent")) return null;
   if (resolved === null) {
     if (!requested) return null;
     parsed.options.reasoning = undefined;
     if (raw?.reasoning && typeof raw.reasoning === "object") delete raw.reasoning.effort;
     return { from: requested, to: "none", subagent };
   }
-  if (!requested || !isCodexReasoningEffort(requested)) return null;
-  if (codexEffortRank(requested) <= codexEffortRank(resolved)) return null;
+  if (!requested) return null;
+  if (isPersistentReasoningEffort(requested)) {
+    if (supported?.includes("persistent")) return null;
+  } else if (!isNewReasoningLevel(requested)
+    && (!isCodexReasoningEffort(requested) || codexEffortRank(requested) <= codexEffortRank(resolved))) return null;
   parsed.options.reasoning = resolved;
   if (raw?.reasoning && typeof raw.reasoning === "object") raw.reasoning.effort = resolved;
   return { from: requested, to: resolved, subagent };
 }
 
-/**
- * Resolve any pinned reasoning effort configured for this model or provider.
- * Priority order:
- * 1. Provider model-specific pinned effort (`provider.modelPinnedReasoningEfforts[modelId]`)
- * 2. Provider-wide pinned effort (`provider.pinnedReasoningEffort`)
- * 3. Global config model-specific pinned effort (`config.modelPinnedEfforts[modelId]`)
- * Global keys try the final pre-namespace selector, provider-qualified destination,
- * then bare destination, using modelRecordValue's exact/family/case-fold semantics.
- * The caller removes synthetic effort rows and combo selectors before this boundary.
- *
- * Returns undefined when no valid pinned effort tier is configured.
- */
 export function resolvePinnedEffort(
   route: { provider: OcxProviderConfig; modelId: string; providerName?: string },
   parsedModelId?: string,
@@ -287,10 +223,6 @@ export function prepareEffortNormalization(
   return previous.selector;
 }
 
-/**
- * Detect collaboration surface for a native chat request body.
- * Mirrors Responses collabSurface behavior across function and custom tool representations.
- */
 export function chatCollabSurface(chatBody: Record<string, unknown>): "v1" | "v2" | null {
   if (!Array.isArray(chatBody.tools)) return null;
   let namespacedSpawn = false;
@@ -343,13 +275,17 @@ export function applyChatEffortCap(
   if (!cap) return null;
   const resolved = resolveCappedEffort(cap, supported);
   const requested = typeof chatBody.reasoning_effort === "string" ? chatBody.reasoning_effort : undefined;
+  if (isPersistentReasoningEffort(requested) && supported?.includes("persistent")) return null;
   if (resolved === null) {
     if (!requested) return null;
     delete chatBody.reasoning_effort;
     return { from: requested, to: "none", subagent };
   }
-  if (!requested || !isCodexReasoningEffort(requested)) return null;
-  if (codexEffortRank(requested) <= codexEffortRank(resolved)) return null;
+  if (!requested) return null;
+  if (isPersistentReasoningEffort(requested)) {
+    if (supported?.includes("persistent")) return null;
+  } else if (!isNewReasoningLevel(requested)
+    && (!isCodexReasoningEffort(requested) || codexEffortRank(requested) <= codexEffortRank(resolved))) return null;
   chatBody.reasoning_effort = resolved;
   return { from: requested, to: resolved, subagent };
 }
@@ -365,6 +301,7 @@ export function applyPinnedEffort(
   if (!pinned) return null;
   const requested = parsed.options.reasoning;
   const raw = parsed._rawBody as { reasoning?: { effort?: string } } | undefined;
+  if ((isPersistentReasoningEffort(requested) || isPersistentReasoningEffort(raw?.reasoning?.effort)) && supportsPersistent(route)) return null;
   const targetEffort = pinned === "none" ? undefined : pinned;
   parsed.options.reasoning = targetEffort;
   if (targetEffort) {

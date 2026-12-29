@@ -1,35 +1,25 @@
 import { afterEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { ThemeSwitch, type ThemeMode } from "../src/components/theme-switch";
 import { en } from "../src/i18n/en";
 import { ko } from "../src/i18n/ko";
+import { loadLocaleCatalog } from "../src/i18n/loader";
 import { LanguageProvider } from "../src/i18n/provider";
 import { getActiveLocale, setActiveLocale, type Locale } from "../src/i18n/shared";
 
-const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
 const modes: ThemeMode[] = ["light", "dark", "system"];
-let previous: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness | null = null;
 let previousLocale: Locale;
 let root: Root | null = null;
 
 function mount(theme: ThemeMode, onChange: (mode: ThemeMode) => void, locale: "en" | "ko" = "en") {
   previousLocale = getActiveLocale();
-  const win = new Window({ url: "http://127.0.0.1:10100/" });
-  previous = Object.fromEntries(globals.map(k => [k, Reflect.get(globalThis, k)])) as typeof previous;
-  win.localStorage.setItem("ocx-lang", locale);
-  // Earlier DOM suites may leave non-writable globals; keep ours writable for later suites.
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, writable: true, value: win.document },
-    window: { configurable: true, writable: true, value: win },
-    navigator: { configurable: true, writable: true, value: win.navigator },
-    localStorage: { configurable: true, writable: true, value: win.localStorage },
-    IS_REACT_ACT_ENVIRONMENT: { configurable: true, writable: true, value: true },
-  });
-  const host = win.document.createElement("div") as never as HTMLElement;
-  win.document.body.appendChild(host as never);
-  root = createRoot(host);
+  dom?.restore();
+  dom = installDom({ url: "http://127.0.0.1:10100/", lang: locale, createHost: true });
+  const host = dom.host;
+  root = dom.trackRoot(createRoot(host));
   const render = (mode: ThemeMode) => act(() => {
     root!.render(<LanguageProvider><ThemeSwitch theme={mode} onChange={onChange} /></LanguageProvider>);
   });
@@ -37,15 +27,19 @@ function mount(theme: ThemeMode, onChange: (mode: ThemeMode) => void, locale: "e
   return { host, render };
 }
 
-afterEach(() => {
-  if (root) act(() => root!.unmount());
-  root = null;
-  for (const k of globals) Object.defineProperty(globalThis, k, { configurable: true, writable: true, value: previous?.[k] });
-  setActiveLocale(previousLocale);
+afterEach(async () => {
+  try {
+    await dom?.teardown(root);
+  } finally {
+    root = null;
+    dom = null;
+    setActiveLocale(previousLocale);
+  }
 });
 
 for (const [locale, dict] of [["en", en], ["ko", ko]] as const) {
-  test(`the theme button names the current and next mode in ${locale}, with a decorative icon`, () => {
+  test(`the theme button names the current and next mode in ${locale}, with a decorative icon`, async () => {
+    await loadLocaleCatalog(locale);
     const { host } = mount("system", () => {}, locale);
     // Design system v2: one button in the sidebar foot's orb row; a click steps to the next mode.
     const buttons = Array.from(host.querySelectorAll("button"));

@@ -37,9 +37,9 @@ opencodex 允許你為目錄中的所有模型選擇多代理協作介面。儀�
 
 ## `spawn_agent` 列出哪些模型
 
-Codex 在 `spawn_agent` 工具說明中最多列出五個模型，並由 Codex 自己挑選：它將選擇器中可見的目錄列依 `priority` 由小到大排序，取前五個。**Subagents** 頁面上的名冊（`subagentModels`）只能透過依名冊順序為其中的模型指定最低的 priority（沒有帳號選擇器時為 `0` 到 `4`）來影響這份清單，不會將清單限制在名冊之內。
+Codex 在 `spawn_agent` 工具說明中最多列出 16 個模型（Codex 0.171 之前為五個），並由 Codex 自己挑選：它將選擇器中可見的目錄列依 `priority` 由小到大排序，取前 16 個。**Subagents** 頁面上的名冊（`subagentModels`）只能透過依名冊順序為其中的模型指定最低的 priority（沒有帳號選擇器時為 `0` 到 `15`）來影響這份清單，不會將清單限制在名冊之內。
 
-如果只設定一到四個模型，Codex 會依 priority 以接下來的列填滿其餘位置。這些列不是你選的，儀表板也不會顯示是哪些模型。實際是哪些列取決於目錄：
+如果設定的模型少於 16 個，Codex 會依 priority 以接下來的列填滿其餘位置。這些列不是你選的，儀表板也不會顯示是哪些模型。實際是哪些列取決於目錄：
 
 | 目錄 | 填補其餘位置的列 |
 | --- | --- |
@@ -59,17 +59,17 @@ Codex 在 `spawn_agent` 工具說明中最多列出五個模型，並由 Codex �
 | 3 | `deepseek/deepseek-v4-flash` | `5` | 依字母順序第一個剩餘的路由列 |
 | 4 | `google/gemini-3-pro` | `5` | 下一個路由列 |
 | 5 | `moonshot/kimi-k3` | `5` | 下一個路由列 |
-| 6+ | `zai/glm-5.2`，接著是原生 GPT 列 | `5`，接著是 `102 + sourcePriority` | 不在前五之內 |
+| 6–16 | `zai/glm-5.2`，接著是原生 GPT 列 | `5`，接著是 `102 + sourcePriority` | 其餘列，總共不超過 16 個 |
 
-名冊為空時，opencodex 不固定任何列，前五個依目錄原有的 priority 決定。
+名冊為空時，opencodex 不固定任何列，前 16 個依目錄原有的 priority 決定。
 
-被填補的位置與一般列出的模型相同，主代理可能會選用它們。這份清單也不是允許清單：主代理寫出確切名稱時，Codex 也接受前五之外的目錄模型。若要控制 Codex 列出的模型：
+被填補的位置與一般列出的模型相同，主代理可能會選用它們。這份清單也不是允許清單：主代理寫出確切名稱時，Codex 也接受前 16 之外的目錄模型。若要控制 Codex 列出的模型：
 
-- 設定五個模型。名冊滿了就沒有可填補的位置。
+- 設定 16 個模型。名冊滿了就沒有可填補的位置。
 - 對於永遠不想被提供的模型，將其停用，或不放進其 provider 的 `selectedModels`。已停用或未選取的模型會離開選擇器，不會填補位置。
 - `modelPickerOrder` 會改變 Codex 排序所用的 priority。只含路由列的清單會將列出的未設定列移到 `1000` 以上，因此未列出的路由列會先填補位置。包含裸原生 id 的清單會為整個選擇器排序（包括已設定的列）：列出的列排在前面，先於任何未列出的列佔用列出位置。參見 [Model ordering](/guides/model-ordering/)。
 
-在 v2 上，Codex 會在取前五個之前略過固定為 `"disabled"` 的列；其餘機制相同。opencodex 的 v2 指引名冊（`{{roster}}`）只列出位於前五之內的已設定名冊模型，因此填補的模型只會出現在 Codex 的工具說明中，不會出現在 opencodex 指引裡。Codex 在工作階段開始時讀取目錄，因此名冊的變更從新的工作階段開始生效。
+在 v2 上，Codex 會在取前 16 個之前略過固定為 `"disabled"` 的列；其餘機制相同。opencodex 的 v2 指引名冊（`{{roster}}`）只列出位於前 16 之內的已設定名冊模型，因此填補的模型只會出現在 Codex 的工具說明中，不會出現在 opencodex 指引裡。Codex 在工作階段開始時讀取目錄，因此名冊的變更從新的工作階段開始生效。
 
 ## 委託模型與推理強度
 
@@ -153,7 +153,7 @@ opencodex 會安全失敗，而不是轉發空或無法讀取的任務：
 
 ## 明文 v2 任務訊息
 
-新設定中的 `plaintextV2AgentMessages` 預設未設定。明確設為 `true` 或選擇 `v2-plaintext` 模式都會啟用編譯器；離開模式不會改變獨立的布林值。它只處理 Responses 呼叫，且最終目的地必須是標準 ChatGPT Codex forward 路徑：`adapter: "openai-responses"`、`authMode: "forward"` 和 `https://chatgpt.com/backend-api/codex`。OpenAI API 金鑰 provider、自訂閘道、其他最終 provider 及非 Responses 呼叫不受改寫。
+新設定中的 `plaintextV2AgentMessages` 預設未設定。明確設為 `true` 或選擇 `v2-plaintext` 模式都會啟用編譯器；離開模式不會改變獨立的布林值。它只處理 Responses 呼叫，且最終目的地必須是標準 ChatGPT Codex forward 路徑：`adapter: "openai-responses"`、`authMode: "forward"` 和 `https://chatgpt.com/backend-api/codex`。OpenAI API 金鑰 provider、自訂閘道、其他最終 provider 及非 Responses 呼叫預設不受改寫。實驗性程序開關 `OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT=1` 只額外放行向 `https://api.openai.com/v1/responses` 傳送、使用金鑰驗證的 `openai-responses` provider。
 
 啟用後也會處理既有 V2 工作階段的後續合格請求；既有密文不會解密，已儲存歷史不會改寫，停用不會刪除已保留的副本。詳見[代理設定](/zh-tw/reference/configuration/agents/#plaintext-v2-agent-messages)。
 
@@ -227,12 +227,12 @@ curl -X PUT http://localhost:10100/api/injection-model \
 
 ### 為什麼設定的模型沒有出現在 v2 名冊中？
 
-它可能是 picker 隱藏、超出五個模型的顯示上限、不在目錄中，或固定為 v1。值為 `"v2"`、`null` 或缺
+它可能是 picker 隱藏、超出 16 個模型的顯示上限、不在目錄中，或固定為 v1。值為 `"v2"`、`null` 或缺
 少介面值的項目合格；真正的 `"v1"` 固定值不合格。
 
 ### 為什麼 `spawn_agent` 列出了我沒有設定的模型？
 
-Codex 依 priority 從目錄填入最多五個列出位置。設定的模型少於五個時，接下來的列會佔用其餘位置。參見上文「`spawn_agent` 列出哪些模型」一節。
+Codex 依 priority 從目錄填入最多 16 個列出位置。設定的模型少於 16 個時，接下來的列會佔用其餘位置。參見上文「`spawn_agent` 列出哪些模型」一節。
 
 ### 模式變更會影響執行中的工作階段嗎？
 

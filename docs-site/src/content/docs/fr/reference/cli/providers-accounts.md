@@ -129,7 +129,7 @@ Répertoriez et changez de compte de fournisseur et de pools de clés API via le
 la surface est :
 
 ```text
-Usage: ocx account <list|history|current|use|clear|refresh|auto-switch|alias|priority|pause|resume|reset-affinity|pause-exhausted|strategy|sticky|remove|clear-cooldown|add-key|import|import-orca|login|reauth|code|cancel|reset-credits|grok-reset-coupons|main> ...
+Usage: ocx account <list|history|low-quota-events|quota|diagnostics|failover|current|use|clear|refresh|auto-switch|alias|preserve-signed-in|priority|pause|resume|pause-exhausted|reset-affinity|routes|pool|credits|use-remaining|quota-activation|login|reauth|code|cancel|remove|clear-cooldown|probe|add-key|import|import-orca|agy|reset-credits|grok-reset-coupons|anthropic-reset-grants|main> ...
 
 list [provider]     Codex account pool, OAuth accounts and API keys (identifiers shown masked as the API returns them).
 history openai <pool-account-id> [--limit <1-200>]  Recent routing decisions for one Codex pool account.
@@ -144,14 +144,17 @@ resume <provider> <id|alias|main>  Return a paused account to automatic selectio
 pause-exhausted <provider>  Pause every account whose quota is spent.
 clear-cooldown <openai|anthropic> <id|alias|main>  Drop a cooldown the proxy set after an upstream failure.
 reset-affinity <anthropic|anthropic2> [--json]  Confirm all session bindings are cleared, even with no accounts; selection and pause state stay unchanged. Run on the Home; a Remote Link Child names the Home and sends no request.
-strategy <provider> [<quota|round-robin|fill-first|least-loaded|reset-first>]  Stratégie du pool ; least-loaded est réservé à Kiro.
-sticky <provider> [<1-100>]  Requests a bound thread keeps on one account; omit the value to read it.
+pool <provider> [--strategy NAME] [--sticky N] [--json]
+quota [provider] [--refresh] [--json]
+diagnostics <provider> [--json]
+low-quota-events [--limit N] [--json]
+failover openai [status|<0-20>] [--json]
 priority <provider> <id|alias|main> [first|earlier|normal|later|last|-100..100|reset]  Selection order; omit the value to read it.
 remove <provider> <id|alias|main> --yes  Remove a stored account or key after an existence check.
 add-key <provider> [--label <label>]  Add a key read only from piped stdin.
 login/reauth/code/cancel  Run browser or manual-code auth from a headless shell.
-reset-credits <id|main> [--consume --yes]  Inspect or consume Codex reset credits.
-grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation-id <uuid>]  Inspect or redeem Grok reset coupons.
+reset-credits <id|main> [--confirm-account] [--json]  Consultez les crédits de réinitialisation Codex.
+grok-reset-coupons [<id>] [--json]  Consultez les coupons de réinitialisation Grok.
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
@@ -159,9 +162,9 @@ Switching the active account takes effect immediately; running threads move on t
 A selection-order change applies from the next unbound request and never moves a bound thread.
 ```
 
-Les sous-commandes nécessitent que le proxy soit en cours d'exécution et résolvent automatiquement son port d'exécution enregistré, sauf `import-orca` : l'aperçu est purement local, et `import-orca --apply` exige que le proxy soit arrêté.
-Les opérations réussies se terminent 0. Utilisation invalide, un fournisseur ou un identifiant inconnu, un
-proxy inaccessible ou un échec API renvoient normalement le code 1. Pour `reset-affinity`, HTTP 404 renvoie 4 et HTTP 409 renvoie 5 ; les autres échecs API et les résultats non confirmés renvoient 1. Les champs d'informations d'identification sont affichés exactement comme la gestion API
+Les sous-commandes nécessitent que le proxy soit en cours d'exécution et résolvent automatiquement son port d'exécution enregistré, sauf `import-orca` : l'aperçu est purement local, et `import-orca --apply` exige que le proxy soit arrêté. Les commandes `agy` gèrent des profils locaux et ne nécessitent pas de proxy en cours d'exécution, sauf `agy status`.
+Les opérations réussies se terminent 0. Une utilisation invalide ou un fournisseur inconnu renvoient 2 dans toutes les sous-commandes ;
+avec `--json`, le refus est un objet JSON unique sur stdout. Un identifiant de compte ou de clé inconnu renvoie 4, et un proxy inaccessible ou un échec API renvoient normalement 1. Pour `reset-affinity`, HTTP 404 renvoie 4 et HTTP 409 renvoie 5 ; les autres échecs API et les résultats non confirmés renvoient 1. Les champs d'informations d'identification sont affichés exactement comme la gestion API
 les renvoie (y compris son masquage) ; Les clés API brutes et les jetons OAuth ne sont jamais restitués. Affichage
 les commodités sont synthétisées côté client, comme dans le tableau de bord : `main` désigne la connexion
 Codex App du groupe de comptes `openai`, les comptes OAuth sans adresse e-mail apparaissent sous la forme `Account N`,
@@ -236,7 +239,7 @@ Le mode direct continue d’utiliser les informations d’identification princip
 401/403 réauthentification, 429/retry-after temps de recharge, exclusion et pré-sortie 429/402 échec
 la récupération peut sélectionner ultérieurement un autre compte Pool éligible. Ces chemins de récupération restent actifs lorsque
 la commutation basée sur l'utilisation est désactivée. OpenCodex rejoue la conversation après un changement de compte, mais le
-Le cache d'invites côté fournisseur peut être froid. Fournisseurs ou identifiants inconnus quittent 1.
+Le cache d'invites côté fournisseur peut être froid. Un fournisseur inconnu renvoie 2, un identifiant inconnu 4.
 Sur une connexion **401/403**, App efface l'affinité locale de processus de ce compte et nécessite une réauthentification.
 Sur un **429**, opencodex respecte `Retry-After`, démarre la temporisation du compte, efface l'affinité et peut
 faire basculer la requête vers un autre compte de pool admissible. Ces transitions en cas d’échec restent actives avec
@@ -279,7 +282,7 @@ inconnu, pas 0%. Son enveloppe JSON est `{ accounts: AccountRow[] }`, avec `quot
 Pour les fournisseurs de clés OAuth et API, cette actualisation forcée du point de terminaison du rapport de quota du fournisseur ; ce n'est pas un
 reconnexion du jeton ou relecture simple de la liste des comptes. `--json` renvoie
 `{ provider, report: ProviderQuotaReport | null }`. Un fournisseur sans quota pris en charge imprime le rapport
-`no quota report available for <provider>` et renvoie 0. Les fournisseurs inconnus et les échecs de l’API de gestion
+`no quota report available for <provider>` et renvoie 0. Un fournisseur inconnu renvoie 2 ; les échecs de l’API de gestion
 renvoient 1 ; une sonde de quota en amont qui échoue ou expire produit plutôt un rapport nul ou périmé
 (code 0), conformément aux barres de quota du tableau de bord.
 
@@ -300,7 +303,7 @@ generic OAuth: { provider, autoSwitchThreshold: number | null, enabled: boolean,
 
 Lit ou définit l’ordre de sélection d’un compte du groupe Codex : **une priorité plus élevée est utilisée plus tôt**.
 La valeur par défaut est `0` et la plage va de `-100` à `100`. Seul le groupe Codex `openai` peut être ordonné ;
-les autres fournisseurs renvoient le code de sortie `1`. `main` cible la connexion Codex Desktop, ordonnée comme
+les autres fournisseurs renvoient le code de sortie `2`. `main` cible la connexion Codex Desktop, ordonnée comme
 n’importe quel autre compte du groupe : `ocx account priority openai main last` permet de la conserver comme réserve.
 
 Les mots prédéfinis remplacent les petits entiers : `first` est `+2`, `earlier` est `+1`, `normal` est `0`,
@@ -314,8 +317,8 @@ le conservent normalement jusqu’à ce que ce compte soit vidé ; un échec de
 épingle "utiliser ce compte maintenant", sur le compte qui le détenait, y compris une écriture qui stocke le
 commander un compte déjà possédé — c'est le seul moyen d'effacer un code PIN tout en conservant le compte
 qui est actuellement sélectionné. (La compensation du compte actif via la gestion API libère un
-épingle également, mais il supprime cette sélection avec elle.) Un proxy inaccessible, un
-identifiant de compte inconnu, ou une valeur en dehors de l'ensemble accepté exits 1. `--json` renvoie :
+épingle également, mais il supprime cette sélection avec elle.) Un proxy inaccessible renvoie 1, un
+identifiant de compte inconnu 4 et une valeur en dehors de l’ensemble accepté 2. `--json` renvoie :
 
 ```text
 { ok: true, provider, id, priority: number, preset: string | null }
@@ -328,7 +331,7 @@ Exécutez l’authentification du compte dans un navigateur ou avec un code manu
 ### `ocx account remove <provider> <id|alias|main> --yes [--json]`
 
 Cette suppression gardée et non interactive nécessite `--yes`. Avant de supprimer, il vérifie que l'identifiant
-existe; un identifiant manquant quitte 1 sans envoyer DELETE. La connexion principale Codex App ne peut pas être supprimée, donc
+existe; un identifiant manquant quitte 4 sans envoyer DELETE. La connexion principale Codex App ne peut pas être supprimée, donc
 `remove openai main --yes` est refusé. Après suppression, la famille est relue : suppression de l'épinglé
 Le compte Codex efface le code PIN et revient à la sélection automatique ; OAuth promeut le premier reste
 compte ou ne déclare aucun ; Les pools de clés API promeuvent la première clé restante ou n'en signalent aucune. `--json`
@@ -337,6 +340,7 @@ Les formes de réussite et d’échec sont :
 ```text
 { ok: true, provider, id, removedActive: boolean, promotedActiveId: string | null, catalogRefreshPending?: boolean }
 { error: string } // stderr, exit 1
+{ ok: false, code: "invalid_arguments" | "account_not_found", error: string } // stdout, exit 2 / 4
 ```
 
 `catalogRefreshPending` est présent sur les suppressions Codex uniquement. Lorsqu'il est `true`, la suppression du compte est
@@ -346,7 +350,7 @@ Les enveloppes de retrait de compte OAuth et de clé API n'obtiennent pas ce cha
 ### `ocx account add-key <provider> [--label <label>] [--json]`
 
 Ajoute et active une clé pour un fournisseur de clés API. La clé est lue uniquement à partir de non-TTY piped/redirected
-entrée standard ; entrée interactive TTY, entrée vide, fournisseurs OAuth/Codex et API échecs sortie 1. La clé est
+entrée standard ; entrée interactive TTY, entrée vide et fournisseurs OAuth/Codex renvoient 2, les échecs API 1. La clé est
 jamais répercuté, y compris lorsqu'il apparaît à l'intérieur d'une étiquette. Préférez un gestionnaire de secrets ou une chaîne ici :
 
 ```bash
@@ -356,30 +360,26 @@ security find-generic-password -w openrouter | ocx account add-key openrouter --
 
 `--json` renvoie `{ ok: true, id: string | null, label?: string }` et n'inclut jamais la clé.
 
-### `ocx account reset-credits <id|main> [--consume --yes]`
+### `ocx account reset-credits <id|main> [--confirm-account] [--json]`
 
-Inspectez Codex réinitialiser les crédits d'un compte. Consommer un crédit est destructeur et nécessite à la fois
-`--consume` et `--yes`.
+Consultez les crédits de réinitialisation Codex. Un jeton administrateur suffit pour la consultation.
 
-### `ocx account grok-reset-coupons [<account-id>] [--consume --yes [--token-id <id>] [--operation-id <uuid>]] [--json]`
+```bash
+ocx account reset-credits main --confirm-account --json
+```
 
-Inspecte les coupons de réinitialisation restants ou en échange un pour un compte xAI / Grok.
+Pour utiliser un crédit, ouvrez **Reset Credits** pour ce compte dans le tableau de bord OCX.
 
-Sans `--consume`, la commande renvoie les jetons de coupon disponibles et leurs fenêtres de validité :
+### `ocx account grok-reset-coupons [<account-id>] [--json]`
+
+Consultez les coupons de réinitialisation Grok. Un jeton administrateur suffit pour la consultation.
 
 ```bash
 ocx account grok-reset-coupons
 ocx account grok-reset-coupons acc_xai_01 --json
 ```
 
-Échanger un coupon de réinitialisation modifie l'état de facturation et épuise définitivement un jeton de coupon. `--consume` exige strictement `--yes` :
-
-```bash
-ocx account grok-reset-coupons --consume --yes
-ocx account grok-reset-coupons --consume --yes --token-id <token-id>
-```
-
-Passez `--operation-id <uuid>` (doit être un UUIDv4 valide) pour garantir une règlement idempotent. En cas de coupure réseau ou de nouvelle tentative, des identifiants d'opération identiques rejouent le résultat enregistré de manière durable au lieu de consommer un second coupon.
+Pour utiliser un coupon, ouvrez **Providers > xAI Grok > Accounts** dans le tableau de bord OCX et sélectionnez le badge en forme de ticket du compte.
 
 ### `ocx account main <subcommand>`
 
@@ -388,8 +388,8 @@ Gérez les profils de connexion principale natifs nommés Codex sans modifier le
 ```text
 ocx account main doctor [--json]
 ocx account main list [--json]
-ocx account main register <label> [--json]
-ocx account main add <label>
+ocx account main register [label] [--json]
+ocx account main add [label]
 ocx account main reauth --device [--no-wait] [--json]
 ocx account main reauth status --flow <id> [--json]
 ocx account main reauth cancel --flow <id> [--json]
@@ -487,3 +487,6 @@ un identifiant qui semblerait autrement routé.
 et rejette un catalogue entier contenant toute autre valeur, donc `add`, `edit`, et la gestion API
 tous refusent la mauvaise valeur plutôt que de stocker quelque chose que le rédacteur du catalogue devrait retirer plus tard
 (#759).
+
+
+La protection du compte principal utilise deux seuils indépendants, court et long, de 98 % par défaut : des entiers de 80 à 100 avec `short <= long`. Chaque fenêtre peut bloquer seule. Après son réinitialisation connue, elle cesse de bloquer et demande une nouvelle lecture ; sans date connue, le blocage observé reste jusqu'à de nouvelles données. `use-remaining` pour `__main__` et les crédits disponibles autorisés après la limite contournent le verrou. La carte principale permet de déverrouiller temporairement une fenêtre pour l'utiliser jusqu'à 100 % ; utilisez aussi `PUT /api/settings` avec `codexMainAccountHardLockUnlock` ou `codexMainAccountHardLockResume`, ou `ocx system settings --main-account-hard-lock-unlock short` / `--main-account-hard-lock-resume short` (valeurs `short`, `long`, `both`, envoyées seules). Modifiez les seuils dans la carte ou avec `--main-account-hard-lock-short N` et `--main-account-hard-lock-long N`. Le déverrouillage prend fin à la réinitialisation de la fenêtre, au changement de connexion principale, à l'observation d'une autre réinitialisation ou au redémarrage d'OpenCodex ; sans date connue, il dure au plus une fenêtre. À 100 %, Codex Desktop désactive Envoyer pour tous les modèles. Les réglages invalides figurent dans les diagnostics de démarrage et `mainAccountHardLock.configIssues`.

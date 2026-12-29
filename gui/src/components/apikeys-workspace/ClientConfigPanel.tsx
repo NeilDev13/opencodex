@@ -1,15 +1,3 @@
-/**
- * Client config export panel (devlog 260731_client_config_export/040, reshaped by
- * 260802/010).
- *
- * One compact row per export client — mark, name, destination, model count, and the
- * two transport actions. The config bytes are NOT rendered at rest: they are cargo the
- * user moves to another file, not an answer the page owes them, so inspection lives
- * behind `Details`. Both transport actions stay on the surface at all times.
- *
- * Still renders only what `GET /api/client-config` returns; it never builds a config
- * locally, so the bytes copied here are the bytes `ocx export` writes.
- */
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useT } from "../../i18n/shared";
 import { CopyableExample } from "../../pages/api-keys-copy";
@@ -36,16 +24,8 @@ export default function ClientConfigPanel({
 }) {
   const t = useT();
   const [open, setOpen] = useState<OpenDetails | null>(null);
-  /** One live region for the whole panel: N rows must not mean N announcers. */
+  /** One live region in the active surface, including when the page is inert behind Details. */
   const [announcement, setAnnouncement] = useState("");
-  /**
-   * Where focus goes when the dialog closes. Held in a ref rather than restored
-   * inside the state updater: calling `.focus()` while the `<dialog>` is still
-   * in the top layer is undone by its own close, which drops focus to `<body>`.
-   * Observed in Chrome — the happy-dom test could not see it, because happy-dom
-   * has no top layer. The restore therefore runs in an effect, after React has
-   * unmounted the dialog.
-   */
   const restoreFocusRef = useRef<HTMLButtonElement | null>(null);
 
   useEffect(() => {
@@ -58,11 +38,6 @@ export default function ClientConfigPanel({
     if (trigger.isConnected) trigger.focus();
   }, [open]);
 
-  /**
-   * `qualified` distinguishes the two callers: a row announces which client it
-   * copied, because two rows are on screen; the dialog does not, because its
-   * title already names the client. That is why both announcement strings exist.
-   */
   const copyJson = useCallback(async (client: ExportClientId, json: string, qualified: boolean) => {
     try {
       await navigator.clipboard.writeText(json);
@@ -85,13 +60,19 @@ export default function ClientConfigPanel({
     anchor.click();
     URL.revokeObjectURL(url);
     // "Downloaded", never "applied": a file in ~/Downloads changed nothing yet.
-    setAnnouncement(t(client === "cline" ? "api.clientConfig.clineDownloaded" : "api.clientConfig.downloadedAnnounce", {
+    setAnnouncement(client === "github-copilot-app" ? t("api.clientConfig.copilotDownloaded", {
+      filename: envelope.filename,
+      warning: t("api.clientConfig.copilotReferenceWarning"),
+    }) : t(client === "cline" ? "api.clientConfig.clineDownloaded" : "api.clientConfig.downloadedAnnounce", {
       filename: envelope.filename,
       destination: envelope.destination,
     }));
   }, [t]);
 
-  const closeDialog = useCallback(() => setOpen(null), []);
+  const closeDialog = useCallback(() => {
+    setOpen(null);
+    setAnnouncement("");
+  }, []);
 
   const openDetails = useCallback((
     client: ExportClientId,
@@ -99,11 +80,10 @@ export default function ClientConfigPanel({
     json: string,
     trigger: HTMLButtonElement | null,
   ) => {
-    // Recorded on OPEN, not on close. Writing it from inside the close updater
-    // was impure, and StrictMode's second invocation — which sees `null` — then
-    // wiped it, dropping focus to <body>. Verified in Chrome; happy-dom has no
-    // top layer and could not reproduce it.
+    // Record restoreFocusRef on open, not in the close updater: StrictMode's second updater invocation
+    // sees null and drops focus to <body>.
     restoreFocusRef.current = trigger;
+    setAnnouncement("");
     setOpen({ client, envelope, json });
   }, []);
 
@@ -132,18 +112,19 @@ export default function ClientConfigPanel({
         <CopyableExample text={baseUrl} />
       </div>
 
-      <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
-
-      {open && (
+      {open ? (
         <ClientConfigDialog
           client={open.client}
           envelope={open.envelope}
           json={open.json}
           hasKeys={hasKeys}
+          announcement={announcement}
           onClose={closeDialog}
           onCopy={() => { void copyJson(open.client, open.json, false); }}
           onDownload={() => downloadJson(open.client, open.envelope, open.json)}
         />
+      ) : (
+        <div className="sr-only" aria-live="polite" aria-atomic="true">{announcement}</div>
       )}
     </section>
   );

@@ -1,8 +1,13 @@
+import type { ProcessHolderIo } from "../lib/process-holder.mjs";
+
 export interface OwnershipMutationLeaseOptions {
   readonly waitMs?: number;
   readonly now?: () => number;
   readonly sleep?: (ms: number) => void;
+  /** Test seam: decides holder liveness by PID alone, overriding recorded identities. */
   readonly processAlive?: (pid: number) => boolean;
+  /** Process identity readers (kill, procfs, scope) for recorded holders. */
+  readonly holder?: ProcessHolderIo;
   readonly beforeRelease?: (lockPath: string) => void;
   readonly joinToken?: string;
   /** Names the current executable at the recorded PID, identity unverified; uses `ps` on POSIX and omits the default image lookup on Windows. */
@@ -24,7 +29,6 @@ export interface OwnershipMutationLeaseHolder {
   /** Liveness of the current process at the recorded PID; identity is not verified. */
   readonly alive: boolean | null;
   readonly holderKind: "sync" | "update" | null;
-  /** The current executable at the recorded PID when alive and readable; identity is not verified. */
   readonly image: string | null;
   /** Milliseconds since the owner was written, on the clock stale recovery uses. */
   readonly ageMs: number | null;
@@ -58,10 +62,10 @@ export declare function withOwnershipMutationLease<T>(
 
 export declare function inspectOwnershipMutationLease(
   statePaths: readonly string[],
-  options?: Pick<OwnershipMutationLeaseOptions, "now" | "processAlive" | "processImage" | "lockPath">,
+  options?: Pick<OwnershipMutationLeaseOptions, "now" | "processAlive" | "holder" | "processImage" | "lockPath">,
 ): OwnershipMutationLeaseHolder | null;
 
 export declare function ownershipMutationLeaseStatusLine(
   statePaths: readonly string[],
-  options?: Pick<OwnershipMutationLeaseOptions, "now" | "processAlive" | "processImage">,
+  options?: Pick<OwnershipMutationLeaseOptions, "now" | "processAlive" | "holder" | "processImage">,
 ): string | null;

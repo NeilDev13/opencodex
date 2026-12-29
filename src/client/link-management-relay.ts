@@ -11,6 +11,7 @@
 import { HUB_RELAY_DEFAULT_TIMEOUT_MS, HUB_RELAY_RESPONSE_BODY_MAX_BYTES } from "./hub-relay";
 import type { LinkIngress } from "./link-ingress";
 import { relayLinkDataRequest } from "./link-relay";
+import { relayUsageAppAccept } from "../usage/app-breakdown";
 import { parseUsageSource } from "../usage/source-filter";
 import { readBoundedResponseBytes } from "../lib/bounded-body";
 import {
@@ -51,10 +52,14 @@ export async function relayLinkManagementRead(
   const query = suffix.indexOf("?");
   const pathname = query === -1 ? suffix : suffix.slice(0, query);
   const search = query === -1 ? "" : suffix.slice(query);
-  if (!linkManagementReadAllowed(req.method, pathname, new URLSearchParams(search.slice(1)))) {
+  const params = new URLSearchParams(search.slice(1));
+  if (!linkManagementReadAllowed(req.method, pathname, params)) {
     return linkChildRefusalResponse(homePhrase, linkId, `${req.method.toUpperCase()} ${pathname}`);
   }
-  const source = pathname === "/api/usage" ? parseUsageSource(new URLSearchParams(search.slice(1))) : { kind: "legacy" as const };
+  if (pathname === "/api/usage" && params.has("classifierStage")) {
+    return Response.json({ error: "link_usage_scope_refused" }, { status: 403 });
+  }
+  const source = pathname === "/api/usage" ? parseUsageSource(params) : { kind: "legacy" as const };
   if (source.kind !== "legacy") {
     if (source.kind !== "filtered" || source.filter.device.kind !== "key"
       || !ingress.apiKeyId || source.filter.device.id !== ingress.apiKeyId) {
@@ -65,9 +70,10 @@ export async function relayLinkManagementRead(
   }
   const admissionKey = ingress.linkKey();
   if (!admissionKey) return Response.json({ error: "link_credential_unavailable" }, { status: 503 });
+  const accept = pathname === "/api/usage" ? relayUsageAppAccept(req.headers.get("accept")) : "application/json";
   const outbound = new Request(`http://127.0.0.1${LINK_MANAGEMENT_PREFIX}${pathname}${search}`, {
     method: req.method,
-    headers: { accept: "application/json" },
+    headers: { accept },
     signal: req.signal,
   });
   const response = await relayLinkDataRequest(outbound, {

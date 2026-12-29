@@ -1,18 +1,3 @@
-/**
- * The sidebar's rows, in order.
- *
- * A row is a navigation group, not a page. Most rows hold one page; Usage & Logs,
- * Route and Remote Link each hold several existing pages, reached through the section switcher
- * App renders above the page. Grouping changes no route: every member keeps the hash it
- * always had, so bookmarks and deep links still open the same page, and the row that
- * owns that page lights up.
- *
- * The first member is the row's destination. Order is the contract: Usage opens first
- * inside Usage & Logs because it leads that list.
- *
- * `embedded` pages belong to a row without being switcher members: Claude lives as a tab
- * inside the Route page, keeps its own #claude/* hashes, and lights Route up.
- */
 import type { Page } from "./app-routing";
 import type { TKey } from "./i18n/shared";
 import { IconActivity, IconBot, IconBoxes, IconCodex, IconGrid, IconList, IconMonitor, IconPlug, IconRoute, IconServer, IconStar } from "./icons";
@@ -30,11 +15,6 @@ export type NavGroupId =
   | "advisor"
   | "advanced";
 
-/**
- * Design system v2 sorts every row by how often people touch it: things used every day,
- * and fine-tuning most people never open.
- * The sidebar prints one heading per tier, in this order.
- */
 export type NavTier = "daily" | "advanced";
 
 export const NAV_TIERS: readonly { tier: NavTier; tkey: TKey }[] = [
@@ -66,7 +46,7 @@ export const NAV_GROUPS: readonly NavGroup[] = [
   { id: "accounts", tier: "daily", tkey: "shellV2.navAccounts", Icon: IconCodex, pages: ["codex-set"] },
   // Which model a helper agent runs on is changed as often as the main model.
   { id: "subagents", tier: "daily", tkey: "nav.subagents", Icon: IconBot, pages: ["subagents"] },
-  { id: "usage-logs", tier: "daily", tkey: "nav.usageLogs", Icon: IconActivity, pages: ["usage", "logs", "storage"] },
+  { id: "usage-logs", tier: "daily", tkey: "nav.usageLogs", Icon: IconActivity, pages: ["usage", "logs", "sessions", "storage"] },
   // Remote Link follows Usage & Logs: other machines' traffic shows up in that report.
   { id: "remote", tier: "daily", tkey: "nav.remote", Icon: IconMonitor, pages: ["remote", "remote-workspace"] },
   // Fine-tuning keeps its surfaces visible too; the All settings hub is the searchable index
@@ -81,11 +61,6 @@ export function groupForPage(page: Page): NavGroup | null {
   return NAV_GROUPS.find(group => group.pages.includes(page) || group.embedded?.includes(page)) ?? null;
 }
 
-/**
- * Members the switcher may offer right now. Remote Workspace exists only while a hub
- * exposes it; a bookmark to it still opens its own recovery notice, but the switcher
- * does not advertise a page that cannot load.
- */
 export function visibleGroupPages(group: NavGroup, opts: { remoteWorkspaceAvailable: boolean }): Page[] {
   return group.pages.filter(page => page !== "remote-workspace" || opts.remoteWorkspaceAvailable);
 }

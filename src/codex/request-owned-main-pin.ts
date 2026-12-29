@@ -4,13 +4,16 @@ import type { CodexQuotaScope } from "./routing";
 import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
 import { computeCodexUsageScore, getCodexQuotaHealthSnapshot, isEffectiveCodexAccountPinned } from "./routing";
 import { getEffectiveCodexAutoSwitchThreshold } from "./account-auto-switch";
-import { codexAccountUsesCreditsAfterLimit, codexUsageLimitResetAt } from "./account-credit-use";
+import { codexAccountUsesCreditsAfterLimit, codexUsageLimitResetAt, isCodexUsageLimitReached } from "./account-credit-use";
 import { CODEX_UNKNOWN_USAGE_SCORE, getAccountQuota, getMainPolicyQuota } from "./quota";
 import { hasSpendableCodexCredits } from "./quota-types";
 import { isMainAccountHardLocked } from "./main-account-hard-lock";
 import { authorizationCredential } from "../lib/authorization-scheme";
-import { extractAccountId } from "../oauth/chatgpt";
-import { matchesMainQuotaCredential } from "./main-account-cache";
+import { explicitChatGptAccountId, extractEmail } from "../oauth/chatgpt";
+import { isMainQuotaBearer, matchesMainQuotaCredential } from "./main-account-cache";
+import { isDirectCallerEntitledToUltraFast } from "./model-entitlements";
+import { extractChatgptPlanType } from "./plan";
+import type { CodexCollisionIdentity } from "./collision-identity";
 
 /**
  * A request-owned bearer cannot inspect the physical main credential for its plan, but cached
@@ -69,10 +72,14 @@ export function requestOwnedMainPinState(
   };
 }
 
-export function mainCreditsHoldResetAt(config: Pick<OcxConfig, "creditCodexAccountIds">): number | undefined {
+export function mainCreditsHoldResetAt(
+  config: Pick<OcxConfig, "creditCodexAccountIds">,
+  now = Date.now(),
+): number | undefined {
+  const quota = getMainPolicyQuota();
   if (codexAccountUsesCreditsAfterLimit(config, MAIN_CODEX_ACCOUNT_ID)
-    && hasSpendableCodexCredits(getMainPolicyQuota())) return undefined;
-  return codexUsageLimitResetAt(getMainPolicyQuota(), undefined, Date.now());
+    && hasSpendableCodexCredits(quota, now)) return undefined;
+  return codexUsageLimitResetAt(quota, undefined, now);
 }
 
 
@@ -81,6 +88,37 @@ export function callerMatchesObservedMain(headers: Headers): boolean {
   const bearer = authorizationCredential(headers);
   if (!bearer) return false;
   const effectiveAccountId = headers.get("chatgpt-account-id")
-    ?? extractAccountId(undefined, bearer);
-  return matchesMainQuotaCredential(bearer, effectiveAccountId);
+    ?? explicitChatGptAccountId(bearer);
+  // A token without a workspace claim is still the main account's if it is the observed one, and its holds apply.
+  return effectiveAccountId === undefined ? isMainQuotaBearer(bearer) : matchesMainQuotaCredential(bearer, effectiveAccountId);
+}
+
+export function callerCodexWorkspaceAccountId(headers: Headers): string | undefined {
+  const explicit = headers.get("chatgpt-account-id");
+  if (explicit) return explicit;
+  const bearer = authorizationCredential(headers);
+  return bearer ? explicitChatGptAccountId(bearer) : undefined;
+}
+
+/** Member-plus-workspace collision identity derived from the caller's own headers without store I/O. */
+export function callerCodexCollisionIdentity(headers: Headers): CodexCollisionIdentity | undefined {
+  const accountId = callerCodexWorkspaceAccountId(headers);
+  if (!accountId) return undefined;
+  const bearer = authorizationCredential(headers);
+  return {
+    accountId,
+    email: bearer ? extractEmail(undefined, bearer) : undefined,
+    plan: bearer ? extractChatgptPlanType(undefined, bearer) : undefined,
+  };
+}
+
+/** Cache this request's caller-owned tier check without consulting stored-main credentials. */
+export function callerOwnedUltraFastEligibility(headers: Headers, config: OcxConfig, modelId: string | undefined, allowed: boolean): () => Promise<boolean> {
+  let grant: Promise<boolean> | undefined;
+  return () => {
+    if (!allowed || !modelId || (config.ultraFastAccountIds && !config.ultraFastAccountIds.includes(MAIN_CODEX_ACCOUNT_ID))) return Promise.resolve(false);
+    if (callerMatchesObservedMain(headers)
+      && isCodexUsageLimitReached(getMainPolicyQuota(), undefined, Date.now())) return Promise.resolve(false);
+    return grant ??= isDirectCallerEntitledToUltraFast(headers, modelId);
+  };
 }

@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { CI_AGGREGATE_RUN, CI_AGGREGATE_STEP, ciAggregateScript } from "../helpers/ci-aggregate";
 import { repoPath } from "../helpers/repo-root";
 
 /**
@@ -64,7 +65,7 @@ test("release history checks run with complete git history in gates", () => {
   expect(checkout?.with?.["fetch-depth"]).toBe(0);
 });
 
-type SelectionInputs = { event_name: string; ci: string; native: string; desktop?: string; docker?: string; lane?: string; ref?: string };
+type SelectionInputs = { event_name: string; ci: string; native: string; desktop?: string; docker?: string; lane?: string; ref?: string; wantMacos?: string; runDocker?: string; runDesktop?: string; runMacos?: string };
 
 function term(source: string, inputs: SelectionInputs): string | boolean {
   const text = source.trim();
@@ -80,12 +81,16 @@ function term(source: string, inputs: SelectionInputs): string | boolean {
   if (text === "github.event.inputs.lane") return inputs.lane ?? "";
   if (text === "github.ref") return inputs.ref ?? "";
   if (text === "always()") return true;
-  const output = /^needs\.changes\.outputs\.([a-z-]+)$/.exec(text);
+  const output = /^needs\.changes\.outputs\.([a-z_-]+)$/.exec(text);
   if (output) {
     if (output[1] === "ci") return inputs.ci;
     if (output[1] === "native") return inputs.native;
     if (output[1] === "desktop") return inputs.desktop ?? "false";
     if (output[1] === "docker") return inputs.docker ?? "false";
+    if (output[1] === "want_macos") return inputs.wantMacos ?? "false";
+    if (output[1] === "run_docker_smoke") return inputs.runDocker ?? "true";
+    if (output[1] === "run_desktop_shell") return inputs.runDesktop ?? "true";
+    if (output[1] === "run_platform_macos") return inputs.runMacos ?? "true";
   }
   throw new Error(`unsupported expression term: ${text}`);
 }
@@ -242,7 +247,7 @@ const hostRunsWorkflowShell = process.platform !== "win32";
 const cannotRunEmitters = !hostRunsWorkflowShell || (emittersNeedJq && !hostHasJq);
 const cannotRunGate = !hostRunsWorkflowShell || !hostHasJq;
 
-const gateScript = (jobs.ci?.steps ?? []).find(step => (step.run ?? "").includes("scoped=requested"))?.run ?? "";
+const gateScript = ciAggregateScript();
 
 function gateSlice(): string {
   const start = gateScript.indexOf("scoped=requested");
@@ -263,6 +268,8 @@ type GateInputs = {
   docker?: string;
   keyring?: string;
   fast?: string;
+  wantWindows?: string;
+  wantMacos?: string;
 };
 
 const PR_WITHOUT_NATIVE: GateInputs = {
@@ -289,6 +296,8 @@ function gateEnvironment(inputs: GateInputs, results: Record<string, string>): R
     CHANGES_DOCKER: inputs.docker ?? "false",
     CHANGES_KEYRING: inputs.keyring ?? "false",
     ...(inputs.fast === undefined ? {} : { CHANGES_FAST: inputs.fast }),
+    ...(inputs.wantWindows === undefined ? {} : { WANT_WINDOWS: inputs.wantWindows }),
+    ...(inputs.wantMacos === undefined ? {} : { WANT_MACOS: inputs.wantMacos }),
     LANE: inputs.lane,
     // `needs` serializes as an object per job, and the gate reads
     // `.value.result` out of it. Passing a flat name-to-string map makes jq
@@ -329,9 +338,13 @@ describe("the dispatch trigger", () => {
 });
 
 test.skipIf(process.platform === "win32")("the unavoidable selector refuses non-dev manual dispatches", () => {
-  const selector = jobs["select-windows-runner"]!;
-  expect(selector.if).toBeUndefined();
+  // `changes` decides everything, the Windows runner too. Only the claim lane skips it, and that lane's one
+  // job names the dev ref in its own condition.
+  const selector = jobs.changes!;
+  expect(selector.if).toBe("github.event_name != 'workflow_dispatch' || github.event.inputs.lane != 'windows-native-claim'");
   expect(selector.needs).toBeUndefined();
+  expect(selector.steps?.[0]?.name).toBe("Validate dispatch source");
+  expect(selector.outputs?.windows_runner).toBe("${{ steps.pick.outputs.runner }}");
   const guard = selector.steps?.find(step => step.name === "Validate dispatch source");
   expect(guard?.shell).toBe("bash");
   expect(guard?.env).toEqual({ EVENT_NAME: "${{ github.event_name }}", REF: "${{ github.ref }}" });
@@ -368,7 +381,7 @@ test("Windows claim diagnostic is dev-only and bypasses the full graph", () => {
   expect(evaluate(changes!.if!, { ...base, event_name: "pull_request" })).toBe(true);
   expect(evaluate(jobs.ci!.if!, { ...base, event_name: "pull_request" })).toBe(true);
   for (const [name, job] of Object.entries(jobs)) {
-    if ([lane, "select-windows-runner", "changes", "ci"].includes(name)) continue;
+    if ([lane, "changes", "ci"].includes(name)) continue;
     expect(Array.isArray(job.needs) ? job.needs : [job.needs], name).toContain("changes");
     expect(job.if ?? "", name).not.toMatch(/\b(always|failure|cancelled)\s*\(/);
   }
@@ -442,14 +455,13 @@ describe("the native path filter", () => {
 
 describe("the native-gated jobs", () => {
   test("keep macOS off pull requests and leave desktop-shell on the native filter", () => {
-    // platform-macos and widget run on macOS runners, which pull requests never pay for.
-    for (const name of MACOS_JOBS) {
-      expect(`${name}:${jobs[name]?.if}`).toBe(`${name}:github.event_name != 'pull_request'`);
-    }
+    // platform-macos and widget run on macOS runners. A pull request pays for the shards only when asked.
+    expect(jobs.widget?.if).toBe("github.event_name != 'pull_request'");
+    expect(jobs["platform-macos"]?.if).toBe("github.event_name != 'pull_request' || (needs.changes.outputs.want_macos == 'true' && needs.changes.outputs.run_platform_macos != 'false')");
     // desktop-shell runs on ubuntu, so pull requests keep selecting it through the
     // native filter, widened by the package-affecting desktop filter.
     expect(jobs["desktop-shell"]?.if).toBe(
-      "github.event_name != 'pull_request' || (needs.changes.outputs.ci == 'true' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.desktop == 'true'))",
+      "github.event_name != 'pull_request' || (needs.changes.outputs.ci == 'true' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.desktop == 'true') && needs.changes.outputs.run_desktop_shell != 'false')",
     );
     // Another job carrying the native output would silently join the gate, and
     // a gate the aggregate does not know about is the failure this file exists
@@ -487,28 +499,62 @@ describe("the packaged desktop selection", () => {
   });
 });
 
+/** The jobs of a full dispatch that release evidence requires, by how their names are built. */
+const EVIDENCE_JOBS = {
+  scalar: ["changes", "static", "gates", "docker-smoke", "netns-parity", "docs-site-build", "widget", "desktop-shell", "ci"],
+  shards: ["test", "platform-macos", "platform-windows"],
+  emitted: ["keyring-smoke", "npm-global-smoke"],
+  perSystem: ["setup-action", "remote-helper"],
+};
+/** Jobs that a full dispatch does not need: pull request jobs, and lanes that are started alone. */
+const NOT_EVIDENCE = ["test-changed", "macos-control", "windows-native-claim"];
+
+test("every job is required release evidence or a named exception", () => {
+  // A new job that is in neither list could fail to run without a release noticing.
+  expect(Object.keys(jobs).sort()).toEqual([...Object.values(EVIDENCE_JOBS).flat(), ...NOT_EVIDENCE].sort());
+});
+
+function dispatchShardsOf(job: { strategy?: { matrix?: Record<string, unknown> } } | undefined): number[] {
+  const raw = job?.strategy?.matrix?.shard;
+  if (Array.isArray(raw)) return raw as number[];
+  const expr = String(raw ?? "").replace(/^\$\{\{|\}\}$/g, "");
+  return new Function("github", "needs", "fromJSON", `return (${expr});`)(
+    { event_name: "workflow_dispatch" },
+    { changes: { outputs: {} } },
+    JSON.parse,
+  ) as number[];
+}
+
+test("the newest evidence entry states the shard counts of the workflow", () => {
+  const { ciShapeOf } = require(repoPath(".github", "scripts", "release-evidence.cjs")) as { ciShapeOf: (policy: unknown) => Record<string, number> };
+  const policies = JSON.parse(readFileSync(repoPath(".github", "scripts", "release-evidence-policy.json"), "utf8")) as Array<{ kind: string }>;
+  const shape = ciShapeOf(policies.filter(policy => policy.kind === "ci").at(-1));
+  for (const [id, field] of [["test", "linuxShards"], ["platform-macos", "macosShards"], ["platform-windows", "windowsShards"]] as const) {
+    expect(dispatchShardsOf(jobs[id])).toEqual(Array.from({ length: shape[field]! }, (_, index) => index + 1));
+  }
+});
+
 describe("the smoke matrices", () => {
   test.skipIf(cannotRunEmitters)("release evidence names match the full-dispatch workflow graph", () => {
     const { CI_JOBS } = require(repoPath(".github", "scripts", "release-evidence.cjs")) as { CI_JOBS: string[] };
-    const scalar = ["changes", "select-windows-runner", "storage-policy", "api-usage", "gates", "docker-smoke", "docs-site-build", "structure-gate", "widget", "desktop-shell", "ci"];
-    const expected = scalar.map(id => {
+    const expected = EVIDENCE_JOBS.scalar.map(id => {
       const name = jobs[id]?.name;
       if (!name) throw new Error(`missing job name: ${id}`);
       return name;
     });
-    for (const id of ["test", "platform-macos", "platform-windows"]) {
+    for (const id of EVIDENCE_JOBS.shards) {
       const job = jobs[id]!;
-      const shards = job.strategy?.matrix?.shard as number[];
+      const shards = dispatchShardsOf(job);
       for (const shard of shards) expected.push(job.name!.replace("${{ matrix.shard }}", String(shard)));
     }
-    for (const id of ["keyring-smoke", "npm-global-smoke"]) {
+    for (const id of EVIDENCE_JOBS.emitted) {
       const job = jobs[id]!;
       const output = emittedOutputs(id, "false", "false", "workflow_dispatch").values[matrixOutputName(id)];
       for (const entry of JSON.parse(output!) as Array<Record<string, string>>) {
         expected.push(job.name!.replace(/\$\{\{ matrix\.(name|os) \}\}/, (_, key: string) => entry[key]!));
       }
     }
-    for (const id of ["setup-action", "remote-helper"]) {
+    for (const id of EVIDENCE_JOBS.perSystem) {
       const job = jobs[id]!;
       const expression = String(job.strategy?.matrix?.os);
       const arrays = [...expression.matchAll(/'\[([^']+)\]'/g)];
@@ -566,7 +612,8 @@ describe("the smoke matrices", () => {
 
 describe("the aggregate gate", () => {
   test("reads the native output the same way the job conditions do", () => {
-    const step = (jobs.ci?.steps ?? []).find(candidate => (candidate.run ?? "").includes("scoped=requested"));
+    const step = (jobs.ci?.steps ?? []).find(candidate => candidate.name === CI_AGGREGATE_STEP);
+    expect(step?.run).toBe(CI_AGGREGATE_RUN);
     expect(step?.env?.CHANGES_NATIVE).toBe("${{ needs.changes.outputs.native }}");
     expect(step?.env?.CHANGES_CI).toBe("${{ needs.changes.outputs.ci }}");
   });
@@ -583,7 +630,7 @@ describe("the aggregate gate", () => {
     // silent CI outage from dressing up as an out-of-scope change.
     const { expectations } = runGate(PR_WITHOUT_NATIVE, {});
     for (const name of NATIVE_GATED) expect(`${name}:${expectations[name]}`).toBe(`${name}:not-requested`);
-    for (const name of ["changes", "select-windows-runner", "test", "storage-policy", "api-usage", "gates", "keyring-smoke", "docker-smoke"]) {
+    for (const name of ["changes", "static", "test", "gates", "keyring-smoke", "docker-smoke"]) {
       expect(`${name}:${expectations[name]}`).toBe(`${name}:requested`);
     }
     // Results consistent with those expectations must pass the gate: skipped is
@@ -598,7 +645,7 @@ describe("the aggregate gate", () => {
   test.skipIf(cannotRunGate)("swaps the full shards for test changed only on a fast-lane pull request", () => {
     const fast = runGate({ ...PR_WITHOUT_NATIVE, fast: "true" }, {}).expectations;
     expect([fast.test, fast["test-changed"]]).toEqual(["not-requested", "requested"]);
-    for (const name of ["storage-policy", "api-usage", "gates"]) {
+    for (const name of ["static", "gates"]) {
       expect(`${name}:${fast[name]}`).toBe(`${name}:requested`);
     }
     // A full-lane pull request, and every other event, keeps the shards and never runs test changed.
@@ -621,6 +668,23 @@ describe("the aggregate gate", () => {
       .map(name => [name, fast[name] === "requested" ? "success" : "skipped"]));
     expect(runGate({ ...PR_WITHOUT_NATIVE, fast: "true" }, consistent).bad).toBe("");
     expect(runGate({ ...PR_WITHOUT_NATIVE, fast: "true" }, { ...consistent, test: "success" }).bad).toContain("test was not requested");
+  });
+
+  test.skipIf(cannotRunGate)("a label requests its platform shards, and skipping them fails the gate", () => {
+    for (const [want, job] of [["wantWindows", "platform-windows"], ["wantMacos", "platform-macos"]] as const) {
+      // The label counts on an out-of-scope pull request too.
+      for (const ci of ["true", "false"]) {
+        const inputs = { ...PR_WITHOUT_NATIVE, ci, [want]: "true" };
+        const { expectations } = runGate(inputs, {});
+        for (const name of ["platform-windows", "platform-macos", "widget", "macos-control"]) {
+          expect(`${name}:${expectations[name]}`).toBe(`${name}:${name === job ? "requested" : "not-requested"}`);
+        }
+        const skipped = Object.fromEntries(Object.entries(expectations)
+          .map(([name, expected]) => [name, expected === "requested" && name !== job ? "success" : "skipped"]));
+        expect(runGate(inputs, skipped).bad.trim()).toBe(`${job} was requested by pull_request but reported 'skipped'`);
+        expect(runGate(inputs, { ...skipped, [job]: "success" }).bad).toBe("");
+      }
+    }
   });
 
   test.skipIf(cannotRunGate)("never requests macOS on a native pull request, but still requests desktop-shell", () => {
@@ -667,7 +731,7 @@ describe("the aggregate gate", () => {
     const { expectations } = runGate(narrow, {});
     expect(expectations["docker-smoke"]).toBe("not-requested");
     expect(expectations["keyring-smoke"]).toBe("not-requested");
-    for (const name of ["test", "storage-policy", "api-usage", "gates"]) {
+    for (const name of ["static", "test", "gates"]) {
       expect(`${name}:${expectations[name]}`).toBe(`${name}:requested`);
     }
     // Each filter selects only its own job.

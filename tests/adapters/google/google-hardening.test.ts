@@ -127,9 +127,6 @@ describe("google provider hardening", () => {
     expect(events.some(event => event.type === "done")).toBe(false);
   });
 
-  // `content.parts` sits one rung below the candidate guard above. It is claimed model output
-  // inside a well-formed frame, so it follows the same fail-closed rule rather than #1240's
-  // root-frame padding rule. Before this, each of these escaped as a raw TypeError.
   const invalidPartsCases: [string, unknown, string][] = [
     ["an object container", {}, "google response contained invalid content parts (parts_not_array; valueType=object)"],
     ["a number container", 5, "google response contained invalid content parts (parts_not_array; valueType=number)"],
@@ -230,10 +227,6 @@ describe("google provider hardening", () => {
     });
   }
 
-  // `content` itself has the same status as `parts`: claimed output the parser cannot read. The
-  // one tolerated non-record form is an empty array, which is how a JSON writer with no distinct
-  // empty-object form spells an empty `content`. A NON-empty array is where the payload used to
-  // disappear: `content?.parts` reads `undefined` from it, so the candidate completed empty.
   const invalidContentCases: [string, unknown, string][] = [
     ["a number", 5, "google response contained invalid content (content_not_object; valueType=number)"],
     ["a string", "txt", "google response contained invalid content (content_not_object; valueType=string)"],
@@ -265,8 +258,6 @@ describe("google provider hardening", () => {
   }
 
   test("a null candidates container mid-stream is absence, not corruption", async () => {
-    // The #1219 shape one rung in: before this, the frame between the content delta and the
-    // finish chunk terminated a turn whose answer had already fully arrived.
     const events = await collect(createGoogleAdapter(provider()).parseStream(
       sseResponse([
         { candidates: [{ content: { parts: [{ text: "PONG" }] } }] },
@@ -295,8 +286,6 @@ describe("google provider hardening", () => {
   });
 
   test("a malformed nested candidate is a terminal non-streaming error too", async () => {
-    // The streaming parser has rejected these since #1332; the buffered parser returned a bare
-    // `done`, reporting a claimed-but-malformed candidate to the caller as a successful empty turn.
     for (const [candidates, valueType] of [[[null], "null"], [[5], "number"], [["x"], "string"], [[[]], "array"]] as const) {
       const events = await createGoogleAdapter(provider()).parseResponse!(
         new Response(JSON.stringify({ candidates }), { status: 200 }),
@@ -672,9 +661,6 @@ describe("google provider hardening", () => {
     expect(JSON.parse(high.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: "high" });
     expect(JSON.parse(unset.body).generationConfig).toBeUndefined();
     expect(JSON.parse(legacy.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: "medium" });
-    // Antigravity used to encode the tier in the wire id, so it sent no thinkingConfig.
-    // Now that Google has retired the suffixed 3.6 ids, that tier has nowhere to live
-    // except an explicit thinkingLevel on the current model.
     expect(JSON.parse(antigravity.body).model).toBe("gemini-3.7-flash-tiered");
     expect(JSON.parse(antigravity.body).request.generationConfig.thinkingConfig)
       .toEqual({ thinkingLevel: "high" });
@@ -718,7 +704,6 @@ describe("google provider hardening", () => {
     });
 
     expect(JSON.parse(proHigh.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: "high" });
-    // minimal is not on the pro-preview ladder; the clamp lands on the nearest supported tier.
     expect(JSON.parse(proMinimal.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: "low" });
     expect(JSON.parse(proUnset.body).generationConfig).toBeUndefined();
     expect(JSON.parse(unladdered.body).generationConfig).toBeUndefined();
@@ -774,7 +759,12 @@ describe("google provider hardening", () => {
     const vertex = PROVIDER_REGISTRY.find(entry => entry.id === "google-vertex");
 
     expect(google?.defaultModel).toBe("gemini-3.6-flash");
-    expect(google?.models).toEqual(["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"]);
+    expect(google?.models).toEqual(["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-carbon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"]);
+    expect(google?.modelContextWindows?.["gemini-helium"]).toBe(1_048_576);
+    expect(google?.modelInputModalities?.["gemini-helium"]).toEqual(["text", "image"]);
+    expect(google?.modelReasoningEfforts?.["gemini-helium"]).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
+    expect(google?.modelDefaultReasoningEfforts?.["gemini-helium"]).toBe("high");
+    expect(google?.modelReasoningEffortMap?.["gemini-helium"]).toEqual({ minimal: "minimal" });
     expect(google?.modelContextWindows?.["gemini-3.8-flash"]).toBe(1_048_576);
     expect(google?.modelInputModalities?.["gemini-3.8-flash"]).toEqual(["text", "image"]);
     // `minimal` is a documented validation error on this generation, so the ladder must not
@@ -804,6 +794,27 @@ describe("google provider hardening", () => {
       "low", "medium", "high",
     ]);
     expect(vertex?.defaultModel).toBe("gemini-3-pro");
+  });
+
+  test("preserves gemini-helium minimal and xhigh thinking levels on the Google wire", async () => {
+    const google = PROVIDER_REGISTRY.find(entry => entry.id === "google")!;
+    const direct = createGoogleAdapter(provider({
+      modelReasoningEfforts: google.modelReasoningEfforts,
+      modelReasoningEffortMap: google.modelReasoningEffortMap,
+    }));
+    const minimal = await direct.buildRequest({
+      ...parsed(),
+      modelId: "gemini-helium",
+      options: { reasoning: "minimal" },
+    });
+    const xhigh = await direct.buildRequest({
+      ...parsed(),
+      modelId: "gemini-helium",
+      options: { reasoning: "xhigh" },
+    });
+
+    expect(JSON.parse(minimal.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: "minimal" });
+    expect(JSON.parse(xhigh.body).generationConfig.thinkingConfig).toEqual({ thinkingLevel: "xhigh" });
   });
 
   test("registers gemini-3.5-flash-lite with its multimodal context metadata", () => {

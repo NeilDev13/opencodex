@@ -48,6 +48,9 @@ function isolatedLock(): { lockPath: string } {
   return { lockPath: join(mkdtempSync(join(tmpdir(), "ocx-posix-restart-")), "lock") };
 }
 
+/** Synthetic lock owners need a creation identity: the lock names a process by its identity, never by its number. */
+const fixtureHolder = { platform: "darwin" as const, ownScope: { host: "f".repeat(32) }, readDarwinStart: (p: number) => `darwin:${1_700_000_000 + p}:0` };
+
 /** Rows are "pid ppid lstart uid comm", exactly as /bin/ps -o ... prints them. */
 function psRows(rows: Array<[number, number, string]>): string {
   return rows.map(([pid, ppid, exe]) => `${pid} ${ppid} ${WHEN}   ${process.getuid?.() ?? 0} ${exe}`).join("\n");
@@ -166,8 +169,6 @@ describe.skipIf(process.platform === "win32")("macOS desktop restart", () => {
   });
 
   test("a ps probe that throws reports process_probe_failed, not no_targets", () => {
-    // #2557 in its macOS form: "we could not look" must never be reported as
-    // "the app is not running".
     const calls: Call[] = [];
     const result = restartCodexDesktopApp(darwinIo({ calls, psThrows: true }));
     expect(result.reason).toBe("process_probe_failed");
@@ -225,13 +226,6 @@ describe.skipIf(process.platform === "win32")("macOS desktop restart", () => {
 });
 
 describe.skipIf(process.platform === "win32")("a stop is only ever claimed when the enumeration agrees (measured on Windows)", () => {
-  // The defect this pins was invisible to ten rounds of code review and surfaced in the
-  // first thirty seconds of running the ladder on a real Windows host: it reported
-  // {"stopped":[27788],"surviving":[],"relaunch":"started"} while the app kept its
-  // original pid AND start time throughout. A pid-based liveness probe is a weaker
-  // instrument than the platform's own process list, and when the two disagree the list
-  // wins - otherwise the ladder relaunches into an app that never quit and tells the
-  // operator it restarted.
   test("liveness saying dead does not override an enumeration that still lists the process", () => {
     const calls: Call[] = [];
     const result = restartCodexDesktopApp({
@@ -254,7 +248,6 @@ describe.skipIf(process.platform === "win32")("a stop is only ever claimed when 
     expect(result.surviving).toEqual([15901]);
     expect(result.relaunch).toBe("skipped");
     expect(result.reason).toBe("targets_survived");
-    // And crucially: no relaunch beside a live app.
     expect(calls.some(call => call.file === "/usr/bin/open")).toBe(false);
   });
 
@@ -312,7 +305,7 @@ describe.skipIf(process.platform === "win32")("darwin signals stay inside the su
 describe("the restart singleton lock", () => {
   const alive = new Set<number>([1001, 1002, 2001]);
   const io = (lockPath: string, pid: number) => ({
-    lockPath, pid, isAlive: (p: number) => alive.has(p), now: () => 1_000_000,
+    lockPath, pid, isAlive: (p: number) => alive.has(p), now: () => 1_000_000, holder: fixtureHolder,
   });
 
   test("a second caller is refused rather than queued", () => {
@@ -363,11 +356,11 @@ describe("a restart already in flight does not start a second one", () => {
     // isAlive made the case depend on whether pid+1 happened to exist: alone it passed,
     // alongside other files the holder read as dead, the lock was reclaimed as stale and
     // the restart proceeded. The behaviour under test is contention, not pid roulette.
-    acquireDesktopRestartLock({ lockPath, pid: holder, isAlive: () => true });
+    acquireDesktopRestartLock({ lockPath, pid: holder, isAlive: () => true, holder: fixtureHolder });
     const calls: Call[] = [];
     const result = restartCodexDesktopApp({
       ...darwinIo({ calls }),
-      lock: { lockPath, isAlive: () => true },
+      lock: { lockPath, isAlive: () => true, holder: fixtureHolder },
     });
     expect(result.reason).toBe("restart_in_flight");
     expect(calls).toEqual([]);

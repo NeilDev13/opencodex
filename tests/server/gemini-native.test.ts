@@ -1,10 +1,15 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import * as oauthStore from "../../src/oauth/store";
+import * as proxyEnv from "../../src/lib/proxy-env";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { configureSharedSpendLedger, sharedSpendLedger, spendPolicyFromConfig } from "../../src/lib/spend-reservation-ledger";
+import { MAX_JSON_BODY_CONTAINERS } from "../../src/lib/json-container-count";
 import { estimateTokens } from "../../src/lib/token-estimate";
 import type { OcxConfig } from "../../src/types";
 import { handleGeminiNative, type GeminiNativeDeps } from "../../src/server/gemini-native";
+import {
+  bindRequestContainerOwner, MAX_ACTIVE_REQUEST_CONTAINERS, requestContainerBudget, RequestContainerCapacityError,
+} from "../../src/server/request-container-budget";
 import { getActiveTurnCount, tryAdmitTurn } from "../../src/server/lifecycle";
 import { rawJsonMember } from "../../src/server/gemini-native-wire";
 import { OAuthLoginRequiredError, type OAuthAccessSnapshot } from "../../src/oauth";
@@ -76,6 +81,83 @@ const safeUpstreamError = { error: { code: 502, message: "Antigravity upstream r
 const safeInBandUpstreamError = { error: { ...safeUpstreamError.error, status: "INTERNAL" } };
 const event = (response: string) => `data: {"response":${response}}\n\n`;
 const fixtureChunk = (text: string) => new TextEncoder().encode(text);
+
+const fixtureProxy = "http://proxy.example.test:8080/";
+const relayBaseUrl = "https://relay.example.test/cca";
+// Both spellings can affect a provider route on a developer or CI host.
+function setFixtureNoProxy(value: string): () => void {
+  const keys = ["NO_PROXY", "no_proxy"] as const;
+  const saved = keys.map(key => process.env[key]);
+  for (const key of keys) process.env[key] = value;
+  return () => keys.forEach((key, i) => {
+    if (saved[i] === undefined) delete process.env[key];
+    else process.env[key] = saved[i];
+  });
+}
+
+for (const { name, providerRoute, expected } of [
+  { name: "inherits", providerRoute: {}, expected: undefined },
+  { name: "uses its proxy", providerRoute: { proxy: fixtureProxy }, expected: fixtureProxy },
+  { name: "goes direct", providerRoute: { proxy: "direct" }, expected: false },
+  { name: "matches noProxy on the configured relay", providerRoute: { proxy: fixtureProxy, noProxy: ["relay.example.test"] }, expected: false },
+]) {
+  test(`native streaming ${name} on both sends across a credential refresh`, async () => {
+    const provider = { ...config.providers[old.provider]!, ...providerRoute, baseUrl: relayBaseUrl };
+    const routes: Array<string | false | undefined> = [];
+    const outbound = spyOn(proxyEnv, "configuredOutboundFetch").mockImplementation(async (url, init) => {
+      expect(String(url)).toBe(relayBaseUrl + "/v1internal:streamGenerateContent?alt=sse");
+      expect(init?.redirect).toBe("manual");
+      routes.push((init as proxyEnv.ProxyCapableRequestInit).proxy);
+      return routes.length === 1
+        ? new Response(null, { status: 401 })
+        : new Response(event(finishedPayload));
+    });
+    const restoreNoProxy = setFixtureNoProxy("");
+    try {
+      const response = await run(request(), { access: async () => old, refresh: async () => fresh },
+        true, { ...config, providers: { [old.provider]: provider } });
+      expect(response.status).toBe(200);
+      expect(await response.text()).toContain(finishedPayload);
+      expect(routes).toEqual([expected, expected]);
+    } finally {
+      restoreNoProxy();
+      outbound.mockRestore();
+    }
+  });
+}
+
+test("native generation reports an explicit proxy conflict with process NO_PROXY before dispatch", async () => {
+  const provider = { ...config.providers[old.provider]!, baseUrl: relayBaseUrl, proxy: fixtureProxy };
+  const outbound = spyOn(proxyEnv, "configuredOutboundFetch").mockResolvedValue(new Response());
+  const restoreNoProxy = setFixtureNoProxy("relay.example.test");
+  try {
+    const response = await run(request(), { access: async () => old, refresh: async () => fresh },
+      false, { ...config, providers: { [old.provider]: provider } });
+    expect(response.status).toBe(503);
+    expect((await response.json()).error.message).toBe("Antigravity provider proxy conflicts with process NO_PROXY. Remove the destination from NO_PROXY to use the proxy, or add it to the provider's noProxy to connect directly.");
+    expect(outbound).not.toHaveBeenCalled();
+  } finally {
+    restoreNoProxy();
+    outbound.mockRestore();
+  }
+});
+
+test("native generation refuses a configured proxy on an opaque executor before dispatch", async () => {
+  const provider = { ...config.providers[old.provider]!, proxy: fixtureProxy };
+  let sends = 0;
+  const restoreNoProxy = setFixtureNoProxy("");
+  try {
+    const response = await run(request(), {
+      access: async () => old, refresh: async () => fresh,
+      fetch: transport(() => { sends++; return new Response('{"response":{}}'); }),
+    }, false, { ...config, providers: { [old.provider]: provider } });
+    expect(response.status).toBe(503);
+    expect(await response.text()).toContain("egress configuration");
+    expect(sends).toBe(0);
+  } finally {
+    restoreNoProxy();
+  }
+});
 
 for (const { name, wire } of fixtureCredentials) {
   const payload = `{"future":[{"text":"prefix ${wire} suffix","text":"replacement"}]}`;
@@ -259,6 +341,35 @@ test("invalid input, configured byte cap and disabled provider never acquire OAu
   expect((await run(request(), deps, false, { ...config, maxInboundBodyBytes: 2 })).status).toBe(413);
   expect((await run(request(), deps, false, { ...config, providers: { "google-antigravity": { ...config.providers["google-antigravity"], disabled: true } } })).status).toBe(503);
   expect(accessCalls).toBe(0);
+});
+test("a body with too many objects and arrays is refused while it arrives, without OAuth", async () => {
+  const baseline = getActiveTurnCount();
+  let accessCalls = 0, sent = 0, cancelled = false;
+  const deps = { access: async () => { accessCalls++; return old; }, refresh: async () => fresh, fetch: transport(() => { throw new Error("unexpected send"); }) };
+  const chunk = new TextEncoder().encode("[".repeat(65_536));
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) { sent += chunk.length; controller.enqueue(chunk); },
+    cancel() { cancelled = true; },
+  }, { highWaterMark: 0 });
+  const response = await run(new Request("http://localhost/v1beta/models/gemini-test:generateContent", { method: "POST", body, duplex: "half" } as RequestInit), deps);
+  expect(response.status).toBe(413);
+  expect((await response.json() as { error: { message: string } }).error.message).toContain("objects and arrays");
+  expect(accessCalls).toBe(0);
+  expect(sent).toBeLessThan(MAX_JSON_BODY_CONTAINERS + 8 * chunk.length);
+  expect(cancelled).toBe(true);
+  expect(getActiveTurnCount()).toBe(baseline);
+});
+test("a large body waits for the shared budget before OAuth and frees its turn", async () => {
+  const baseline = getActiveTurnCount();
+  let accessCalls = 0;
+  const deps = { access: async () => { accessCalls++; return old; }, refresh: async () => fresh, fetch: transport(() => { throw new Error("unexpected send"); }) };
+  const req = request('{"contents":[],"list":[' + Array.from({ length: 30_000 }, () => "[]").join(",") + "]}");
+  bindRequestContainerOwner(req, { attach() { throw new Error("unexpected charge"); } });
+  const others = requestContainerBudget.tryCharge(MAX_ACTIVE_REQUEST_CONTAINERS)!;
+  try { await expect(run(req, deps)).rejects.toBeInstanceOf(RequestContainerCapacityError); }
+  finally { others.release(); }
+  expect(accessCalls).toBe(0);
+  expect(getActiveTurnCount()).toBe(baseline);
 });
 test("stream cancellation releases upstream and active turn without a resend", async () => {
   const baseline = getActiveTurnCount();

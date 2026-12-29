@@ -1,7 +1,7 @@
 import type { UpstreamConditionEvidence } from "../lib/upstream-condition";
 import { ownedAnthropicErrorPayload, messagesOverflowPresentation } from "../lib/messages-error-body";
-import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete } from "../lib/client-error-body";
-import { admitMessagesFailure, collectMessagesFailure, type MessagesFailureVerdictSink } from "./failure-verdict";
+import { proxyMessagePresentation, markProxyError, hasProxyErrorMessage, hasProxyIncomplete, CLIENT_ERROR_CONTRACTS } from "../lib/client-error-body";
+import { admitMessagesFailure, collectMessagesFailure, messagesTerminalErrorPayload, messagesTerminalReplay, type MessagesTerminalReplay, type MessagesFailureVerdictSink } from "./failure-verdict";
 import { anthropicProgressEnvelope, isAnthropicProgressMirror } from "../responses/anthropic-progress";
 import { ADVISOR_SERVER_TOOL_NAME, isAdvisorCallInput, isAdvisorResultContent } from "../adapters/anthropic/advisor-tool";
 /**
@@ -26,7 +26,9 @@ import {
   type TranslatorBudget,
 } from "../lib/translator-budget";
 import { sseFieldOffset, sseFieldValue } from "../lib/sse-decoder";
-import { decodeReasoningEnvelope, encodeReasoningEnvelope, OCX_REASONING_PREFIX } from "../responses/reasoning-envelope";
+import { decodeReasoningEnvelope, encodeReasoningEnvelope, isFutureReasoningEnvelope, OCX_REASONING_PREFIX } from "../responses/reasoning-envelope";
+import { STRUCTURED_OUTPUT_NOT_CONFORMING_REASON } from "../responses/incomplete-reason";
+import { createEmptyReasoningGuard, EMPTY_REASONING_LOOP_CODE, EmptyReasoningLoopError } from "./empty-reasoning-guard";
 
 type Rec = Record<string, unknown>;
 
@@ -377,9 +379,26 @@ export function messageSnapshot(model: string, confirmedUsage?: Rec, inputTokenF
 export function anthropicIncompleteOutcome(
   reason: unknown,
   message: unknown,
-): { stopReason: "max_tokens" | "refusal" } | { failMessage: string } {
+): { stopReason: "max_tokens" | "refusal" } | {
+  failMessage: string;
+  status?: number;
+  type?: string;
+  code?: string;
+  upstreamDerived?: boolean;
+  contract?: "structured_output_not_conforming";
+} {
   if (reason === "max_output_tokens") return { stopReason: "max_tokens" };
   if (reason === "content_filter") return { stopReason: "refusal" };
+  if (reason === STRUCTURED_OUTPUT_NOT_CONFORMING_REASON) {
+    return {
+      failMessage: CLIENT_ERROR_CONTRACTS.structured_output_not_conforming,
+      status: 502,
+      type: "api_error",
+      code: STRUCTURED_OUTPUT_NOT_CONFORMING_REASON,
+      upstreamDerived: false,
+      contract: "structured_output_not_conforming",
+    };
+  }
   return {
     failMessage: typeof message === "string" && message.trim()
       ? message
@@ -431,9 +450,10 @@ interface OpenBlock {
   reasoningNative?: { enc: string; id?: string };
 }
 
-/** A provider-minted (not ocxr1) `encrypted_content`, or `""`. */
+/** A provider-minted (not `ocxr<N>`) `encrypted_content`, or `""`. */
 function nativeEncryptedReasoning(encrypted: string): string {
-  return encrypted.length > 0 && !encrypted.startsWith(OCX_REASONING_PREFIX) ? encrypted : "";
+  return encrypted.length > 0 && !encrypted.startsWith(OCX_REASONING_PREFIX) && !isFutureReasoningEnvelope(encrypted)
+    ? encrypted : "";
 }
 
 /** Streaming: Responses SSE bytes -> Anthropic Messages SSE bytes. */
@@ -451,9 +471,21 @@ export function responsesSseToAnthropicSse(
      */
     inputTokenFloor?: number;
     nativeReasoningTagFor?: (blob: string) => string | undefined;
+    /** Called once per visible text delta enqueued for the client (#9692); never sees the text. */
+    onTextDelta?: () => void;
+    /** Called once when this stream stops translating: upstream end, failure, or client cancel (#9692). */
+    onSettled?: () => void;
+    /** Called before the upstream is cancelled because the turn streamed only empty reasoning (#9962). */
+    onEmptyReasoningLoop?: () => void;
   },
 ): ReadableStream<Uint8Array> {
   const translatorBudget = opts.translatorBudget;
+  let settledReported = false;
+  const reportSettled = () => {
+    if (settledReported) return;
+    settledReported = true;
+    try { opts.onSettled?.(); } catch { /* an observer never breaks the stream */ }
+  };
   const pingIntervalMs = opts?.pingIntervalMs ?? 20_000;
   const decoder = new TextDecoder();
   const encoder = new TextEncoder();
@@ -470,6 +502,7 @@ export function responsesSseToAnthropicSse(
   let sawToolUse = false;
   let webSearchRequests = 0;
   let earlyAnthropicUsage: Rec | undefined;
+  const emptyReasoning = createEmptyReasoningGuard();
   let pingTimer: ReturnType<typeof setInterval> | undefined;
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   const utf8SliceBytes = (value: string, start: number, end: number): number => {
@@ -547,6 +580,9 @@ export function responsesSseToAnthropicSse(
             open = null;
             return;
           }
+          if (open.thinkingBuf?.trim()) emptyReasoning.progress();
+          // A turn that is already ending must still deliver its terminal frame.
+          else if (!terminated) emptyReasoning.emptyBlock();
           // Delay the index and all thinking frames until closure so a matching
           // done envelope can put its redacted blocks first. The existing buffer
           // remains charged through signature emission, including queued frames.
@@ -606,7 +642,7 @@ export function responsesSseToAnthropicSse(
       // (devlog/_plan/260716_claudecode_hardening/020). On win32 mid-stream socket
       // resets reach the reader catch (no failed-tail relay) and stay api_error —
       // same as today, deliberate residual.
-      const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed", evidence?: UpstreamConditionEvidence) => {
+      const fail = (status: number, message: string, upstreamDerived = false, code?: string, local = false, contract?: "stream_incomplete" | "transport_failed" | "structured_output_not_conforming" | typeof EMPTY_REASONING_LOOP_CODE, evidence?: UpstreamConditionEvidence, replay?: MessagesTerminalReplay) => {
         // finish/fail sets terminated before closeOpenBlock. A closure-time
         // allocation failure must still emit one error, without retrying closure.
         if (terminated && (code !== "translation_buffer_limit" || terminalDelivered)) return;
@@ -614,12 +650,12 @@ export function responsesSseToAnthropicSse(
         const type = code === "translation_buffer_limit" ? "request_too_large"
           : upstreamDerived && isTransientUpstreamStatus(status) ? "overloaded_error" : anthropicErrorType(status);
         const legacy = anthropicErrorBody(status, message, type, code);
-        const payload = ownedAnthropicErrorPayload({ status, type, code, evidence: evidence ?? { status, message },
+        const payload = messagesTerminalErrorPayload({ status, type, code, evidence: evidence ?? { status, message },
           overflow: messagesOverflowPresentation((legacy.error as Rec).message),
           condition: code === "context_length_exceeded" && isThroughputLimitText(message) ? "rate_limited" : undefined, contract,
           ...(local ? { localError: markProxyError({ message }, proxyMessagePresentation(opts.proxyErrorContext, message, { type: evidence?.type, code: evidence?.code ?? code })) } : {}),
-        });
-        const admitted = () => admitMessagesFailure(opts.failureVerdictSink, payload, legacy);
+        }, replay);
+        const admitted = () => admitMessagesFailure(opts.failureVerdictSink, payload, legacy, replay?.refusalCode, replay?.vetoStatus);
         if (code === "translation_buffer_limit") {
           releaseThinkingBuffer(open);
           if (open?.callId) translatorBudget.closeCall(open.callId);
@@ -672,17 +708,20 @@ export function responsesSseToAnthropicSse(
           case "response.output_text.delta": {
             if (typeof data.delta !== "string" || data.delta.length === 0) break;
             ensureBlock("text");
+            emptyReasoning.text(data.delta);
             const active = open;
             if (!active || active.kind !== "text") break;
             emit("content_block_delta", {
               type: "content_block_delta", index: active.index,
               delta: { type: "text_delta", text: data.delta },
             });
+            opts.onTextDelta?.();
             break;
           }
           case "response.reasoning_summary_text.delta":
           case "response.reasoning_text.delta": {
             if (typeof data.delta !== "string" || data.delta.length === 0) break;
+            emptyReasoning.text(data.delta);
             const itemKey = boundedReasoningIdentity(data.item_id);
             if (open?.kind === "thinking" && open.reasoningItemKey !== itemKey) closeOpenBlock();
             ensureBlock("thinking");
@@ -725,6 +764,7 @@ export function responsesSseToAnthropicSse(
             if (!item || item.type !== "function_call") break;
             ensureStarted();
             closeOpenBlock();
+            emptyReasoning.progress();
             sawToolUse = true;
             const index = blockIndex++;
             const name = typeof item.name === "string" ? item.name : "";
@@ -793,6 +833,8 @@ export function responsesSseToAnthropicSse(
           case "response.output_item.done": {
             const item = isRec(data.item) ? data.item : null;
             if (!item) break;
+            // Any other finished item, including a hosted tool this wire cannot show, is real work.
+            if (item.type !== "reasoning" && item.type !== "message") emptyReasoning.progress();
             // Server-side web search (native passthrough or sidecar bridge): translate the
             // finished call into the Anthropic pair Claude Code natively parses —
             // server_tool_use (query via input_json_delta) + web_search_tool_result.
@@ -861,6 +903,7 @@ export function responsesSseToAnthropicSse(
                 if (open?.kind !== "thinking") closeOpenBlock();
               }
               for (const data of red) {
+                emptyReasoning.emptyBlock();
                 const idx = blockIndex++;
                 emit("content_block_start", { type: "content_block_start", index: idx, content_block: { type: "redacted_thinking", data } });
                 emit("content_block_stop", { type: "content_block_stop", index: idx });
@@ -868,7 +911,9 @@ export function responsesSseToAnthropicSse(
               // A provider's own blob is the only copy of its reasoning the client can hold, so
               // it gets a thinking block even when no summary text arrived.
               const native = nativeEncryptedReasoning(encrypted);
-              if ((env?.sig || native) && open?.kind !== "thinking") {
+              // A newer build's envelope already has the spelling the signature slot carries.
+              const signature = env?.sig ?? (isFutureReasoningEnvelope(encrypted) ? encrypted : undefined);
+              if ((signature || native) && open?.kind !== "thinking") {
                 ensureBlock("thinking");
               }
               if (open?.kind === "thinking") {
@@ -881,7 +926,7 @@ export function responsesSseToAnthropicSse(
                   open.thinkingBuf = env.txt;
                   open.thinkingBufBytes = bytes;
                 }
-                if (env?.sig) open.reasoningSig = env.sig;
+                if (signature) open.reasoningSig = signature;
                 if (native) open.reasoningNative = typeof item.id === "string" && item.id.length > 0 ? { enc: native, id: item.id } : { enc: native };
                 closeOpenBlock();
               }
@@ -902,7 +947,24 @@ export function responsesSseToAnthropicSse(
             const details = isRec(response.incomplete_details) ? response.incomplete_details : {};
             const outcome = anthropicIncompleteOutcome(details.reason, details.message);
             if ("stopReason" in outcome) finish(outcome.stopReason, response.usage);
-            else fail(529, outcome.failMessage, true, undefined, hasProxyIncomplete(opts.proxyErrorContext ?? upstream, details.reason, details.message), "stream_incomplete");
+            else {
+              const local = hasProxyIncomplete(opts.proxyErrorContext ?? upstream, details.reason, details.message);
+              const explicitVeto = response.retryable === false || details.retryable === false;
+              const replay = explicitVeto
+                ? messagesTerminalReplay({ code: outcome.code, type: outcome.type, status: outcome.status },
+                  outcome.failMessage, true, outcome.status ?? 529, local)
+                : undefined;
+              fail(
+                outcome.status ?? 529,
+                outcome.failMessage,
+                outcome.upstreamDerived ?? true,
+                outcome.code,
+                local,
+                outcome.contract ?? "stream_incomplete",
+                undefined,
+                replay,
+              );
+            }
             break;
           }
           case "response.failed": {
@@ -917,16 +979,17 @@ export function responsesSseToAnthropicSse(
             // Unclassified status-absent response.failed (relaySseWithFailedTail synthetic
             // tail) still lands on a transient 5xx here — the mid-stream reset shape maps to
             // overloaded_error by design.
-            // The undeclared-tool refusal is deterministic and proxy-owned, not an upstream
-            // condition: keep its api_error type and code instead of a retryable overload.
-            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE;
+            // The undeclared-tool refusal and structured-output schema refusal are deterministic
+            // and proxy-owned, not upstream conditions: keep their type and code instead of a
+            // retryable overload.
+            const deterministic = code === UNDECLARED_TOOL_CALL_ERROR_CODE || code === "structured_output_schema_invalid";
+            const fields = { type: typeof error.type === "string" ? error.type : undefined, code };
+            const replay = messagesTerminalReplay(error, message, response.retryable === false || error.retryable === false,
+              status, proxyMessagePresentation(opts.proxyErrorContext, message, fields) !== undefined);
             fail(
-              status,
-              message,
-              !deterministic,
+              replay.status, message, !deterministic && !replay.withhold,
               deterministic ? code : isContextOverflowError(error, message) ? "context_length_exceeded" : undefined,
-              hasProxyErrorMessage(opts.proxyErrorContext, message, { type: typeof error.type === "string" ? error.type : undefined, code }),
-              undefined, { status, message, type: typeof error.type === "string" ? error.type : undefined, code },
+              hasProxyErrorMessage(opts.proxyErrorContext, message, fields), undefined, { status, message, ...fields }, replay,
             );
             break;
           }
@@ -1055,9 +1118,22 @@ export function responsesSseToAnthropicSse(
           // with a mid-stream Anthropic error event so the client can retry.
           if (!cancelled) fail(502, "upstream stream ended before a terminal frame (truncated response)", true, undefined, true);
         } catch (err) {
-          if (isTranslatorBudgetExceededError(err)) {
+          if (cancelled) {
+            // A chunk already read when the client left can still fail here; no frame can reach it.
+          } else if (isTranslatorBudgetExceededError(err)) {
             try { await reader.cancel(err); } catch { /* already closed */ }
             fail(413, "upstream translation buffer exceeded the safe limit", false, "translation_buffer_limit", true);
+          } else if (err instanceof EmptyReasoningLoopError) {
+            // The block over the limit is dropped, so the client keeps a history it can replay.
+            releaseThinkingBuffer(open);
+            open = null;
+            try { opts.onEmptyReasoningLoop?.(); } catch { /* an observer never breaks the stream */ }
+            // Not awaited: a stalled provider must not hold the error back.
+            void reader.cancel(err).catch(() => {});
+            const message = CLIENT_ERROR_CONTRACTS[EMPTY_REASONING_LOOP_CODE];
+            // The visible part of the turn was already delivered: an automatic resend could repeat it.
+            fail(502, message, false, EMPTY_REASONING_LOOP_CODE, false, EMPTY_REASONING_LOOP_CODE, undefined,
+              messagesTerminalReplay({ code: EMPTY_REASONING_LOOP_CODE }, message, true, 502, true));
           } else fail(500, err instanceof Error ? err.message : String(err), false, undefined, false, readingUpstream ? "transport_failed" : undefined);
         } finally {
           releaseThinkingBuffer(open);
@@ -1065,6 +1141,7 @@ export function responsesSseToAnthropicSse(
           if (pingTimer !== undefined) clearInterval(pingTimer);
           reader.releaseLock();
           if (!cancelled) controller.close();
+          reportSettled();
         }
       })();
     },
@@ -1077,6 +1154,7 @@ export function responsesSseToAnthropicSse(
       releaseThinkingBuffer(open);
       if (open?.callId) translatorBudget.closeCall(open.callId);
       if (pingTimer !== undefined) clearInterval(pingTimer);
+      reportSettled();
       return reader?.cancel(reason);
     },
   });
@@ -1124,10 +1202,11 @@ export function responsesJsonToAnthropicMessage(json: unknown, model: string, tr
         // carried in the envelope so the next request can hand it back (see inbound.ts).
         const native = nativeEncryptedReasoning(encrypted);
         const tag = native && nativeReasoningTagFor?.(native);
-        if (parts.length > 0 || env?.sig || tag) {
+        const signature = env?.sig ?? (isFutureReasoningEnvelope(encrypted) ? encrypted : undefined);
+        if (parts.length > 0 || signature || tag) {
           const text = env?.upd ? env.txt! : parts.join("\n\n");
           const nat = tag ? { enc: native, model, tag, ...(typeof raw.id === "string" && raw.id.length > 0 ? { id: raw.id } : {}) } : undefined;
-          content.push({ type: "thinking", thinking: text, signature: env?.sig ?? encodeReasoningEnvelope({ txt: text, ...(nat ? { nat } : {}) }, translatorBudget) });
+          content.push({ type: "thinking", thinking: text, signature: signature ?? encodeReasoningEnvelope({ txt: text, ...(nat ? { nat } : {}) }, translatorBudget) });
         }
         break;
       }
@@ -1161,6 +1240,16 @@ export function responsesJsonToAnthropicMessage(json: unknown, model: string, tr
   }
 
   const details = isRec(body.incomplete_details) ? body.incomplete_details : {};
+  if (body.status === "incomplete" && details.reason === STRUCTURED_OUTPUT_NOT_CONFORMING_REASON) {
+    const message = CLIENT_ERROR_CONTRACTS.structured_output_not_conforming;
+    return ownedAnthropicErrorPayload({
+      status: 502,
+      type: "api_error",
+      code: STRUCTURED_OUTPUT_NOT_CONFORMING_REASON,
+      evidence: { status: 502, type: "api_error", code: STRUCTURED_OUTPUT_NOT_CONFORMING_REASON, message },
+      contract: "structured_output_not_conforming",
+    });
+  }
   if (body.status === "incomplete"
     && details.reason !== "max_output_tokens"
     && details.reason !== "content_filter") {

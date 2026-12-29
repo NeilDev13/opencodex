@@ -4,7 +4,8 @@
  * selected before the opt-in is usable — so the suite follows the component.
  */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { en } from "../src/i18n/en";
@@ -12,8 +13,7 @@ import { LanguageProvider } from "../src/i18n/provider";
 import SubagentDelegationSection from "../src/components/subagents-workspace/SubagentDelegationSection";
 import type { SubagentDelegationSectionProps } from "../src/components/subagents-workspace/SubagentDelegationSection";
 
-const globals = ["document", "window", "navigator", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], PropertyDescriptor | undefined>;
+let dom: DomHarness;
 let testWindow: Window;
 let host: HTMLElement;
 let root: Root | null = null;
@@ -22,20 +22,11 @@ let requests: unknown[] = [];
 type Props = SubagentDelegationSectionProps;
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(
-    globals.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
-  ) as typeof previousGlobals;
   root = null;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ omit: ["localStorage"], createHost: true });
+  testWindow = dom.window;
+  host = dom.host;
   requests = [];
-  host = testWindow.document.createElement("div") as unknown as HTMLElement;
-  testWindow.document.body.appendChild(host as never);
 });
 
 afterEach(async () => {
@@ -45,12 +36,10 @@ afterEach(async () => {
       await act(async () => { current.unmount(); });
     }
   } finally {
-    root = null;
-    testWindow.close();
-    for (const key of globals) {
-      const descriptor = previousGlobals[key];
-      if (descriptor) Object.defineProperty(globalThis, key, descriptor);
-      else Reflect.deleteProperty(globalThis, key);
+    try {
+      root = null;
+    } finally {
+      await dom.teardown();
     }
   }
 });
@@ -106,8 +95,8 @@ test("renders independent guidance and native-default controls with editable sel
   expect(model.disabled).toBe(false);
   expect(effort.disabled).toBe(false);
   expect(defaults.disabled).toBe(false);
-  expect(defaults.getAttribute("aria-pressed")).toBe("true");
-  expect(guidance.getAttribute("aria-pressed")).toBe("false");
+  expect(defaults.getAttribute("aria-checked")).toBe("true");
+  expect(guidance.getAttribute("aria-checked")).toBe("false");
   expect(host.textContent).not.toContain("Guidance active");
 });
 
@@ -142,7 +131,7 @@ test("sends model clearing through the shared save path", async () => {
   const model = host.querySelector<HTMLButtonElement>('button[role="combobox"][aria-label="Sub-agent delegation"]')!;
   await act(async () => { model.click(); });
   const none = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="option"]'))
-    .find(option => option.textContent === "None")!;
+    .find(option => option.textContent === "Same as the parent session")!;
   await act(async () => {
     none.click();
     await Promise.resolve();

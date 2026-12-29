@@ -59,7 +59,7 @@ paths, delayed generation transitions, member/release ordering and gate-holder d
 ## Sandbox lifecycle
 
 `scripts/test.ts` removes inherited live credential keys, `OCX_SERVICE`, and the markers from
-`src/lib/supervisor-markers.ts` before spawning test processes. Bun 1.4.4 can pass its startup
+`src/lib/supervisor-markers.ts` before spawning test processes. Bun 1.5.0 can pass its startup
 environment to children spawned without an explicit environment. When Bun loads `tests/preload.ts`,
 the preload refuses to run tests if any of those keys are present. Use `bun run test` or unset
 inherited keys. Remove the listed keys from any dotenv files Bun loads, including `.env.test`,
@@ -184,12 +184,12 @@ linked worktree on that host.
 
 - `scripts/git-repository-env.ts` owns the variable list (git's own `--local-env-vars` plus the
   numbered GIT_CONFIG_KEY/VALUE pairs). `createIsolatedTestEnvironment` drops them, so a wrapped
-  `bun run test` starts every test process clean. `inspectChangedRun`, the test-layout move/verify
-  tooling, `structure-ssot.ts` and `file-size-ratchet.ts` pass a scrubbed env because each reads a
-  root it was given.
+  `bun run test` starts every test process clean. `inspectChangedRun`, `structure-ssot.ts`,
+  `file-size-ratchet.ts`, `check-arch.ts` and `repo-snapshot.ts` pass a scrubbed env. The snapshot helper
+  runs Git for `check-test-roster.ts` and `check-baseline-tamper.ts` at the supplied root.
 - `tests/preload.ts` deletes them from process.env and warns with their names. That reaches
   node:child_process and spread envs only: Bun.spawn / Bun.spawnSync without an `env` option keep
-  the environment the process started with (Bun 1.4.4), so a bare `bun test` cannot be fully
+  the environment the process started with (Bun 1.5.0), so a bare `bun test` cannot be fully
   cleaned in-process.
 - Hence every test-side git call passes an env from `tests/helpers/git-fixture.ts`:
   `fixtureGitEnv()` for throwaway repositories (no inherited repository, no system or global
@@ -215,7 +215,7 @@ and module-level quota and refresh fetches. The guard turns any such request int
 connection failure, the same answer an offline runner gives.
 
 - It wraps `globalThis.fetch`, `globalThis.WebSocket` and `net.Socket.prototype.connect`. Bun
-  1.4.4 routes `net.connect`, `tls.connect`, `http(s).request` and `http2.connect` through that
+  1.5.0 routes `net.connect`, `tls.connect`, `http(s).request` and `http2.connect` through that
   prototype method with Node's normalized `[options, callback]` array, so named imports of
   `node:http` are covered too. A refused WebSocket is redirected to a Unix path that does not
   exist, so it dispatches `error` and `close` without dialing.

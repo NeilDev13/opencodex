@@ -3,14 +3,6 @@ import { handleObserveCommand } from "../../src/cli/observe";
 import { queryRequestLogs } from "../../src/server/request-log-filter";
 import { log } from "../helpers/request-log-entry";
 
-/**
- * #4057: `ocx logs` gained an `--account` filter so an operator running several accounts behind
- * one provider can ask "which requests did this account serve?" without grepping usage.jsonl.
- *
- * The filter is applied SERVER-side, so these tests assert the query string rather than the rows:
- * filtering client-side after the row cap would silently hide older matches, and a test that only
- * checked the printed output would pass either way.
- */
 describe("ocx logs --account", () => {
   function capture(): { lines: string[]; restore: () => void } {
     const lines: string[] = [];
@@ -79,6 +71,30 @@ describe("ocx logs --account", () => {
     expect(captured.lines[0]).toContain("acct=p3f9a1");
     // A provider with a single account stamps no label; the column is absent rather than blank.
     expect(captured.lines[1]).not.toContain("acct=");
+  });
+
+  test("human output names the inference provider a gateway reported, and nothing for rows without one", async () => {
+    const rows = [
+      { id: 1, timestamp: "2026-01-01T00:00:00.000Z", provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1214", status: 200, durationMs: 1136, inferenceProvider: "ModelRun" },
+      { id: 2, timestamp: "2026-01-01T00:00:01.000Z", provider: "openrouter", model: "deepseek/deepseek-v4.1-flash-1214", status: 200, durationMs: 9 },
+      { id: 3, timestamp: "2026-01-01T00:00:02.000Z", provider: "openrouter", model: "m", status: 200, durationMs: 9, inferenceProvider: "Model\nRun" },
+    ];
+    const captured = capture();
+    try {
+      await handleObserveCommand(["logs"], {
+        baseUrl: "http://cli.test",
+        fetchImpl: async () => new Response(JSON.stringify({ logs: rows }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      });
+    } finally {
+      captured.restore();
+    }
+    expect(captured.lines).toHaveLength(3);
+    expect(captured.lines[0]).toContain("1136ms  via=ModelRun");
+    expect(captured.lines[1]).not.toContain("via=");
+    expect(captured.lines[2]).not.toContain("via=");
   });
 });
 

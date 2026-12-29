@@ -35,7 +35,7 @@ export function isValidAutoReviewModel(value: unknown): value is string {
 export type AutoReviewModelOverrideResult = "absent" | "applied" | "invalid" | "unresolved";
 
 /** True when a catalog row was synthesized by opencodex instead of coming from upstream. */
-function isRoutedCatalogEntry(entry: RawEntry): boolean {
+export function isRoutedCatalogEntry(entry: RawEntry): boolean {
   if (isCodexControlPlaneModel(entry.slug)) return false;
   const slug = typeof entry.slug === "string" ? entry.slug : "";
   return slug.includes("/")
@@ -214,10 +214,6 @@ function stampProviderAutoReviewOverride(entry: RawEntry, target: string): void 
   delete entry[AUTO_REVIEW_ROOT_MARKER];
 }
 
-/**
- * Apply the root Codex auto-review selector to every catalog row, or clear it when the value is
- * absent, blank, malformed, or does not resolve against the assembled catalog.
- */
 export function applyAutoReviewModelOverride(
   models: RawEntry[] | undefined,
   autoReviewModel: string | null | undefined,
@@ -251,13 +247,11 @@ export function applyAutoReviewModelOverride(
   return "applied";
 }
 
-/** Validated provider-scoped target with both the configured spelling and catalog slug. */
 interface ValidProviderReviewTarget {
   configured: string;
   target: string;
 }
 
-/** One provider's resolved provider-wide and per-model auto-review targets. */
 interface ProviderReviewPlan {
   wide?: ValidProviderReviewTarget;
   perModel: Map<string, ValidProviderReviewTarget>;
@@ -270,14 +264,12 @@ function catalogEntryProviderName(entry: RawEntry): string | undefined {
   return slash > 0 && isRoutedCatalogEntry(entry) ? slug.slice(0, slash) : undefined;
 }
 
-/** Encoded model-id segment of a routed catalog row, when it has one. */
 function catalogEntryModelSegment(entry: RawEntry): string | undefined {
   const slug = typeof entry.slug === "string" ? entry.slug : "";
   const slash = slug.indexOf("/");
   return slash > 0 ? slug.slice(slash + 1) : undefined;
 }
 
-/** Case-preserving encoded key used to match per-model override maps. */
 function providerModelKey(modelId: string): string {
   return canonicalAutoReviewModelKey(modelId);
 }
@@ -296,7 +288,6 @@ function aliasNamesAnotherRoutedRow(models: readonly RawEntry[], provider: strin
     && catalogEntryModelSegment(entry) === encoded);
 }
 
-/** Resolve one configured target against the assembled catalog; bare values name a model of the same provider. */
 function resolveProviderReviewTarget(
   models: readonly RawEntry[],
   provider: string,
@@ -335,10 +326,10 @@ function resolveProviderReviewTarget(
   return { kind: "valid", value: { configured, target }, ...(foreign ? { foreign: true } : {}) };
 }
 
-/** Build resolved per-provider plans and emit one diagnostic per bad selector. */
 function buildProviderReviewPlans(
   models: readonly RawEntry[],
   config: Pick<OcxConfig, "providers">,
+  quiet = false,
 ): { plans: Map<string, ProviderReviewPlan>; failure?: "invalid" | "unresolved" } {
   const plans = new Map<string, ProviderReviewPlan>();
   let failure: "invalid" | "unresolved" | undefined;
@@ -347,14 +338,14 @@ function buildProviderReviewPlans(
     const signature = `${provider}\u0000${configured}`;
     if (warned.has(signature)) return;
     warned.add(signature);
-    warnProviderAutoReviewModelDiagnostic(kind, provider, configured);
+    if (!quiet) warnProviderAutoReviewModelDiagnostic(kind, provider, configured);
     failure ??= kind;
   };
   const recordForeignTarget = (provider: string, configured: string, target: string): void => {
     const signature = `${provider}\u0000foreign\u0000${configured}`;
     if (warned.has(signature)) return;
     warned.add(signature);
-    warnProviderAutoReviewForeignTarget(provider, configured, target);
+    if (!quiet) warnProviderAutoReviewForeignTarget(provider, configured, target);
   };
   for (const [name, provider] of Object.entries(config.providers ?? {})) {
     if (provider.autoReviewModel === undefined && provider.autoReviewModelOverrides === undefined) continue;
@@ -394,6 +385,19 @@ function buildProviderReviewPlans(
     if (plan.wide !== undefined || plan.perModel.size > 0) plans.set(name, plan);
   }
   return { plans, failure };
+}
+
+function providerPlanSelection(
+  entry: RawEntry,
+  plans: ReadonlyMap<string, ProviderReviewPlan>,
+): { target: string; scope: "model" | "provider" } | undefined {
+  const provider = catalogEntryProviderName(entry);
+  const plan = provider === undefined ? undefined : plans.get(provider);
+  if (!plan) return undefined;
+  const modelSegment = catalogEntryModelSegment(entry);
+  const perModel = modelSegment === undefined ? undefined : plan.perModel.get(providerModelKey(modelSegment));
+  if (perModel) return { target: perModel.target, scope: "model" };
+  return plan.wide ? { target: plan.wide.target, scope: "provider" } : undefined;
 }
 
 /** Apply or clear the root selector only on rows without a provider stamp. */
@@ -455,13 +459,7 @@ export function applyConfiguredAutoReviewModelOverride(
   const providerStamped = new Set<RawEntry>();
   for (const entry of models) {
     if (!entry || typeof entry !== "object" || isCodexControlPlaneModel(entry.slug)) continue;
-    const provider = catalogEntryProviderName(entry);
-    if (!provider) continue;
-    const plan = plans.get(provider);
-    if (!plan) continue;
-    const modelSegment = catalogEntryModelSegment(entry);
-    const perModel = modelSegment === undefined ? undefined : plan.perModel.get(providerModelKey(modelSegment));
-    const selected = perModel ?? plan.wide;
+    const selected = providerPlanSelection(entry, plans);
     if (!selected) continue;
     stampProviderAutoReviewOverride(entry, selected.target);
     providerStamped.add(entry);
@@ -481,13 +479,6 @@ function configHasProviderAutoReview(config: Pick<OcxConfig, "providers">): bool
     provider.autoReviewModel !== undefined || provider.autoReviewModelOverrides !== undefined);
 }
 
-/**
- * The global override selector, when the operator enabled it and named a model.
- *
- * Occupies the same slot as Codex's root `auto_review_model` fallback and wins over it: an
- * enabled Model-settings choice is the operator's explicit pick, while a disabled or blank block
- * leaves the root selector in charge. Provider-scoped stamps keep their precedence separately.
- */
 export function resolveAutoReviewOverrideSelector(
   config?: Pick<OcxConfig, "autoReviewOverride">,
 ): string | undefined {
@@ -513,20 +504,53 @@ export function finalizeAutoReviewModelOverride(
   }
   return applyAutoReviewModelOverride(models, rootValue, sourceModels);
 }
-/**
- * Why an account-gated native model stopped being offered, but only when the answer is one the
- * operator can act on.
- *
- * Suppression is an omission: the row is never built, so there is no catalog entry for a reason
- * to ride on and no downstream consumer that could explain it later. #4212's reporter watched
- * their models disappear and reasonably concluded the proxy was broken, because every surface
- * that changed said nothing about the account that caused it.
- *
- * Returns `undefined` for the ordinary case — an account that is simply not entitled to a gated
- * model. That is the default state for most installations, it is not news, and warning about it
- * on every sync would bury the one case that matters. A credential the operator must repair is
- * the case that matters, so that is the only one this speaks up about.
- *
- * Accounts are named with the durable `p`-prefixed log label, the same identifier the dashboard
- * shows, never the raw pool id or the email.
- */
+
+/** Where a catalog row's auto-review model comes from, in the writer's precedence order. */
+export type AutoReviewSource = "model" | "provider" | "global" | "codex_config" | "native" | "none";
+
+export interface AutoReviewRowDescription {
+  slug: string;
+  /** Owning provider of a routed row. */
+  provider?: string;
+  modelKey?: string;
+  /** The reviewer selector this row resolves to, or null when Codex picks its own reviewer. */
+  target: string | null;
+  source: AutoReviewSource;
+}
+
+// A row nothing applies to keeps its own upstream value ("native"), or has none and Codex chooses
+// ("none").
+export function describeAutoReviewModels(
+  models: readonly RawEntry[] | undefined,
+  config: Pick<OcxConfig, "providers" | "autoReviewOverride">,
+  readCodexRoot: () => string | null = readConfiguredAutoReviewModel,
+): AutoReviewRowDescription[] {
+  if (!models || !Array.isArray(models)) return [];
+  const rows = models.filter(entry => entry && typeof entry === "object" && typeof entry.slug === "string"
+    && !isCodexControlPlaneModel(entry.slug));
+  const { plans } = buildProviderReviewPlans(rows, config, true);
+  const globalSelector = resolveAutoReviewOverrideSelector(config);
+  const rootRaw = (globalSelector ?? readCodexRoot() ?? "").trim();
+  const root = rootRaw && isValidAutoReviewModel(rootRaw) && configuredCatalogEntry(rows, rootRaw) ? rootRaw : undefined;
+  const rootSource: AutoReviewSource = globalSelector !== undefined ? "global" : "codex_config";
+  return rows.map(entry => {
+    const slug = entry.slug as string;
+    const provider = catalogEntryProviderName(entry);
+    const modelKey = provider === undefined ? undefined : catalogEntryModelSegment(entry);
+    const base = { slug, ...(provider !== undefined ? { provider } : {}), ...(modelKey !== undefined ? { modelKey } : {}) };
+    const selected = providerPlanSelection(entry, plans);
+    if (selected) return { ...base, target: selected.target, source: selected.scope };
+    if (root !== undefined) return { ...base, target: root, source: rootSource };
+    // Routed rows lose every stamp when nothing applies; a native row keeps its upstream value,
+    // unless that value is only a leftover root stamp, which the next sync clears.
+    const stamp = rootAutoReviewStamp(entry);
+    const own = isRoutedCatalogEntry(entry) ? null
+      : stamp && entry.auto_review_model_override === stamp.applied ? stamp.original
+        : entry[AUTO_REVIEW_ROOT_MARKER] === true ? null : entry.auto_review_model_override;
+    const value = typeof own === "string" && own.trim() ? own : null;
+    return { ...base, target: value, source: value === null ? "none" : "native" };
+  });
+}
+
+// Why an account-gated native model stopped being offered, but only when the answer is one the
+// operator can act on.

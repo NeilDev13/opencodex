@@ -5,6 +5,83 @@ description: 제공자 설정, 자격 증명, 할당량, 모델 카탈로그 명
 
 이 명령들은 상위 제공자를 설정하고, 계정을 인증하고, 자격 증명 풀을 관리하고, Codex에 노출되는 모델 카탈로그를 제어합니다.
 
+## 급하지 않은 텍스트 작업을 Batch로 맡기기
+
+Batch는 기본적으로 꺼져 있습니다. 기존 작업을 조회하는 기기에는 `config.json`에 다음 설정을 사용하세요.
+
+```json
+{ "openaiBatchAccess": "read-only" }
+```
+
+로컬 Batch CLI에서 `list`, `status`, `results`로 조회할 수 있습니다. 검토와 미리보기는 오프라인으로 동작합니다. 두 유료 명령은 키 조회와 업로드 전에 중단됩니다. 이 설정은 같은 키를 가진 다른 프로그램에 적용되지 않으므로 [필요한 읽기 권한만 부여한 프로젝트 키](https://help.openai.com/en/articles/9186755-managing-projects-in-the-api-platform)를 사용하세요.
+
+유료 제출을 담당하는 운영자의 별도 환경에는 아래 설정을 사용합니다. 두 형식 중 하나만 선택하세요. `enabled`가 `false`여도 `openaiBatch`와 `openaiBatchAccess`를 함께 지정하면 오류가 납니다. 구버전 CLI는 설정을 내보낼 때 `openaiBatchAccess` 값을 보존하지만 조회 기능을 켜지는 않습니다. 같은 파일을 쓰는 구버전 프록시가 다른 설정을 저장할 때 변경 사항을 덮어쓸 수 있으므로, 모드를 바꾸기 전에 해당 프록시를 업데이트하고 다시 시작하세요.
+
+```json
+{ "openaiBatch": { "enabled": true } }
+```
+
+운영자가 `ocx batch submit`을 실행하면 공식 `openai-apikey` 제공자의 활성 키로 독립적인 텍스트 요청을 OpenAI 비동기 Batch API에 보냅니다. ChatGPT 구독과 별도로 API 프로젝트 크레딧을 사용합니다.
+
+[Batch 지원 모델](https://platform.openai.com/docs/guides/batch)을 선택하고 먼저 미리보기를 실행하세요. 미리보기는 설정, 키, 네트워크가 필요 없습니다.
+
+```sh
+ocx batch submit --model gpt-4.1-mini --prompt "세 줄로 요약" --file one.txt --file two.txt --dry-run
+```
+
+배치 입력을 그대로 전달하려면 미리보기 명령에 `--output FILE`을 추가하세요. `--output`은 `--dry-run`과 함께만 쓸 수 있습니다. CLI는 지정한 경로에 정확한 UTF-8 JSONL 바이트를 새 비공개 파일로 저장하고 해당 바이트의 SHA-256 해시를 표시합니다. 기존 파일이 있으면 덮어쓰지 않습니다. 내보낸 파일을 별도로 제출할 때는 내용과 해시를 검증하고 사용할 API 프로젝트를 직접 확인하세요. `--json` 미리보기는 `endpoint`, `completion_window`, `metadata.source`가 담긴 `creation` 정보도 표시합니다. 별도로 배치를 만들 때 이 값을 사용하면 해당 프로젝트의 `ocx batch list`에서 배치를 조회할 수 있습니다.
+
+내보내기에는 하드 링크를 지원하는 파일시스템이 필요합니다. 본인과 시스템 관리자만 쓸 수 있는 기존 폴더를 선택하세요. OpenCodex는 임시 파일을 만들기 전에 저장 폴더와 상위 경로의 권한을 확인하고, 저장 직전에 같은 폴더인지와 권한을 다시 확인합니다. 검사에 실패하면 드라이브 루트까지 상위 경로의 권한을 확인하거나 다른 드라이브에서 신뢰할 수 있는 폴더를 선택하세요. Windows에서는 OpenCodex가 확인할 수 있는 경우, 거부된 위치가 해당 폴더인지 상위 폴더인지 오류 메시지에 표시됩니다.
+
+임시 파일은 저장 폴더, 사용자 홈 폴더, 현재 작업 폴더 순으로 확인해 같은 파일시스템에서 권한 검사를 통과하고 쓰기가 가능한 첫 번째 폴더에 만듭니다. 임시 폴더가 바뀌어도 저장 위치는 그대로입니다. 저장 없이 미리보려면 `--dry-run`은 유지하고 `--output FILE`을 빼세요.
+
+미리보기는 전송 없이 파일과 건수를 보여줍니다. 원래 입력으로 유료 배치를 제출하려면 직접 연 터미널에서 `--dry-run`과 `--output FILE`을 빼고 실행하세요. CLI가 한 번 제출하고 `batch_…` 접수 번호를 돌려줍니다. 코딩 에이전트나 CI가 시작한 제출은 거부하므로, Codex는 미리보기를 준비하고 결과를 읽을 수는 있지만 크레딧을 쓸 수는 없습니다. 파일이 없으면 지시문 하나를 제출합니다. 지정한 UTF-8 텍스트 파일마다 내용과 짧은 파일명, 공통 지시문만 전송합니다. 접수 후 PC를 꺼도 되며, 24시간 처리 기한에 일부만 완료될 수도 있습니다. 대화 기록이나 폴더 전체는 보내지 않으며 대화형 도구 작업은 대상이 아닙니다.
+
+지시문 내용이 실제로 `--`로 시작하면 `--prompt=TEXT` 형식을 사용하세요.
+
+```sh
+ocx batch submit --model gpt-4.1-mini --prompt="-- 세 줄로 요약" --file one.txt --dry-run
+```
+
+`--dry-run`을 빼면 터미널에 모델, 요청 수, 바이트 수와 SHA-256 해시가 표시됩니다. **Yes**를 선택해야 활성 API 키의 프로젝트에 비용이 청구됩니다. 기본값은 **No**입니다. `--json`을 사용해도 표준 입력과 표준 오류는 터미널에 연결돼 있어야 합니다. 표준 출력은 파일로 돌려 JSON 결과를 저장할 수 있습니다. 프로젝트를 직접 지정하려면 `batch review`와 `batch approve`를 사용하세요.
+
+제출 출력을 보관하세요. 접수 번호, 상태, 입력 파일 ID가 함께 나옵니다. `--json > batch-receipt.json`을 붙이면 `job.id`와 `job.input_file_id`가 담긴 JSON 접수증을 파일로 저장할 수 있습니다.
+
+OpenCodex로 배치를 제출하면 제출한 기기의 사용 기록에 항목마다 `openai-apikey`의 `ocx-batch` 요청이 남습니다. 처음에는 사용량이 미보고로 표시됩니다. 미리보기의 메타데이터로 다른 곳에서 제출한 배치는 `ocx batch list`, `status`, `results`로 조회할 수 있습니다. 이 조회는 로컬 사용 기록을 추가하지 않습니다. 최종 비용은 API 프로젝트의 사용량 페이지에서 확인하세요.
+
+OpenAI와 통신하는 Batch 명령은 `api.openai.com`에 직접 연결합니다. 제공자 프록시, 전역 `proxy`, 또는 `HTTPS_PROXY`/`ALL_PROXY` 변수가 이 호스트에 적용되면 키를 읽기 전에 거부합니다. 직접 연결을 허용하려면 `openai-apikey` 제공자의 `proxy`를 `"direct"`로 설정하거나 `noProxy`에 `api.openai.com`을 넣으세요.
+
+### 기존 JSONL 파일 검토 및 승인
+
+줄마다 텍스트 전용 Responses 요청 하나가 들어 있는 16 MiB 이하의 일반 UTF-8 JSONL 파일을 사용하세요. BOM 없이 줄바꿈 문자(LF)로 끝나야 하며, 파일당 최대 500건을 담을 수 있습니다.
+
+- 각 줄에는 `custom_id`, `method`(문자열 `"POST"`), `url`(문자열 `"/v1/responses"`), `body`(객체)만 있어야 합니다.
+- `custom_id`는 파일 안에서 고유해야 하며 `/^item-\d{4}(?:-[\p{L}\p{N}._-]{1,20})?$/u`와 일치해야 합니다. `item-` 뒤에 ASCII 숫자 네 자리를 붙입니다. 접미사를 붙이려면 하이픈 뒤에 유니코드 문자·숫자, 마침표, 밑줄, 하이픈을 1~20개 사용하세요.
+- 각 `body`에는 `model`(모든 줄에 공통으로 쓰는 Batch 지원 네이티브 모델), `input`(공백만으로 이루어지지 않은 2 MiB 이하의 UTF-8 문자열), `store`(불리언 `false`)가 필요합니다. 유일한 선택 항목은 64 KiB 이하의 UTF-8 문자열인 `instructions`입니다. JSON 속성 이름이 중복되면 파일을 거부합니다.
+
+`requests.jsonl`의 한 줄 예시는 다음과 같습니다.
+
+```jsonl
+{"custom_id":"item-0001","method":"POST","url":"/v1/responses","body":{"model":"gpt-4.1-mini","input":"Summarize this note: The library will open at noon on Friday.","store":false}}
+```
+
+`PROJECT`를 OpenAI API 프로젝트 ID로 바꾸세요. 오프라인 검토 영수증을 저장하고 모델, 항목 ID, 건수, 프로젝트를 확인하세요. 영수증에는 입력 파일의 정확한 바이트에 대한 SHA-256, `/v1/responses` 엔드포인트, 24시간 처리 기한이 기록됩니다. 아래처럼 출력을 파일로 저장하려면 Bash 또는 PowerShell 7.4 이상을 사용하세요.
+
+```sh
+ocx batch review --input requests.jsonl --project PROJECT --json > review.json
+ocx batch approve --input requests.jsonl --receipt review.json --project PROJECT --dry-run --json
+```
+
+위 두 명령에는 설정, 자격 증명, 네트워크가 필요 없습니다. 다른 도구에서 받은 JSONL에 해당 프로젝트의 영수증이 없다면 `ocx batch review`로 파일을 검토해 영수증을 만드세요.
+
+에이전트가 준비한 작업을 인계받을 때 프로젝트 키는 운영자가 관리하는 별도 OS 계정이나 실행 환경에 보관하세요. 유료 승인을 하려면 Batch를 활성화하고 해당 프로젝트의 키를 로컬 공식 `openai-apikey` 제공자의 활성 키로 설정하세요. 직접 연 터미널에서 영수증과 같은 `--project`를 지정하고 `--dry-run`을 빼고 `approve`를 실행하세요. 표시된 프로젝트와 검토 내용을 확인한 다음 Yes를 선택하면 제출합니다. 기본 선택인 No에서 Enter를 누르면 취소됩니다. 표준 입력과 표준 오류는 터미널에 연결해 두세요. `--json > batch-receipt.json`으로 표준 출력을 저장하면 배치 ID와 입력 파일 ID를 보관할 수 있습니다.
+
+CLI는 확인 후 두 파일을 다시 검사하고, 업로드와 작업 생성 요청의 `OpenAI-Project` 헤더에 프로젝트 ID를 넣습니다. 취소하거나 검토 내용이 일치하지 않으면 요청을 보내지 않습니다.
+
+나중에 같은 API 프로젝트로 `ocx batch status BATCH_ID --project PROJECT` 또는 `ocx batch results BATCH_ID --project PROJECT --json`을 실행하면 상태와 항목 ID별 성공·실패 결과를 볼 수 있습니다. `ocx batch list --project PROJECT`는 해당 프로젝트의 OpenCodex 작업 목록을 보여줍니다. `--after BATCH_ID`를 붙이면 다음 페이지를 읽습니다. 조회 명령에서 프로젝트 지정은 선택 사항입니다. 작업 파일에는 프로젝트의 보관 정책이 적용됩니다.
+
+오프라인 검토 영수증은 다시 명시적으로 확인한 `approve` 명령에서 재사용할 수 있습니다. 확인한 명령마다 작업 생성을 최대 한 번 시도하므로, 재시도 전에 이전 시도로 배치가 생성됐는지 확인하세요. 생성 오류가 `input_file_id`를 알려주면 `ocx batch list --project PROJECT`의 입력 파일 ID와 대조한 뒤 재제출 여부를 판단하세요. 성공 접수증을 잃어 접수 번호와 입력 파일 ID를 모두 모른다면 후보 접수 번호를 `status`와 `results`로 조회해 세부 정보와 출력을 원래 작업과 비교하세요. 일치 여부를 확인할 수 없으면 같은 작업을 다시 제출하지 마세요.
+
 ## 제공자
 
 ### `ocx provider <subcommand>`
@@ -107,19 +184,10 @@ ocx login anthropic
 
 이 기본값은 메인 계정을 완전히 소진했을 때 Codex Desktop에서 벌어지는 일 때문입니다. ChatGPT
 계정 창이 **0%**를 보고하면 Desktop은 전송 버튼을 비활성화하고, 창이 리셋될 때까지 그 계정으로
-턴을 보낼 수 없습니다. ocx 트래픽이 그 지점까지 닿지 않게 막아 계정을 계속 쓸 수 있게
-유지합니다 ([#5694](https://github.com/lidge-jun/opencodex/issues/5694)). 대가는 Luna
+턴을 보낼 수 없습니다. ocx 트래픽이 그 지점에 도달하기 전에 줄일 수 있습니다 ([#5694](https://github.com/lidge-jun/opencodex/issues/5694)). 대가는 Luna
 Reserve입니다. 차단 중에는 그 메인 계정의 Reserve를 활성화할 수 없으므로, 메인 계정을 끝까지
 쓰고 Reserve로 넘어가려면 스위치를 끄세요.
 
-**5h 창과 주간 창은 각각 따로 차단합니다.** 5h 창이 90%, 주간 창이 98%에 닿으면 다른 창에 여유가
-있어도 바로 차단합니다. 월간 전용 계정은 월간을 기준으로 합니다. 차단한 창이 모두 새 사용률
-각 기준 미만(0% 리셋 포함)을 보고하면 자동으로 차단을 풀고, 스위치는 켜 둡니다. 이후 다시 각 기준에
-닿으면 차단합니다. 5h 수치를 읽지 못해도 주간 차단은 그대로 유지됩니다.
-`config.json`의 `codexMainAccountHardLockThresholds`에 `short`와 `long`을 설정할 수 있습니다.
-기본값은 `{ "short": 90, "long": 98 }`입니다. 둘 다 80~100 범위의 정수여야 하고,
-`short`는 `long`보다 클 수 없습니다. 생략한 값은 기본값을 사용합니다. 설정 API도 같은 객체를
-받으며 `mainAccountHardLock.thresholds`에 실제 적용값을 반환합니다.
 
 같은 리셋 구간에서 최신 사용량이 1%포인트 이상 늘었는데 이 프록시를 통한 메인 계정 활동이
 최근에 없었다면 대시보드와 `ocx status`에 **opencodex 밖에서 사용량이 늘었을 수 있음**을 표시합니다.
@@ -130,10 +198,7 @@ Reserve입니다. 차단 중에는 그 메인 계정의 Reserve를 활성화할 
 `externalUsage` 알림을 `mainAccountHardLock`에 담습니다.
 
 값이 빠진 응답을 0%로 보지 않으며, 이미 확인한 차단 수치를 누락된 응답만으로 지우지도 않습니다.
-예정된 리셋 시간이 지났다는 이유만으로 풀지는 않습니다. 차단 중에는 1분 주기 점검이
-알려진 차단 창의 리셋 시각까지 기다린 뒤 계정의 실제 사용량을 확인합니다. 이후에도 차단 상태이거나
-미래 리셋 시각을 모르면 5·10·20·40·60분 간격으로 재시도하며, 더 긴 `Retry-After`가 있으면
-프로필 및 토큰 준비도 그 시각까지 미룹니다. 유효한 최신 수치나 창이 없음을 명시한 응답만 차단을 해제합니다.
+알려진 리셋 시간이 지나면 해당 창은 차단을 풀고 새 사용량 조회를 요청합니다. 유효한 최신 수치나 창이 없음을 명시한 응답도 차단을 해제할 수 있습니다.
 Pool 모드에서 사용량 조회의 `--refresh`는 캐시 유효기간을 무시하지만 실패 후 대기 시간은 지킵니다.
 조회가 연기되면 새 진단 시도로 기록하지 않습니다.
 일시정지, 재인증, 서버의 사용량 제한은 별도로 적용됩니다.
@@ -218,7 +283,7 @@ Luna 메타데이터임을 표시해 사용합니다. 목록에 보인다는 사
 실행 중인 프록시를 통해 제공자 계정과 API 키 풀을 나열하고 전환합니다. 제공되는 도움말 표면은 다음과 같습니다:
 
 ```text
-Usage: ocx account <list|history|current|use|clear|refresh|auto-switch|alias|priority|pause|resume|reset-affinity|pause-exhausted|strategy|sticky|remove|clear-cooldown|add-key|import|import-orca|login|reauth|code|cancel|reset-credits|grok-reset-coupons|main> ...
+Usage: ocx account <list|history|low-quota-events|quota|diagnostics|failover|current|use|clear|refresh|auto-switch|alias|preserve-signed-in|priority|pause|resume|pause-exhausted|reset-affinity|routes|pool|credits|use-remaining|quota-activation|login|reauth|code|cancel|remove|clear-cooldown|probe|add-key|import|import-orca|agy|reset-credits|grok-reset-coupons|anthropic-reset-grants|main> ...
 
 list [provider]     Codex account pool, OAuth accounts and API keys (identifiers shown masked as the API returns them).
 history openai <pool-account-id> [--limit <1-200>]  Recent routing decisions for one Codex pool account.
@@ -233,21 +298,24 @@ resume <provider> <id|alias|main>  Return a paused account to automatic selectio
 pause-exhausted <provider>  Pause every account whose quota is spent.
 clear-cooldown <openai|anthropic> <id|alias|main>  Drop a cooldown the proxy set after an upstream failure.
 reset-affinity <anthropic|anthropic2> [--json]  Confirm all session bindings are cleared, even with no accounts; selection and pause state stay unchanged. Run on the Home; a Remote Link Child names the Home and sends no request.
-strategy <provider> [<quota|round-robin|fill-first|reset-first>]  Pool placement strategy; omit the value to read it.
-sticky <provider> [<1-100>]  Requests a bound thread keeps on one account; omit the value to read it.
+pool <provider> [--strategy NAME] [--sticky N] [--json]
+quota [provider] [--refresh] [--json]
+diagnostics <provider> [--json]
+low-quota-events [--limit N] [--json]
+failover openai [status|<0-20>] [--json]
 priority <provider> <id|alias|main> [first|earlier|normal|later|last|-100..100|reset]  Selection order; omit the value to read it.
 remove <provider> <id|alias|main> --yes  Remove a stored account or key after an existence check.
 add-key <provider> [--label <label>]  Add a key read only from piped stdin.
 login/reauth/code/cancel  Run browser or manual-code auth from a headless shell.
-reset-credits <id|main> [--consume --yes]  Inspect or consume Codex reset credits.
-grok-reset-coupons [<id>] [--consume --yes] [--token-id <token-id>] [--operation-id <uuid>]  Inspect or redeem Grok reset coupons.
+reset-credits <id|main> [--confirm-account] [--json]  Codex 재설정 크레딧을 조회합니다.
+grok-reset-coupons [<id>] [--json]  Grok 재설정 쿠폰을 조회합니다.
 import <provider> --format <format> (--file <path>|--stdin)  Import credentials from a named external format.
 import-orca --source <dir> --registry <file> [--apply]  Preview or apply imports from Orca-managed Codex homes.
 main <doctor|list|register|add|reauth|switch|recover>  Manage the Codex App login the pool calls 'main'.
 Codex pool selection applies to the next request after clearing existing affinity; in-flight requests keep their captured account.
 ```
 
-하위 명령은 프록시가 실행 중이어야 하며 기록된 런타임 포트를 자동으로 찾습니다. 다만 `import-orca`는 예외로, 미리보기는 로컬 전용이고 `import-orca --apply`는 프록시가 멈춰 있어야 합니다. 성공한 작업은 종료 코드 0으로 끝납니다. 잘못된 사용, 알 수 없는 제공자 또는 계정/키 id, 도달할 수 없는 프록시, API 실패는 기본적으로 종료 코드 1로 끝납니다. 단, `reset-affinity`는 HTTP 404에 종료 코드 4, HTTP 409에 종료 코드 5를 반환하며, 그 밖의 API 실패나 확인되지 않은 결과는 종료 코드 1을 반환합니다. 자격 증명 필드는 관리 API가 반환한 그대로 표시됩니다(마스킹도 그대로 포함됩니다). 원시 API 키와 OAuth 토큰은 절대 반환하지 않습니다. 표시 편의 기능은 대시보드와 마찬가지로 클라이언트 쪽에서 합성합니다. `main`은 `openai` 계정 풀의 Codex App 로그인에 대한 CLI 별칭이고, 이메일이 없는 OAuth 계정은 `Account N`으로 표시되며, plan/label 열은 plan, 마스킹된 이메일, label, 마스킹된 키 순으로 대체합니다.
+하위 명령은 프록시가 실행 중이어야 하며 기록된 런타임 포트를 자동으로 찾습니다. 다만 `import-orca`는 예외로, 미리보기는 로컬 전용이고 `import-orca --apply`는 프록시가 멈춰 있어야 합니다. `agy` 명령은 로컬 프로필을 관리하므로 `agy status`를 제외하면 실행 중인 프록시가 필요 없습니다. 성공한 작업은 종료 코드 0으로 끝납니다. 모든 하위 명령은 잘못된 사용이나 알 수 없는 제공자에 종료 코드 2를 반환하며, `--json`을 쓰면 거부 내용이 stdout의 JSON 객체 하나로 나옵니다. 알 수 없는 계정/키 id는 4, 도달할 수 없는 프록시와 API 실패는 기본적으로 1입니다. 단, `reset-affinity`는 HTTP 404에 종료 코드 4, HTTP 409에 종료 코드 5를 반환하며, 그 밖의 API 실패나 확인되지 않은 결과는 종료 코드 1을 반환합니다. 자격 증명 필드는 관리 API가 반환한 그대로 표시됩니다(마스킹도 그대로 포함됩니다). 원시 API 키와 OAuth 토큰은 절대 반환하지 않습니다. 표시 편의 기능은 대시보드와 마찬가지로 클라이언트 쪽에서 합성합니다. `main`은 `openai` 계정 풀의 Codex App 로그인에 대한 CLI 별칭이고, 이메일이 없는 OAuth 계정은 `Account N`으로 표시되며, plan/label 열은 plan, 마스킹된 이메일, label, 마스킹된 키 순으로 대체합니다.
 
 `--json` 계정 행은 다음 공통 형태를 사용합니다(사용할 수 없는 필드는 생략됩니다):
 
@@ -305,7 +373,7 @@ Codex JSON 행에는 등록된 `id`와 같은 `slotId`, 그리고 `native-main` 
 
 기존 Codex 계정, OAuth 계정 또는 API key를 선택합니다. `openai`에서 `main`은 Codex App 로그인을
 선택합니다. Codex Pool 선택은 affinity를 지우고 기존에 보이던 작업을 포함한 다음 요청부터 적용됩니다. 세션 ID가 있는 요청(일반적인 Codex CLI 및 App 턴과 서브에이전트 포함)이나 바로 위 부모에 연결된 세션 없는 요청의 바인딩은 종료 시 마지막 affinity 저장이 성공하면 프록시를 정상적으로 재시작해도 최대 24시간의 유휴 기간 동안 유지될 수 있습니다. 더 깊은 세션 없는 체인과 Codex App의 주 로그인에 대한 바인딩은 메모리에만 남으며 재시작 후 다시 배정됩니다. eviction, 계정 삭제, 재로그인, 충돌 또는 affinity 초기화로 작업이 바인딩 없는 상태가 될 수 있습니다. 진행 중인 요청은 이미 확보한 계정을 유지합니다. 이 선택은 Pool 라우팅만 제어하며 Direct mode는 호출자 소유/native main credential을 계속 사용합니다. 사용량 기반 선제 전환, 401/403 재인증, 429/retry-after cooldown, 제외, 출력 전 429/402 실패 복구는 나중에 다른 적격 Pool 계정을 선택할 수 있습니다. 이러한 복구 경로는 사용량 기반 전환이 꺼져 있어도 동작합니다. 계정이 바뀌어도 OpenCodex는 대화 문맥을 재생하지만 프로바이더 측 prompt cache는 다시 예열해야 할 수 있습니다.
-알 수 없는 프로바이더나 id는 종료 코드 1입니다. `--json`은 다음을 반환합니다.
+알 수 없는 프로바이더는 종료 코드 2, 알 수 없는 id는 4입니다. `--json`은 다음을 반환합니다.
 **401/403**이 발생하면 해당 계정의 프로세스 로컬 affinity를 해제하고 재인증을 요구합니다.
 **429**에서는 `Retry-After`를 준수해 계정 cooldown을 시작하고 affinity를 해제한 뒤,
 다른 적격 Pool 계정으로 요청을 전환할 수 있습니다. 이러한 실패 복구는
@@ -351,7 +419,7 @@ API 키 풀의 키별 할당량은 `ocx account list <provider> --quota [--refre
 
 Codex 풀에는 `ocx account refresh openai [--json]`를 사용합니다. 계정 할당량을 강제로 새로 고치고 사용 가능 주간/월간 비율과 재설정 시간을 출력합니다. 할당량 데이터가 없으면 0%가 아니라 알 수 없음으로 보고합니다. JSON 봉투는 `{ accounts: AccountRow[] }`이며, Codex 행마다 `quota`가 붙습니다.
 
-OAuth 및 API 키 제공자에는 제공자의 할당량 보고 엔드포인트를 강제로 새로 고칩니다. 토큰 재로그인이나 단순한 계정 목록 재읽기가 아닙니다. `--json`은 `{ provider, report: ProviderQuotaReport | null }`를 반환합니다. 지원되는 할당량 보고가 없는 제공자는 `no quota report available for <provider>`를 출력하고 종료 코드 0으로 끝납니다. 알 수 없는 제공자와 관리 API 실패는 종료 코드 1로 끝납니다. 상위 할당량 확인이 실패하거나 시간 초과되면 대시보드의 할당량 막대와 맞추어 null 또는 오래된 보고로만 떨어집니다(종료 코드 0).
+OAuth 및 API 키 제공자에는 제공자의 할당량 보고 엔드포인트를 강제로 새로 고칩니다. 토큰 재로그인이나 단순한 계정 목록 재읽기가 아닙니다. `--json`은 `{ provider, report: ProviderQuotaReport | null }`를 반환합니다. 지원되는 할당량 보고가 없는 제공자는 `no quota report available for <provider>`를 출력하고 종료 코드 0으로 끝납니다. 알 수 없는 제공자는 종료 코드 2, 관리 API 실패는 1로 끝납니다. 상위 할당량 확인이 실패하거나 시간 초과되면 대시보드의 할당량 막대와 맞추어 null 또는 오래된 보고로만 떨어집니다(종료 코드 0).
 
 ### `ocx account auto-switch <provider> <on|off|status|threshold <0-100>> [--json]`
 
@@ -370,7 +438,7 @@ generic OAuth: { provider, autoSwitchThreshold: number | null, enabled: boolean,
 
 Codex pool 계정 하나의 선택 순서를 읽거나 설정합니다. **값이 클수록 먼저** 쓰이고 기본값은 `0`,
 범위는 `-100`부터 `100`까지입니다. 순서를 갖는 것은 `openai` Codex pool뿐이므로 다른 프로바이더는
-종료 코드 1입니다. `main`은 Codex Desktop 로그인을 가리키며 다른 pool 계정과 똑같이 정렬됩니다.
+종료 코드 2입니다. `main`은 Codex Desktop 로그인을 가리키며 다른 pool 계정과 똑같이 정렬됩니다.
 `ocx account priority openai main last`로 예비 계정으로 남겨 둘 수 있습니다.
 
 프리셋 단어는 작은 정수의 다른 이름입니다. `first`는 `+2`, `earlier`는 `+1`, `normal`은 `0`,
@@ -380,8 +448,8 @@ Codex pool 계정 하나의 선택 순서를 읽거나 설정합니다. **값이
 순서는 어떤 계정을 먼저 볼지 정할 뿐 어떤 계정을 쓸 수 있는지는 정하지 않습니다. 선택은 여전히
 적격한 계정 안에서 이루어지며, quota 여유가 남은 최상위 tier를 고른 뒤 그 안은
 `accountPoolStrategy`가 정합니다. 일시 중지, cooldown, 재인증에는 영향을 주지 않습니다. 변경은 새 세션뿐 아니라 **다음 미바인딩 요청** 부터 적용됩니다. 상위 순서에 여유가 돌아오면 preemption이
-미바인딩 요청을 곧바로 끌어올립니다. 이미 계정에 바인딩된 thread는 보통 그 계정이 소진될 때까지 유지하지만, 재인증 실패나 quota cooldown은 그보다 먼저 바인딩을 해제할 수 있습니다. 연속된 일시적 실패는 더 이상 live 바인딩을 삭제하지 않습니다. 받아들여진 쓰기는 어떤 계정에 걸려 있든 수동 "지금 이 계정 사용" 고정도 해제합니다. 이미 설정된 순서를 그대로 쓰는 경우에도 마찬가지이며, 이는 현재 선택된 계정을 그대로 두고 고정만 해제하는 유일한 방법입니다(관리 API로 활성 계정을 비우면 고정도 풀리지만 그 선택까지 사라집니다). 프록시에 연결할 수 없거나, 없는
-계정 id, 허용되지 않는 값은 모두 종료 코드 1입니다. `--json`은 다음을 반환합니다.
+미바인딩 요청을 곧바로 끌어올립니다. 이미 계정에 바인딩된 thread는 보통 그 계정이 소진될 때까지 유지하지만, 재인증 실패나 quota cooldown은 그보다 먼저 바인딩을 해제할 수 있습니다. 연속된 일시적 실패는 더 이상 live 바인딩을 삭제하지 않습니다. 받아들여진 쓰기는 어떤 계정에 걸려 있든 수동 "지금 이 계정 사용" 고정도 해제합니다. 이미 설정된 순서를 그대로 쓰는 경우에도 마찬가지이며, 이는 현재 선택된 계정을 그대로 두고 고정만 해제하는 유일한 방법입니다(관리 API로 활성 계정을 비우면 고정도 풀리지만 그 선택까지 사라집니다). 프록시에 연결할 수 없으면 종료 코드 1, 없는
+계정 id는 4, 허용되지 않는 값은 2입니다. `--json`은 다음을 반환합니다.
 
 ```text
 { ok: true, provider, id, priority: number, preset: string | null }
@@ -394,11 +462,12 @@ Codex pool 계정 하나의 선택 순서를 읽거나 설정합니다. **값이
 
 ### `ocx account remove <provider> <id|alias|main> --yes [--json]`
 
-이 보호된 비대화형 삭제는 `--yes`를 요구합니다. 삭제하기 전에 id가 존재하는지 확인하며, 없는 id는 DELETE를 보내지 않고 종료 코드 1로 끝납니다. Codex App의 main 로그인은 제거할 수 없으므로 `remove openai main --yes`는 거부됩니다. 삭제 후에는 해당 계열을 다시 읽습니다. 고정된 Codex 계정을 제거하면 고정이 풀리고 자동 선택으로 돌아갑니다. OAuth는 남아 있는 첫 번째 계정으로 승격하거나 없다고 보고합니다. API 키 풀은 남아 있는 첫 번째 키로 승격하거나 없다고 보고합니다. `--json`의 성공 및 실패 형식은 다음과 같습니다:
+이 보호된 비대화형 삭제는 `--yes`를 요구합니다. 삭제하기 전에 id가 존재하는지 확인하며, 없는 id는 DELETE를 보내지 않고 종료 코드 4로 끝납니다. Codex App의 main 로그인은 제거할 수 없으므로 `remove openai main --yes`는 거부됩니다. 삭제 후에는 해당 계열을 다시 읽습니다. 고정된 Codex 계정을 제거하면 고정이 풀리고 자동 선택으로 돌아갑니다. OAuth는 남아 있는 첫 번째 계정으로 승격하거나 없다고 보고합니다. API 키 풀은 남아 있는 첫 번째 키로 승격하거나 없다고 보고합니다. `--json`의 성공 및 실패 형식은 다음과 같습니다:
 
 ```text
 { ok: true, provider, id, removedActive: boolean, promotedActiveId: string | null, catalogRefreshPending?: boolean }
 { error: string } // stderr, exit 1
+{ ok: false, code: "invalid_arguments" | "account_not_found", error: string } // stdout, exit 2 / 4
 ```
 
 `catalogRefreshPending`는 Codex 삭제에만 포함됩니다. `true`여도 삭제는 이미 저장되었으며 human output은
@@ -406,7 +475,7 @@ stderr에 `ocx sync` 안내를 표시하고 종료 코드 0을 유지합니다. 
 
 ### `ocx account add-key <provider> [--label <label>] [--json]`
 
-API 키 제공자에 키를 추가하고 활성화합니다. 키는 비TTY 파이프/리디렉션 stdin에서만 읽습니다. 대화형 TTY 입력, 빈 입력, OAuth/Codex 제공자, API 실패는 종료 코드 1로 끝납니다. 라벨 안에 들어 있더라도 키는 절대 출력되지 않습니다. 비밀 관리자나 here-string을 쓰는 편이 좋습니다:
+API 키 제공자에 키를 추가하고 활성화합니다. 키는 비TTY 파이프/리디렉션 stdin에서만 읽습니다. 대화형 TTY 입력, 빈 입력, OAuth/Codex 제공자는 종료 코드 2, API 실패는 1로 끝납니다. 라벨 안에 들어 있더라도 키는 절대 출력되지 않습니다. 비밀 관리자나 here-string을 쓰는 편이 좋습니다:
 
 ```bash
 ocx account add-key openrouter --label personal <<< "$OPENROUTER_API_KEY"
@@ -415,29 +484,26 @@ security find-generic-password -w openrouter | ocx account add-key openrouter --
 
 `--json`은 `{ ok: true, id: string | null, label?: string }`를 반환하며 키를 절대 포함하지 않습니다.
 
-### `ocx account reset-credits <id|main> [--consume --yes]`
+### `ocx account reset-credits <id|main> [--confirm-account] [--json]`
 
-계정의 Codex reset credits를 확인합니다. credit을 소비하는 동작은 파괴적이므로 `--consume`와 `--yes`를 둘 다 요구합니다.
+Codex 재설정 크레딧을 조회합니다. 관리자 토큰으로 조회할 수 있습니다.
 
-### `ocx account grok-reset-coupons [<account-id>] [--consume --yes [--token-id <id>] [--operation-id <uuid>]] [--json]`
+```bash
+ocx account reset-credits main --confirm-account --json
+```
 
-xAI / Grok 계정의 남은 reset coupon을 확인하거나 하나를 교환합니다.
+크레딧을 사용하려면 OCX 대시보드에서 해당 계정의 **Reset Credits**를 여세요.
 
-`--consume` 없이 실행하면 사용 가능한 쿠폰 토큰과 유효 기간을 반환합니다:
+### `ocx account grok-reset-coupons [<account-id>] [--json]`
+
+Grok 재설정 쿠폰을 조회합니다. 관리자 토큰으로 조회할 수 있습니다.
 
 ```bash
 ocx account grok-reset-coupons
 ocx account grok-reset-coupons acc_xai_01 --json
 ```
 
-reset coupon을 교환하면 billing 상태가 변경되고 쿠폰 토큰 하나를 영구적으로 소진합니다. `--consume`에는 `--yes`가 엄격하게 요구됩니다:
-
-```bash
-ocx account grok-reset-coupons --consume --yes
-ocx account grok-reset-coupons --consume --yes --token-id <token-id>
-```
-
-`--operation-id <uuid>`(유효한 UUIDv4여야 함)를 전달하면 멱등한 정산이 보장됩니다. 네트워크가 끊기거나 명령이 재시도되더라도 동일한 operation id는 쿠폰을 다시 소진하는 대신 저장된 결과를 재생합니다.
+쿠폰을 사용하려면 OCX 대시보드의 **Providers > xAI Grok > Accounts**에서 해당 계정의 티켓 배지를 선택하세요.
 
 ### `ocx account main <subcommand>`
 
@@ -446,8 +512,8 @@ OpenCodex 계정 풀 라우팅을 변경하지 않고 이름이 지정된 네이
 ```text
 ocx account main doctor [--json]
 ocx account main list [--json]
-ocx account main register <label> [--json]
-ocx account main add <label>
+ocx account main register [label] [--json]
+ocx account main add [label]
 ocx account main reauth --device [--no-wait] [--json]
 ocx account main reauth status --flow <id> [--json]
 ocx account main reauth cancel --flow <id> [--json]
@@ -485,7 +551,7 @@ native-main 트래픽이나 저널 복구를 허용하기 전에 수명 주기 �
 | --- | --- | --- |
 | `list` (기본값) | `--provider <name>`, `--json` | 로컬에 저장된 모델과 라우터가 아는 모델을 나열합니다. |
 | `live` | `--provider <name>`, `--json` | 런타임에 발견된 모델을 포함해 실행 중인 카탈로그를 읽습니다. 행에는 `native`/`routed`, `custom`, `enabled`/`disabled` 표시가 붙습니다. |
-| `add <provider> <modelId>` | `--display-name <name>`, `--context-window <tokens>`, `--modalities <text,image,audio>`, `--live`, `--json` | 사용자 정의 모델을 로컬에 등록하거나 `--live`로 실행 중인 프록시에 등록합니다. |
+| `add <provider> <modelId>` | `--display-name <name>`, `--context-window <tokens>`, `--modalities <text,image,audio>`, `--reasoning-efforts <levels>`, `--default-reasoning-effort <level>`, `--live`, `--json` | 사용자 정의 모델을 로컬에 등록하거나 `--live`로 실행 중인 프록시에 등록합니다. |
 | `edit <custom-id>` | `--model-id <id>`, `--display-name <name\|->`, `--context-window <tokens\|0>`, `--modalities <text,image,audio\|->`, `--json` | 사용자 지정 모델을 수정합니다. `-`는 필드를 지우고, `0`은 컨텍스트 창을 지웁니다. |
 | `remove <custom-id\|provider/modelId>` | `--yes`, `--live`, `--json` | 사용자 정의 모델을 삭제합니다. `--live` 또는 `--json`이면 `--yes`가 필요합니다. |
 | `list-custom` | `--json` | 다른 하위 명령이 사용하는 `custom-id`와 함께 모든 사용자 지정 모델을 보여줍니다. |
@@ -516,6 +582,11 @@ ocx models remove deepseek/deepseek-v4 --yes
 
 `ocx account history openai <pool-account-id> [--limit 1-200] [--json]`은 제공자에게 요청하지 않고 저장된 관측을 읽습니다. 관측 시각, WHAM·응답 헤더 출처, 한도 종류와 사용률을 구분해 표시합니다. 계정마다 최대 200개를 30일간 보관하며 전체 저장량에도 제한이 있습니다.
 
+`ocx account history openai --pool-windows [--json]`은 `GET /api/codex-auth/quota/pool-windows`를 사용하는 읽기 전용 풀 전체 진단입니다. 현재 자격 증명 세대의 신선한(최대 30분) 공유 5시간 창이 정확히 18,000초이고 주간 여유가 알려진 선택 가능 계정만 포함합니다. 오래됨, 누락, 주간 차단, 주간 미확인, 지원되지 않거나 모호함, 제외된 행을 따로 표시합니다. 비교 가능한 계정의 경우 암시적 창 시작 시각(리셋에서 5시간을 뺀 값)과 순환 단계 간격을 보여 주고, 두 개 이상이면 별도로 가상의 목표 간격 `300 / N`분을 표시합니다. 제공자 활성화 의미는 미검증으로 취급하며 활성화 시각을 제안하지 않고, 갱신·워밍업·예약·실행·쿼터 소비를 하지 않습니다. 읽는 중 계정 구성이나 자격 증명 세대가 바뀌면 서로 다른 세대의 근거를 합치지 않도록 안전하게 거부합니다.
+
 일반 토큰 갱신은 기록을 유지합니다. 재로그인·삭제·계정 교체는 이전 기록과 분리합니다. 네이티브 메인 계정과 로그인 저장 전 조회는 포함하지 않습니다. 기록이 없다는 것은 관측 부족이며 사용량 0을 뜻하지 않습니다. 이 명령은 쿼터를 소비하지 않습니다. 관측을 바탕으로 한 용량 추정에는 아래 한계가 적용됩니다.
 
 같은 초기화 구간의 관측과 계정별 사용 기록이 있으면 보고된 토큰 기준 용량 추정도 표시합니다. 표본 수와 낮은 신뢰도를 함께 표시하며, 쿼터 반올림·외부 사용량·로그 라벨 유지 여부 때문에 제공자의 실제 토큰 한도와 다를 수 있습니다. 기록이 없거나 잘렸으면 근거 부족으로 표시합니다. `--limit`은 표시할 기록 수만 제한하며 추정 입력은 전체 보관 범위입니다.
+
+
+메인 계정 보호의 단기·장기 창 기준은 각각 기본 98%이며 80~100의 정수이고 `short <= long`이어야 합니다. 각 창은 독립적으로 차단합니다. 알려진 리셋 시각이 지나면 해당 창의 차단이 풀리고 새 사용량 조회를 요청하며, 리셋 시각을 모르면 새 근거가 나올 때까지 기존 차단이 유지됩니다. `__main__`의 `use-remaining`과 한도 이후 사용이 허용된 실제 사용 가능 크레딧은 차단을 우회합니다. 메인 카드에서 창별로 ‘이 창에서 100%까지 사용’을 임시로 허용하거나 `PUT /api/settings`의 `codexMainAccountHardLockUnlock` / `codexMainAccountHardLockResume`, 또는 `ocx system settings --main-account-hard-lock-unlock short` / `--main-account-hard-lock-resume short`를 사용합니다. 값은 `short`, `long`, `both`이며 단독으로 보내야 합니다. 기준은 카드 편집기 또는 `--main-account-hard-lock-short N`, `--main-account-hard-lock-long N`으로 바꿉니다. 임시 해제는 해당 창 리셋, 메인 로그인 변경, 다른 리셋 관측 또는 OpenCodex 재시작 때 끝나며, 리셋을 모르면 최대 한 창 길이입니다. 100%에서는 Codex Desktop이 모든 모델의 전송 버튼을 비활성화합니다. 잘못된 설정은 시작 진단과 `mainAccountHardLock.configIssues`에 표시됩니다.

@@ -3,6 +3,8 @@ import { replaceSseDataPayload, splitSseBlock, sseDataPayload, type SseBlockRewr
 const GROK_CONTROL_FRAME_TYPES: Record<string, true> = {
   "codex.rate_limits": true,
   "codex.response.metadata": true,
+  "response.metadata": true,
+  keepalive: true,
 };
 
 const GROK_RESPONSE_INTEGER_TIMESTAMP_FIELDS = ["created_at", "completed_at"] as const;
@@ -132,13 +134,6 @@ function rewriteIntegralTimestamp(payload: string, field: string, value: number,
   }
 }
 
-/**
- * Hide Codex-only control frames from Grok's strict Responses decoder.
- *
- * The inspection branch still sees these frames before this client-facing
- * rewrite, so quota accounting and response metadata remain available to the
- * proxy while Grok receives only its declared Responses event variants.
- */
 export function createGrokResponsesControlFrameBlockRewrite(): SseBlockRewrite {
   return (block) => {
     let eventName = "";
@@ -169,7 +164,6 @@ export function createGrokResponsesControlFrameBlockRewrite(): SseBlockRewrite {
   };
 }
 
-/** Normalize safe integer response timestamps for Grok's strict Responses decoder. */
 export function createGrokResponsesTimestampBlockRewrite(): SseBlockRewrite {
   return (block) => {
     const payload = sseDataPayload(block);

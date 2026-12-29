@@ -119,9 +119,10 @@ for (const evidence of ["marker", "settings"]) {
     const settings=existsSync(settingsPath)?readFileSync(settingsPath,'utf8'):null;
     expect((await reconcile()).outcome).toBe('current');
     expect((await reconcile(true,{overwriteConflict:true,overwriteClient:'claude-desktop'})).outcome).toBe('current');
+    // An inherited Home off owns nothing in first-party mode: it is satisfied without touching it.
     const off=await reconcile(false);
-    expect(off.outcome).toBe('conflict');
-    expect(off.message).toContain('ocx claude desktop apply --gateway');
+    expect(off.outcome).toBe('current');
+    expect(off.message).toContain('first-party');
     expect(readFileSync(join(library,'_meta.json'),'utf8')).toBe(before);
     if(settings!==null)expect(readFileSync(settingsPath,'utf8')).toBe(settings);
     expect(existsSync(join(getConfigDir(),'desktop-remote','state.json'))).toBe(false);
@@ -267,4 +268,67 @@ test("Home stale gateway apply rechecks first-party mode at write admission", ()
   expect(switched).toBe(true);expect(row.outcome).toBe('current');
   expect(loadConfig().claudeCode.desktopMode).toBe('first-party');
   expect(selected()?.value.inferenceProvider).not.toBe('gateway');
+`), SPAWN_BUDGET_MS);
+
+test.each(['default', 'builtin'])('connected Child preserves first-party Desktop on inherited %s off', source => scenario(`
+  connect();
+  const c=loadConfig(); delete c.clientIntegrations;
+  c.claudeCode={...c.claudeCode,desktopMode:'first-party'};saveConfig(c);
+  const configBefore=readFileSync(join(getConfigDir(),'config.json'),'utf8');
+  const desktopBefore=readFileSync(join(library,'_meta.json'),'utf8');
+  const doc=document(false);doc.sources['claude-desktop']='${source}';
+  const receipt=await materializeLocalRouteIntent(loadConfig(),doc,models,
+    {onlyClients:['claude-desktop'],lifecycleLockDeps:lockDeps});
+  const result=receipt.outcomes.find(row=>row.client==='claude-desktop');
+  expect(result.outcome).toBe('current');
+  expect(result.message).toContain('first-party');
+  expect(readFileSync(join(getConfigDir(),'config.json'),'utf8')).toBe(configBefore);
+  expect(readFileSync(join(library,'_meta.json'),'utf8')).toBe(desktopBefore);
+`), SPAWN_BUDGET_MS);
+
+test('connected Child keeps the first-party conflict for a device-specific Desktop off', () => scenario(`
+  connect();
+  const c=loadConfig(); delete c.clientIntegrations;
+  c.claudeCode={...c.claudeCode,desktopMode:'first-party'};saveConfig(c);
+  const doc=document(false);doc.sources['claude-desktop']='device';
+  const receipt=await materializeLocalRouteIntent(loadConfig(),doc,models,
+    {onlyClients:['claude-desktop'],lifecycleLockDeps:lockDeps});
+  const off=receipt.outcomes.find(row=>row.client==='claude-desktop');
+  expect(off.outcome).toBe('conflict');
+  expect(off.message).toContain('ocx claude desktop apply --gateway');
+  expect(loadConfig().claudeCode.desktopMode).toBe('first-party');
+`), SPAWN_BUDGET_MS);
+
+test("client-writers turned on during a route sync: Desktop stays unwritten and the receipt says why", () => scenario(`
+  const {readRouteIntentReceiptStrict}=await import('./src/integrations/route-intent-state');
+  const {desktopApplyStoppedMessage}=await import('./src/features/kill-switches');
+  const {claudeDesktopIntegrationEnabledNow,setIntegrationEnabled}=await import('./src/codex/desired-state');
+  const switches=join(getConfigDir(),'feature-safety.json');
+  const turnOff=()=>writeFileSync(switches,JSON.stringify({version:1,disabled:['client-writers']}));
+  const before=readdirSync(library);
+  const check=row=>{
+    expect(row).toMatchObject({outcome:'failed',message:desktopApplyStoppedMessage()});
+    expect(row.message).toContain('ocx safety enable client-writers');
+    expect(readRouteIntentReceiptStrict().outcomes.find(saved=>saved.client==='claude-desktop').message).toBe(row.message);
+    expect(readdirSync(library)).toEqual(before);
+  };
+  connect();
+  const generate=desktop.generateDesktop3pModels;
+  const linked=spyOn(desktop,'generateDesktop3pModels').mockImplementation((...args)=>{turnOff();return generate(...args);});
+  check(await reconcile());
+  expect(linked).toHaveBeenCalled();linked.mockRestore();
+  writeFileSync(switches,JSON.stringify({version:1,disabled:[]}));
+  const c=loadConfig();delete c.client;c.runtimeRole='standalone';saveConfig(c);
+  // Another process also turns the integration off, so the message must not claim that it is on.
+  const write=desktop.writeDesktop3pConfig;
+  const late=spyOn(desktop,'writeDesktop3pConfig').mockImplementation((...args)=>{
+    turnOff();expect(setIntegrationEnabled('claude-desktop',false).ok).toBe(true);return write(...args);});
+  const row=await reconcile();
+  expect(late).toHaveBeenCalled();late.mockRestore();
+  check(row);
+  expect(claudeDesktopIntegrationEnabledNow()).toBe(false);
+  expect(row.message).not.toMatch(/enabled|stays/);
+  process.env.OCX_DISABLE_FEATURES='client-writers';
+  expect(desktopApplyStoppedMessage()).toContain('OCX_DISABLE_FEATURES');
+  expect(desktopApplyStoppedMessage().length).toBeLessThanOrEqual(256);
 `), SPAWN_BUDGET_MS);

@@ -183,6 +183,35 @@ test("a throwing mutation releases the lock and leaves writers available", () =>
   expect(loadConfig().port).toBe(50500);
 });
 
+test("an in-flight cross-process read does not turn a won mutation into a failed commit", async () => {
+  const databasePath = join(testRoot, "config-mutation.sqlite");
+  const readyPath = join(testRoot, "reader-holds-shared");
+  const readerSource = `
+    import { Database } from "bun:sqlite";
+    import { writeFileSync } from "node:fs";
+    const db = new Database(${JSON.stringify(databasePath)});
+    db.exec("PRAGMA busy_timeout = 0; BEGIN");
+    db.query("SELECT count(*) FROM sqlite_master").get();
+    writeFileSync(${JSON.stringify(readyPath)}, "shared");
+    Bun.sleepSync(250);
+    db.exec("COMMIT");
+    db.close();
+  `;
+  let reader: ReturnType<typeof Bun.spawn> | undefined;
+  const result = withConfigMutationLockSync(() => {
+    reader = Bun.spawn([process.execPath, "-e", readerSource], { stdin: "ignore", stdout: "pipe", stderr: "pipe" });
+    const deadline = performance.now() + watchdogMs(5_000);
+    while (!existsSync(readyPath)) {
+      if (performance.now() > deadline || reader.exitCode !== null) throw new Error("reader never held its SHARED lock");
+      Bun.sleepSync(5);
+    }
+    return "applied";
+  });
+  expect(result).toBe("applied");
+  expect(await waitForOwnedChild(reader!)).toBe(0);
+  expect(readConfigGeneration()).toEqual({ kind: "ready", generation: { value: 0 } });
+});
+
 const initTemps = () => readdirSync(testRoot).filter(name => name.includes(".ocx.") && name.endsWith(".tmp"));
 
 test("initial publication rejects a missing default provider before writing candidate bytes", () => {
@@ -483,21 +512,26 @@ test("management API maps config mutation lock contention to retryable 503", asy
       throw new Error(`${(error as Error).message}\nchild stderr: ${stderr}`);
     }
     const { handleManagementAPI } = await import("../../src/server/management-api");
-    const url = new URL("http://localhost/api/codex-auth/auto-switch");
-    const response = await handleManagementAPI(
-      new ManagementRequest(url, {
-        method: "PUT",
-        headers: managementHeaders({ "content-type": "application/json" }),
-        body: JSON.stringify({ threshold: 50 }),
-      }),
-      url,
-      config(),
-    );
-    expect(response?.status).toBe(503);
-    expect(await response!.json()).toMatchObject({
-      error: "Configuration is busy; retry shortly",
-      code: "CONFIG_MUTATION_LOCK_UNAVAILABLE",
-    });
+    for (const [path, body] of [
+      ["/api/codex-auth/auto-switch", { threshold: 50 }],
+      ["/api/pool/settings", { provider: "openai", upstreamFailoverThreshold: 5 }],
+    ] as const) {
+      const url = new URL(path, "http://localhost");
+      const response = await handleManagementAPI(
+        new ManagementRequest(url, {
+          method: "PUT",
+          headers: managementHeaders({ "content-type": "application/json" }),
+          body: JSON.stringify(body),
+        }),
+        url,
+        config(),
+      );
+      expect(response?.status).toBe(503);
+      expect(await response!.json()).toMatchObject({
+        error: "Configuration is busy; retry shortly",
+        code: "CONFIG_MUTATION_LOCK_UNAVAILABLE",
+      });
+    }
   } finally {
     writeFileSync(releasePath, "release");
     // The readiness-failure path already killed the child; expecting exit 0 here

@@ -29,10 +29,10 @@ const ALLOWED_FORWARDED_CLIENT_HEADERS = new Set([
   // Preserve caller-supplied identifiers only when the provider explicitly opts in.
   // Do not admit arbitrary x-codex-* fields or authentication evidence.
   "x-codex-window-id", "x-codex-installation-id",
+  "session-id", "session_id", "thread-id",
 ]);
 const MAX_FORWARDED_CLIENT_HEADERS = 64;
 
-/** Normalize one opt-in caller header while refusing credential and transport-owned fields. */
 export function normalizeForwardedClientHeaderName(value: unknown): string | null {
   if (typeof value !== "string") return null;
   const name = value.trim().toLowerCase();
@@ -40,7 +40,6 @@ export function normalizeForwardedClientHeaderName(value: unknown): string | nul
   return name;
 }
 
-/** Validate provider.forwardClientHeaders without ever admitting credential-bearing headers. */
 export function providerForwardClientHeadersConfigError(value: unknown): string | null {
   if (value === undefined) return null;
   if (!Array.isArray(value)) return "forwardClientHeaders must be an array of header names";

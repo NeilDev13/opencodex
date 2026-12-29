@@ -6,7 +6,7 @@ import * as desktopSupervision from "../../src/service/desktop-supervision.mjs";
 import * as cliHelp from "../../src/cli/help";
 import { getDefaultConfig } from "../../src/config";
 import { spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { homedir, tmpdir } from "node:os";
 import {
@@ -26,9 +26,9 @@ import {
   probeWham,
   proxyDownRestartHint,
   resolveCodexHomeDir,
-  runDoctor,
   type ServiceMemoryData,
 } from "../../src/cli/doctor";
+import { runDoctor } from "../../src/cli/doctor-command";
 import { collectOrcaCodexHomeDiagnostic } from "../../src/codex/home";
 import { NativeProfileError } from "../../src/codex/native-profile-types";
 import {
@@ -89,6 +89,38 @@ describe("doctor", () => {
     else process.env.OPENCODEX_ADMIN_AUTH_TOKEN = prevAdminToken;
     if (existsSync(TEST_DIR)) removeTreeWithRetry(TEST_DIR);
   });
+
+  test("offline doctor explains a hashless routed journal without exposing or changing either state", async () => {
+    const configPath = join(TEST_CODEX_HOME, "config.toml");
+    const journalPath = join(TEST_CODEX_HOME, "opencodex-journal.json");
+    const original = "# private original comment\n";
+    const current = '# Auto-injected by opencodex\nopenai_base_url = "http://127.0.0.1:10100/v1"\n# private later edit\n';
+    const journal = JSON.stringify({ version: 1, originalConfig: Buffer.from(original).toString("base64"),
+      originalProfile: null, pid: 99, owner: { kind: "process", pid: 99 } });
+    writeFileSync(configPath, current);
+    writeFileSync(journalPath, journal);
+    const lines: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((...args) => { lines.push(args.join(" ")); });
+    const fetch = spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 503 }));
+    const live = spyOn(proxyLiveness, "findLiveProxy").mockResolvedValue(null);
+    const previousExitCode = process.exitCode;
+    try {
+      await runDoctor([]);
+      const output = lines.join("\n");
+      expect(output).toContain("config.toml: differs from original. Injected state not recorded.");
+      expect(output).toContain("opencodex.config.toml: absent in both states. Injected state not recorded.");
+      expect(output).not.toContain("private original comment");
+      expect(output).not.toContain("private later edit");
+      expect(readFileSync(configPath, "utf8")).toBe(current);
+      expect(readFileSync(journalPath, "utf8")).toBe(journal);
+      expect(existsSync(join(TEST_CODEX_HOME, "opencodex.config.toml"))).toBe(false);
+    } finally {
+      process.exitCode = previousExitCode;
+      live.mockRestore();
+      fetch.mockRestore();
+      log.mockRestore();
+    }
+  }, STORE_BUDGET_MS);
 
   test("path report flips auth.json/config.json from absent to present", () => {
     let rows = collectPaths();
@@ -472,8 +504,6 @@ describe("live native-main admission in doctor", () => {
   });
 
   test("reports an error status as unavailable, including an older proxy without the route", async () => {
-    // The admission route always answers 200 from the gate snapshot. Any other status, such
-    // as 404 from a proxy that predates the route, is not a verdict about admission.
     const target = { hostname: "127.0.0.1", port: 10100, pid: 4242, source: "runtime" } as const;
     const secret = "A".repeat(43);
     const nonce = "B".repeat(43);
@@ -780,10 +810,8 @@ describe("service memory section (#314 WP4)", () => {
   });
 
   test("guidance gating: win32 + auto-known-bad prints version-claiming guidance", () => {
-    // A bundled runtime is the case where "set OPENCODEX_BUN_PATH" is still the right advice.
     const lines = formatServiceMemoryLines({ status: "ok", data: { ...baseData, bunRuntimeSource: "bundled" } });
     expect(lines.some(l => l.includes("OPENCODEX_BUN_PATH"))).toBe(true);
-    // Version-claiming, never binary-claiming.
     expect(lines.join("\n")).not.toContain("bundled binary");
   });
 
@@ -795,7 +823,6 @@ describe("service memory section (#314 WP4)", () => {
     const text = lines.join("\n");
     expect(text).toContain("OPENCODEX_BUN_PATH is already active");
     expect(text).not.toContain("set OPENCODEX_BUN_PATH to a runtime you trust");
-    // The affected-version warning itself must survive; only the remedy changes.
     expect(text).toContain("affected by the upstream Bun memory issue");
   });
 
@@ -881,7 +908,6 @@ describe("service memory section (#314 WP4)", () => {
     // still goes to the canonical endpoint. Describing that route is correct, and a lookalike
     // host never becomes the destination.
     expect(chatgptPublicEndpointHint({ openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com.example/v1" } })).not.toBeNull();
-    // Trailing slashes still normalize to the canonical URL.
     expect(chatgptPublicEndpointHint({ openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex/" } })).not.toBeNull();
     // A disabled row never routes, so it is not the route in use.
     expect(chatgptPublicEndpointHint({ openai: { adapter: "openai-responses", authMode: "forward", baseUrl: "https://chatgpt.com/backend-api/codex", disabled: true } })).toBeNull();
@@ -994,10 +1020,6 @@ describe("doctor abandoned response-state temps", () => {
   });
 
   test("a partial reclaim tells the operator to run again instead of silently stopping", () => {
-    // The shape here is one the scanner can actually produce. It cannot produce
-    // eligible > removed + failed outside a dry run: an entry is counted eligible and then
-    // unlinked or failed on the same iteration, so those are always equal, and the earlier
-    // version of this warning keyed on a comparison between them and therefore never fired.
     const lines = formatResponseTempLines(
       result({ eligible: 512, removed: 512, bytesRemoved: 512 * 24 * 1024 * 1024, truncated: true }),
       true,
@@ -1206,7 +1228,6 @@ describe("doctor version skew projection", () => {
       const output = logged.join("\n");
       expect(output).toContain("[WARN] unable to scan $CODEX_HOME/agents/*.toml:");
       expect(output).not.toContain("no per-role model_fallback fields");
-      // The dependent derived-role scan shares the listing; a missing guard would warn twice.
       expect(output.match(/\[WARN\] unable to scan \$CODEX_HOME\/agents\/\*\.toml:/g) ?? []).toHaveLength(1);
     } finally {
       for (const cleanup of restore.reverse()) cleanup();
@@ -1221,8 +1242,6 @@ describe("doctor version skew projection", () => {
 });
 
 describe("doctor reclaim wiring (end to end)", () => {
-  // The formatter tests above cannot observe deletion. This covers the call site itself:
-  // inverting the report/reclaim ternary in runDoctor must fail a test.
   let tempHome: string;
   let previousHome: string | undefined;
   let logged: string[];
@@ -1279,12 +1298,6 @@ describe("doctor reclaim wiring (end to end)", () => {
   });
 });
 
-/**
- * The wiring test, and the reason a helper-only assertion was rejected during plan
- * review: `proxyDownRestartHint` can accept `staleProcessState` and stay green while
- * `runDoctor` never passes it, leaving real `ocx doctor` output unchanged. This drives
- * the actual command against a home holding a dead owner record.
- */
 describe("doctor reports an unclean prior proxy exit", () => {
   let tempHome: string;
   let previousHome: string | undefined;
@@ -1393,7 +1406,6 @@ describe("doctor Codex default model exposure (#4646)", () => {
     });
 
     expect(result.status).toBe("exposed");
-    // Trimmed: a pin written with surrounding whitespace is the same pin.
     expect(result.model).toBe("gpt-5.6-sol");
     expect(result.source).toBe("proxy");
   });

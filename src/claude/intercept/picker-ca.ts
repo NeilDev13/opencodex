@@ -1,4 +1,5 @@
 import { createHash, randomUUID, X509Certificate } from "node:crypto";
+import { holderPidMayBeAlive } from "../../lib/process-holder.mjs";
 import {
   chmodSync, closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
   readSync, renameSync, rmSync, statSync, writeFileSync, type BigIntStats,
@@ -262,13 +263,8 @@ function processStartEpochMs(pid: number): number | null {
 function processAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   if (pid === process.pid) return true;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    // EPERM means the process exists but is not signallable by us; ESRCH means it is gone.
-    return error !== null && typeof error === "object" && (error as { code?: unknown }).code === "EPERM";
-  }
+  // Only ESRCH means gone: EPERM is a process this user cannot signal, any other failure is unknown.
+  return holderPidMayBeAlive(pid);
 }
 
 /**
@@ -483,7 +479,6 @@ function samePendingUntrust(current: PendingPickerCaUntrust | null, pending: Pen
     && current.sha256 === pending.sha256 && sameLinuxPickerTrustStore(current.linuxStore, pending.linuxStore);
 }
 
-/** Record the verified NSS store before mutating it, conditional on the journal we read. */
 export function bindPendingPickerCaLinuxStore(
   configDir: string,
   pending: PendingPickerCaUntrust,
@@ -495,7 +490,6 @@ export function bindPendingPickerCaLinuxStore(
       throw new Error("picker_ca_pending_untrust_changed");
     }
   };
-  // The lock setup hardens the state directory. Validate ownership and mode before it runs.
   checkPending();
   return lockedPickerCa(configDir, () => {
     checkPending();

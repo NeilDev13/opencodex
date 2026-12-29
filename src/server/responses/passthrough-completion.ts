@@ -3,6 +3,8 @@ import { formatErrorResponse } from "../../bridge";
 import type { MainQuotaDispatch } from "../../codex/main-account-cache";
 import { isLocalUpstream } from "../../lib/local-upstream";
 import { guardResponseBodyInactivity, markResponseBodyInactivityGuarded } from "../../lib/response-body-inactivity";
+import { carryObservedReplayRefusal, isReplayRefusalProjection, isReplayRefusalResponse, retainReplayRefusal } from "../../lib/upstream-retry";
+import { isXaiPrivacyModeRefusal } from "../../providers/xai-privacy-mode";
 import { explicitStallTimeoutMs, resolveStallTimeoutMs } from "../../stall-timeout";
 import type { OcxConfig } from "../../types";
 import { recordKeyWireAttemptUsage, usageFromResponsesPayload, type RequestLogContext } from "../request-log";
@@ -20,24 +22,11 @@ const guardedResetResponses = new WeakMap<Response, number>();
 // A canonical JSON turn's published head, mapped to the wall-clock time its selection began (#8343).
 const bufferedSelectionStarts = new WeakMap<Response, number>();
 
-/**
- * When reset selection began holding this canonical JSON turn's head, if it ran. The collector's
- * whole-turn deadline starts there, so the time selection held the head counts against it.
- */
 export function bufferedResetSelectionStartedAt(response: Response): number | undefined {
   return bufferedSelectionStarts.get(response);
 }
 
-/**
- * How long a direct stream's head may wait on the original's own inspection.
- *
- * Returning the response is the latest point this code can still choose a head, but it does not
- * send one: Bun's server writes the head together with the first body bytes, so a window commit
- * also gives the client a comment at once. A healthy slow upstream and a dying one look the same
- * until the source fails, so a direct client gets the original head promptly instead of after a
- * heartbeat interval. A failure observed inside this window may still publish the replacement's
- * own head, as a pre-header reset does.
- */
+/** How long a direct stream's head may wait on the original's own inspection. */
 export const DIRECT_RESET_INSPECTION_WINDOW_MS = 200;
 
 /** Who consumes the selected head: the client directly, the canonical JSON collector, or a combo parent. */
@@ -49,20 +38,7 @@ export function isResetReplacementStream(candidate: Response, upstreamRequestsSt
   return type.includes("text/event-stream") || (!type && upstreamRequestsStream);
 }
 
-/**
- * Select the native response a reset preflight publishes.
- *
- * A direct stream's head waits on the original's inspection for at most
- * `DIRECT_RESET_INSPECTION_WINDOW_MS`. The canonical JSON collector and a combo parent publish no
- * head before their own inspection ends, so their selection may wait one heartbeat interval. No
- * selection waits longer than the stall budget; see `selectProtocolSafeResetResponse`. A consumer that measures silence on the bytes it
- * receives cannot tell a held prelude, its later replay or a generated comment from an upstream
- * read, and it starts after selection already waited. Both bodies are guarded before preflight, so each physical
- * attempt's stall budget runs on its own upstream reads from its own head. The guard's failure is
- * a timeout, which the reset gate never treats as replayable. The published head carries the main
- * quota proof of the physical attempt that produced it, because the replacement send renews the
- * context's proof.
- */
+/** No selection waits longer than the stall budget; see `selectProtocolSafeResetResponse`. */
 export function selectPassthroughResetResponse(
   response: Response,
   admission: Pick<ResponsesAdmissionState, "authCtx">,
@@ -74,6 +50,7 @@ export function selectPassthroughResetResponse(
     signal: AbortSignal;
     allowMissingContentType: boolean;
     delivery: ResetSelectionDelivery;
+    grokOAuthLogCtx?: Pick<RequestLogContext, "causeHint">;
   },
 ): Promise<Response> {
   const openGateway = options.request.url === "https://apis.opengateway.ai/v1/responses"
@@ -81,8 +58,13 @@ export function selectPassthroughResetResponse(
   const stallMs = resolveStallTimeoutMs(options.config.stallTimeoutSec, { localUpstream: isLocalUpstream(options.request.url) });
   // The same budget, but reported as a stall only when the operator set it explicitly (#8206).
   const explicitBudget = explicitStallTimeoutMs(options.config.stallTimeoutSec) > 0;
-  const protect = (source: Response): Response =>
-    carryResponseToolOwnership(source, guardResponseBodyInactivity(source, options.signal, stallMs, { explicitBudget }).response);
+  const protect = (source: Response): Response => {
+    const guarded = guardResponseBodyInactivity(source, options.signal, stallMs, { explicitBudget }).response;
+    // This response still belongs to the exchange and carries its raw quota headers.
+    carryObservedReplayRefusal(source, guarded);
+    if (isReplayRefusalResponse(source)) retainReplayRefusal(guarded);
+    return carryResponseToolOwnership(source, guarded);
+  };
   const quotaOwner = (): MainQuotaDispatch | undefined =>
     admission.authCtx.kind === "main" ? admission.authCtx.mainQuotaDispatch : undefined;
   const originalOwner = quotaOwner();
@@ -94,9 +76,12 @@ export function selectPassthroughResetResponse(
     const replacement = await recover(error, stage, signal, accepts);
     if (!replacement) return null;
     replacementOwner = quotaOwner();
+    // Owned projections already hold their complete body and keep their identity for delivery.
+    if (isXaiPrivacyModeRefusal(replacement) || isReplayRefusalProjection(replacement)) return replacement;
     return protect(replacement);
   }, {
     allowMissingContentType: options.allowMissingContentType,
+    grokOAuthLogCtx: options.grokOAuthLogCtx,
     // The collector's silence clock sees only delivered bytes; a combo parent holds the head itself.
     keepalive: options.delivery === "buffered-json" ? "upstream-activity" : options.delivery === "combo-child" ? "none" : "periodic",
     inspectionWindowMs: options.delivery === "direct-stream" ? DIRECT_RESET_INSPECTION_WINDOW_MS : undefined,

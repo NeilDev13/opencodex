@@ -92,7 +92,6 @@ describe("spend ledger file journal", () => {
 
   test("a genuinely absent entry still reads as empty", () => {
     ownedHome("ocx-spend-journal-absent-");
-    // The ENOENT control for the case above: absent is still absent, and only absent is.
     expect(createOwnedFileSpendJournal(mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME)).read()).toEqual([]);
   });
 
@@ -120,7 +119,6 @@ describe("spend ledger file journal", () => {
       setSpendJournalFaultForTests(undefined);
     }
 
-    // Refused, not reset: no truncation, no new entries, and the salt is still mintable.
     expect(readFileSync(journalPath, "utf8")).toBe(original);
     expect(readdirSync(dir).sort()).toEqual(before);
     expect(loadOrCreateSpendLedgerSalt(mintSpendLedgerStorage(SPEND_LEDGER_SALT_FILENAME))).toMatch(/^[0-9a-f]{32,}$/);
@@ -146,6 +144,24 @@ describe("spend ledger file journal", () => {
     expect(modeOf(path)).toBe(0o600);
   });
 
+  test("reopening after compaction and append preserves the two UTF-8 records in order", () => {
+    const dir = ownedHome("ocx-spend-compact-reopen-");
+    const storage = mintSpendLedgerStorage(SPEND_LEDGER_JOURNAL_FILENAME);
+    const journal = createOwnedFileSpendJournal(storage);
+    journal.append(line("old-record"));
+
+    const first = line("checkpoint-摘要");
+    const second = line("next-记录");
+    expect(journal.rewrite).toBeDefined();
+    journal.rewrite?.call(journal, [first]);
+    const reopened = createOwnedFileSpendJournal(storage);
+    expect(reopened.read()).toEqual([first]);
+    reopened.append(second);
+
+    expect(createOwnedFileSpendJournal(storage).read()).toEqual([first, second]);
+    expect(readFileSync(join(dir, SPEND_LEDGER_JOURNAL_FILENAME), "utf8")).toBe(first + "\n" + second + "\n");
+  });
+
   test("compaction replaces the journal atomically and leaves no temp behind", () => {
     const dir = ownedHome("ocx-spend-compact-");
     const path = join(dir, SPEND_LEDGER_JOURNAL_FILENAME);
@@ -167,13 +183,6 @@ describe("spend ledger file journal", () => {
     if (posixModes) expect(modeOf(path)).toBe(0o600);
   });
 
-  /**
-   * Compaction failure paths, driven through the journal's own fault seam.
-   *
-   * The temp name carries random bytes, so a failure that leaves it behind is not one stale file
-   * but one per attempt. Each case below drives the same compaction repeatedly and asserts the
-   * directory holds no compaction residue and the original journal is untouched.
-   */
   for (const step of ["validate", "harden", "rename"] as const) {
     test(`a compaction that fails at ${step} leaves no temp behind`, () => {
       const dir = ownedHome(`ocx-spend-compact-${step}-`);

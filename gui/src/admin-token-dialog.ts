@@ -1,23 +1,22 @@
-import { DICTS, getActiveLocale, type Locale } from "./i18n/shared";
+import { getActiveLocale, type Locale } from "./i18n/shared";
+import { getCatalogOrFallback, getLoadedCatalog, loadLocaleCatalog } from "./i18n/loader";
 
 const ADMIN_TOKEN_DIALOG_ID = "opencodex-admin-token-dialog";
 const ADMIN_TOKEN_USERNAME = "OpenCodex";
 const ADMIN_TOKEN_DOCS_URL = "https://opencodex.me/guides/web-dashboard/#finding-the-admin-token";
 
-export type AdminTokenValidation = "accepted" | "rejected" | "unavailable" | "remember-unsupported";
+type AdminTokenValidation = "accepted" | "rejected" | "unavailable" | "remember-unsupported";
 export type AdminTokenVerifier = (token: string, rememberDevice?: boolean) => Promise<AdminTokenValidation>;
 
-/**
- * Ask for the management credential with a real sign-in form so browsers and
- * password managers can offer save/autofill. OpenCodex itself still keeps the
- * submitted token in memory only; Remember requests an HttpOnly server session.
- */
+// Ask for the management credential with a real sign-in form so browsers and password managers can offer
+// save/autofill.
 export function promptForAdminToken(
   verifyToken: AdminTokenVerifier,
   locale: Locale = getActiveLocale(),
   rememberAllowed = true,
 ): Promise<string | null> {
-  const messages = DICTS[locale];
+  if (!getLoadedCatalog(locale)) void loadLocaleCatalog(locale).catch(() => {});
+  const messages = getCatalogOrFallback(locale);
   const titleText = messages["auth.adminTokenTitle"];
   let canRemember = rememberAllowed;
 
@@ -125,13 +124,6 @@ export function promptForAdminToken(
     form.append(heading, accountField, tokenField, validationError, actions);
     dialog.append(form);
 
-    /*
-     * #3483: the notice must carry no text while it is hidden.
-     *
-     * The element is mounted up front so `role="alert"` has a stable target, and the CSS
-     * now scopes `.notice`'s `display` to `:not([hidden])`. Clearing the text alongside the
-     * `hidden` flag keeps the two halves of "there is no error" from drifting apart.
-     */
     const setValidationError = (text: string | null): void => {
       validationError.textContent = text ?? "";
       validationError.hidden = text === null;

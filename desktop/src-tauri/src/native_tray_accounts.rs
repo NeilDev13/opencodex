@@ -157,6 +157,8 @@ pub fn provider(source: &Source, body: Option<&Value>, unavailable: bool) -> Val
     let mut row = json!({"id":source.name,"label":source.label,
         "unavailable":unavailable || malformed,"accounts":accounts,
         "switchable":source.switch.is_some()});
+    // Every provider shows what is left; windows still carry the consumed percentage.
+    row["quotaDisplay"] = json!("remaining");
     // Optional: older panels ignore unknown keys, and a provider without a mark simply has none.
     if let Some(icon) = crate::provider_icons::icon(&source.name) {
         row["iconSvg"] = json!(icon.svg);
@@ -198,7 +200,7 @@ fn parse_accounts(body: &Value, kind: Option<AccountSwitchKind>) -> Option<Vec<V
     }).collect()
 }
 
-/// Mirrors what the server itself refuses or drains, and nothing more. The 98% hard lock exists
+/// Mirrors what the server itself refuses or drains, and nothing more. The main-account hard lock exists
 /// only on the main Codex account and is reported by the roster's `mainAccountHardLock`; a paused
 /// account and a Codex account whose validation is pending (`health.reason`) are refused by the
 /// switch route with 409. Everything else stays switchable, exhausted or not.
@@ -386,6 +388,22 @@ mod tests {
         assert!(custom.get("iconSvg").is_none() && custom.get("iconPaint").is_none());
     }
     #[test]
+    fn every_provider_asks_the_panel_to_show_what_is_left() {
+        let rows = sources(&json!({"providers":{
+            "openai":{},"anthropic":{"authMode":"oauth"},"xai":{"hasApiKey":true}}}))
+        .unwrap();
+        let body = json!({"accounts":[{"id":"a","quota":{"weeklyPercent":90}}]});
+        let row = |name: &str| {
+            let source = rows.iter().find(|row| row.name == name).unwrap();
+            provider(source, Some(&body), false)
+        };
+        assert_eq!(row("openai")["quotaDisplay"], "remaining");
+        // The wire keeps the consumed share; only the panel's display changes.
+        assert_eq!(row("openai")["accounts"][0]["windows"][0]["percent"], 90.0);
+        assert_eq!(row("anthropic")["quotaDisplay"], "remaining");
+        assert_eq!(row("xai")["quotaDisplay"], "remaining");
+    }
+    #[test]
     fn rows_carry_the_raw_id_and_mirror_only_the_server_switch_rules() {
         let rows = parse_accounts(&json!({"activeAccountId":"pool-a","accounts":[
             {"id":"__main__","quota":{"weeklyPercent":98.5},
@@ -406,7 +424,7 @@ mod tests {
                 rows[i]["exhausted"].as_bool().unwrap(),
             )
         };
-        // Only the main account carries the 98% lock; the display id keeps its index suffix.
+        // Only the main account carries this lock; the display id keeps its index suffix.
         assert_eq!(rows[0]["id"], "__main__:0");
         assert_eq!(
             state(0),

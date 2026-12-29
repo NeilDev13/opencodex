@@ -1,5 +1,6 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterEach, describe, expect, spyOn, test } from "bun:test";
 import { handleResponses } from "../../src/server/responses/core";
+import * as adapterResolveModule from "../../src/server/adapter-resolve";
 import {
   inspectResponseLogJson, inspectResponseLogSsePayload, type RequestLogContext,
 } from "../../src/server/request-log";
@@ -60,7 +61,6 @@ describe("a passthrough openai-model header is kept only as a known model id", (
       body: JSON.stringify({ model: "fixture-openai/gpt-5.5", input: "hi", stream: false }),
     }), routedConfig("fixture-openai", "openai-responses", "gpt-5.5"), logCtx, {});
     const body = await response.text();
-    // Non-vacuous: the passthrough answered and its row context was filled in.
     expect(response.status).toBe(200);
     expect(logCtx.provider).toBe("fixture-openai");
     expect(response.headers.get("openai-model") ?? undefined).toBe(expected);
@@ -94,7 +94,6 @@ describe("a passthrough openai-model header is kept only as a known model id", (
       body: JSON.stringify({ model: "fixture-openai/gpt-5.5", input: "hi", stream }),
     }), routedConfig("fixture-openai", "openai-responses", "gpt-5.5"), logCtx, {});
     const text = await response.text();
-    // Non-vacuous: the response took this branch and kept its ordinary headers.
     expect(response.status).toBe(status);
     expect(response.headers.has(present)).toBe(true);
     expect(response.headers.has("openai-model")).toBe(false);
@@ -102,8 +101,6 @@ describe("a passthrough openai-model header is kept only as a known model id", (
     expect(JSON.stringify([...response.headers, text, logCtx.servedModel, logCtx.resolvedModel])).not.toContain(PROVIDER_KEY);
   });
 
-  // A provider-owned hint naming a model the user configured for this provider survives as the
-  // proxy's copy; an unconfigured or prefixless value is still dropped.
   test.each([
     ["a configured model", "configured-hint-model", "configured-hint-model"],
     ["an unconfigured model", "unconfigured-hint-model", undefined],
@@ -146,7 +143,6 @@ describe("a passthrough openai-model header is kept only as a known model id", (
       }) as unknown as typeof fetch;
       const config = routedConfig("fixture-openai", "openai-responses", "gpt-5.5");
       const discovered = await fetchProviderModels("fixture-openai", { ...config.providers["fixture-openai"]!, fetch: stubbedProviderFetch } as OcxProviderConfig);
-      // Non-vacuous: discovery really cached the key as a model of this provider.
       expect(discovered.map(model => model.id)).toContain(PROVIDER_KEY);
       expect((getStaleCached("fixture-openai") ?? []).map(model => model.id)).toContain(PROVIDER_KEY);
       const logCtx: RequestLogContext = { model: "", provider: "" };
@@ -182,7 +178,6 @@ describe("a passthrough openai-model header is kept only as a known model id", (
     // The ids a preset would persist after evaluating its rules against a discovered catalog.
     provider.selectedModels = materializeModelPreset("openrouter", ["openai/gpt-5.5", `openai/gpt-5.5-${PROVIDER_KEY}`, "unrelated/model"]);
     if (relayed) provider.models = ["openai/gpt-5.5", reported];
-    // Non-vacuous: the preset really persisted the upstream-shaped id as a selected model.
     expect(provider.selectedModels).toEqual(["openai/gpt-5.5", `openai/gpt-5.5-${PROVIDER_KEY}`]);
     const logCtx: RequestLogContext = { model: "", provider: "" };
     const response = await handleResponses(new Request("http://localhost/v1/responses", {
@@ -358,5 +353,108 @@ describe("Anthropic response model identity", () => {
     expect(result.upstreamModel).toBe("wire-model");
     expect((await result.response.json() as Record<string, unknown>).model).toBe("wire-model");
     expect(result.logCtx.resolvedModel).toBe("wire-model");
+  });
+});
+
+function anthropicWireResponse(reported: unknown, stream: boolean): Response {
+  const message = {
+    id: "msg_fixture", type: "message", role: "assistant", model: reported,
+    content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", stop_sequence: null,
+    usage: { input_tokens: 3, output_tokens: 2 },
+  };
+  if (!stream) return new Response(JSON.stringify(message), { status: 200, headers: { "content-type": "application/json" } });
+  const frames: Array<[string, unknown]> = [
+    ["message_start", { type: "message_start", message: { ...message, content: [], stop_reason: null, usage: { input_tokens: 3, output_tokens: 0 } } }],
+    ["content_block_start", { type: "content_block_start", index: 0, content_block: { type: "text", text: "" } }],
+    ["content_block_delta", { type: "content_block_delta", index: 0, delta: { type: "text_delta", text: "ok" } }],
+    ["content_block_stop", { type: "content_block_stop", index: 0 }],
+    ["message_delta", { type: "message_delta", delta: { stop_reason: "end_turn", stop_sequence: null }, usage: { output_tokens: 2 } }],
+    ["message_stop", { type: "message_stop" }],
+  ];
+  return new Response(frames.map(([event, data]) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`).join(""),
+    { status: 200, headers: { "content-type": "text/event-stream" } });
+}
+
+async function postAnthropicWire(args: { selector: string; reported: unknown; stream: boolean; providerName?: string }): Promise<{ logCtx: RequestLogContext; body: string }> {
+  const providerName = args.providerName ?? "fixture-anthropic";
+  // A test may post several times; release the previous lease before taking the next.
+  releaseSpendHome?.();
+  releaseSpendHome = acquireOwnedSpendHome();
+  globalThis.fetch = (async () => anthropicWireResponse(args.reported, args.stream)) as unknown as typeof fetch;
+  const logCtx = { model: "", provider: "" } as RequestLogContext;
+  const response = await handleResponses(new Request("http://localhost/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: args.selector, input: "ping", stream: args.stream }),
+  }), routedConfig(providerName, "anthropic", "claude-sonnet-5"), logCtx, {});
+  const body = await response.text();
+  expect(response.status).toBe(200);
+  expect(logCtx.provider).toBe(providerName);
+  return { logCtx, body };
+}
+
+describe("Anthropic adapter records the model the upstream reported", () => {
+  test.each([[false], [true]])("a reported wire model becomes the served model (stream=%p)", async stream => {
+    const { logCtx } = await postAnthropicWire({ selector: "fixture-anthropic/claude-sonnet-5", reported: "claude-sonnet-5", stream });
+    expect(logCtx.servedModel).toBe("claude-sonnet-5");
+    expect(modelIdentityLogFields(logCtx).servedModel).toBe("claude-sonnet-5");
+  });
+
+  test.each([[false], [true]])("the client selector echoed upstream is not a served model (stream=%p)", async stream => {
+    for (const echo of ["fixture-anthropic/claude-sonnet-5"]) {
+      const { logCtx } = await postAnthropicWire({ selector: "fixture-anthropic/claude-sonnet-5", reported: echo, stream });
+      expect(logCtx.servedModel).toBeUndefined();
+      expect(modelIdentityLogFields(logCtx).servedModel).toBeUndefined();
+    }
+  });
+
+  test.each([[false], [true]])("an unknown or credential-shaped reported model is dropped (stream=%p)", async stream => {
+    const key = "zq7Vb2LmN4pX9tR1sK8wD3fH6jY0cA5e";
+    for (const reported of ["unlisted-model-9", key, 42]) {
+      const { logCtx, body } = await postAnthropicWire({ selector: "fixture-anthropic/claude-sonnet-5", reported, stream });
+      expect(logCtx.servedModel).toBeUndefined();
+      expect(JSON.stringify([body, logCtx.servedModel, logCtx.resolvedModel])).not.toContain(key);
+    }
+  });
+
+  test.each([[false], [true]])("a reported model that differs from the route is kept as a mismatch (stream=%p)", async stream => {
+    // The bundled metadata catalog knows claude-opus-5-5 for `anthropic-key` (an alias of `anthropic`), so a different
+    // known id is a real observation: served differs from wire, which is the reroute signal.
+    const { logCtx } = await postAnthropicWire({ selector: "anthropic-key/claude-sonnet-5", reported: "claude-opus-5-5", stream, providerName: "anthropic-key" });
+    expect(logCtx.servedModel).toBe("claude-opus-5-5");
+    expect(logCtx.wireModel ?? logCtx.model).not.toBe("claude-opus-5-5");
+    expect(modelIdentityLogFields(logCtx).servedModel).toBe("claude-opus-5-5");
+  });
+
+  test("the client still receives its own selector, not the upstream model", async () => {
+    const { body } = await postAnthropicWire({ selector: "fixture-anthropic/claude-sonnet-5", reported: "claude-sonnet-5", stream: false });
+    expect((JSON.parse(body) as Record<string, unknown>).model).toBe("fixture-anthropic/claude-sonnet-5");
+  });
+});
+
+// A forwarded credential returns from the served-model wrap before any later parser wrapping runs.
+function forwardConfig(): OcxConfig {
+  const config = routedConfig("fixture-anthropic", "anthropic", "claude-sonnet-5");
+  config.providers["fixture-anthropic"]!.authMode = "forward";
+  return config;
+}
+
+describe("served-model parser wrapping tolerates adapters without parseStream", () => {
+  test("a pre-send build failure propagates unchanged", async () => {
+    releaseSpendHome?.();
+    releaseSpendHome = acquireOwnedSpendHome();
+    const adapterSpy = spyOn(adapterResolveModule, "resolveAdapter").mockReturnValue({
+      name: "openai-responses",
+      passthrough: true,
+      buildRequest: async () => { throw new Error("synthetic build failure"); },
+    } as unknown as ReturnType<typeof adapterResolveModule.resolveAdapter>);
+    try {
+      await expect(handleResponses(new Request("http://localhost/v1/responses", {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ model: "fixture-anthropic/claude-sonnet-5", input: "ping", stream: false }),
+      }), forwardConfig(), { model: "", provider: "" } as RequestLogContext, {}))
+        .rejects.toThrow("synthetic build failure");
+    } finally {
+      adapterSpy.mockRestore();
+    }
   });
 });

@@ -1,18 +1,23 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { canDisconnectClient, fileClientState } from "../../../../src/integrations/client-contract";
 import { useDataSurface } from "../../data-surface";
 import { DataSurfaceSkeleton } from "../../components/data-surface";
 import { navigateHash } from "../../hash-routing";
-import { useT } from "../../i18n/shared";
-import { Notice, Switch } from "../../ui";
+import { useI18n, useT } from "../../i18n/shared";
+import { Notice, Switch, type NoticeTone } from "../../ui";
 import ClientMark from "../../components/ClientMark";
-import { useHelpToggle } from "../../components/v2-connect/help-toggle";
+import { InlineEmptyState, RetryNotice } from "../../components/shared/FeedbackBanner";
+import { useHelpDisclosure } from "../../components/shared/use-help-disclosure";
 import { markFor } from "../../components/integration-marks";
 import IntegrationStateBadge from "./IntegrationStateBadge";
+import OrcaRoute from "./OrcaRoute";
 import ConsequenceDialog, { type ConsequenceCopy } from "./ConsequenceDialog";
 import RestoreDialog from "./RestoreDialog";
 import { RollbackHistory } from "./RollbackHistory";
 import ConnectionsPanel from "./ConnectionsPanel";
+import GatewayClientsOverview from "./GatewayClientsOverview";
 import { describeRefusal } from "./refusal-copy";
+import { recoveryText } from "./recovery-copy";
 import { previewRecoveryFor, type PreviewRecovery } from "./preview-recovery";
 import { loadCursorIntegrationStatus } from "./cursor-api";
 import {
@@ -32,7 +37,6 @@ import {
   loadIntegrationStates,
   previewIntegrationMutation,
   toggleIntegration,
-  canDisableKiloWithCandidateIssue,
   bindingFor,
   deleteJournalEntry,
   IntegrationApiError,
@@ -123,22 +127,18 @@ function labeledPlansFor(actions: readonly BulkDisableAction[]): LabeledIntegrat
 }
 
 function isApplied(status: IntegrationStatus): boolean {
-  return status.state === "current" || status.state === "stale" || canDisableKiloWithCandidateIssue(status);
+  const state = fileClientState(status);
+  if (state === "recovering") return false;
+  const safetyState = status.safetyState ?? status.state;
+  return state === "on" || state === "modified"
+    || safetyState === "current" || safetyState === "stale"
+    || canDisconnectClient(status);
 }
 
-/**
- * One card, whether or not its client has a switch.
- *
- * The whole card navigates, but it is NOT a button or an anchor: it already
- * holds two controls, and nesting them inside one is invalid and takes the
- * switch off the keyboard. Instead the title is the real control and a
- * pseudo-element stretches it over the card, with the two action controls
- * lifted above it in the stacking order. That gives one tab stop named after
- * the client, leaves the switch and the settings button clickable on their
- * own, and needs no `stopPropagation` guessing about which control the user
- * meant. The badge is deliberately NOT lifted — it is not interactive, and
- * lifting it would carve a dead zone into the middle of a clickable card.
- */
+function isRecovering(status: IntegrationStatus): boolean {
+  return fileClientState(status) === "recovering";
+}
+
 function OverviewCard({
   row,
   pending,
@@ -147,19 +147,23 @@ function OverviewCard({
   onToggle,
   onOverwrite,
   onChooseProfile,
+  onReapply,
 }: {
   row: OverviewRow;
   pending: boolean;
-  result: { tone: "ok" | "err"; text: string } | null;
-  onOpen: () => void;
+  result: { tone: NoticeTone; text: string } | null;
+  onOpen: (hash: string) => void;
   onToggle: (() => void) | null;
   /** Present only for a conflicted file client; null everywhere else. */
   onOverwrite: (() => void) | null;
   /** Aside only: one plan names one profile, so the aggregate card cannot replace. */
   onChooseProfile: (() => void) | null;
+  /** Present only for an applied client whose file drifted: the "Update needed" pill re-applies it. */
+  onReapply: ((fallbackFocus: () => HTMLElement | null) => void) | null;
 }) {
-  const t = useT();
-  const detail = row.detail ?? (row.detailKey ? t(row.detailKey, row.detailVars ?? undefined) : null);
+  const { t, locale } = useI18n();
+  const recovery = recoveryText(row, t, locale);
+  const detail = recovery ?? row.detail ?? (row.detailKey ? t(row.detailKey, row.detailVars ?? undefined) : null);
   const toggleBlocked = row.toggleBlocked !== null
     && (row.applied || row.toggleBlocked.reason === "orphaned_marker");
   const blockedText = toggleBlocked && row.toggleBlocked && (row.toggle === "claude" || row.toggle === "grok" || row.toggle === "codex")
@@ -172,12 +176,24 @@ function OverviewCard({
       }), undefined, row.togglePath ?? undefined)
     : null;
   const toggleOn = row.toggleOn ?? row.applied;
-  const removableKiloIssue = row.status !== null && canDisableKiloWithCandidateIssue(row.status);
+  const titleRef = useRef<HTMLButtonElement>(null);
+  const reapplyActivated = useRef(false);
+  const canReapplyNow = onReapply !== null;
+  useLayoutEffect(() => {
+    if (canReapplyNow || !reapplyActivated.current) return;
+    reapplyActivated.current = false;
+    const active = document.activeElement;
+    if (!active || active === document.body) titleRef.current?.focus();
+  }, [canReapplyNow]);
+  const activateReapply = onReapply
+    ? () => { reapplyActivated.current = true; onReapply(() => titleRef.current); }
+    : undefined;
+  const canDisconnect = row.status !== null && canDisconnectClient(row.status);
   // One of three readings a glance needs: connected, not yet, needs attention.
   const tone = !row.installed && row.state !== "unknown" ? "idle"
-    : row.state === "current" ? "on"
-    : row.state === "stale" || row.state === "conflict" || row.state === "unsafe" ? "attention"
-      : row.state === "absent" ? "off" : "idle";
+    : row.state === "on" ? "on"
+    : row.state === "modified" || row.state === "conflict" || row.state === "unavailable" ? "attention"
+      : row.state === "off" ? "off" : "idle";
   return (
     <li className="integration-card" data-client={row.id} data-tone={tone}>
       <div className="integration-card-head">
@@ -188,11 +204,18 @@ function OverviewCard({
         */}
         <ClientMark src={markFor(row.id)} label={t(row.labelKey)} size={20} />
         <h4>
-          <button type="button" className="integration-card-link" onClick={onOpen}>
+          <button type="button" ref={titleRef} className="integration-card-link" onClick={() => onOpen(row.hash)}>
             {t(row.labelKey)}
           </button>
         </h4>
-        <IntegrationStateBadge state={row.state} installed={row.installed} />
+        <IntegrationStateBadge
+          state={row.state}
+          installed={row.installed}
+          onActivate={activateReapply}
+          activateLabel={onReapply ? t("integrations.action.reapply") : undefined}
+          clientLabel={t(row.labelKey)}
+          busy={pending}
+        />
       </div>
       {/*
         File clients show a config path in code type, because that is a string
@@ -200,13 +223,12 @@ function OverviewCard({
         pretend to be a path.
       */}
       {detail && (
-        <p className={row.detail ? "integration-path" : "integration-meta"}>{detail}</p>
+        <p className={row.detail && recovery === null ? "integration-path" : "integration-meta"}>{detail}</p>
       )}
       {row.status?.reason === "candidate-conflict" && row.status.conflictPaths?.map(path => (
         <Notice key={path} tone="err">{t("integrations.status.candidateConflict", { path })}</Notice>
       ))}
-      {result?.tone === "err" && <Notice tone="err">{result.text}</Notice>}
-      {result?.tone === "ok" && <Notice tone="ok">{result.text}</Notice>}
+      {result && <Notice tone={result.tone}>{result.text}</Notice>}
       <div className="integration-card-actions">
         {row.toggle && onToggle && (
           <div className="integration-toggle-control">
@@ -217,17 +239,18 @@ function OverviewCard({
               // advisory refusal must all be resolved before mutation.
               disabled={row.state === "unknown"
                 || !row.installed
-                || ((row.state === "conflict" || row.state === "unsafe") && !removableKiloIssue)
+                || (row.state === "recovering" && !row.settlesOnToggle)
+                || ((row.state === "conflict" || row.state === "unavailable") && !canDisconnect && !row.settlesOnToggle)
                 || toggleBlocked
                 || pending}
-              label={toggleOn
+              label={`${t(row.labelKey)} — ${toggleOn
                 ? t("integrations.action.disable")
-                : t("integrations.action.apply")}
+                : t("integrations.action.apply")}`}
             />
             {blockedText && <p className="integration-toggle-blocked">{blockedText}</p>}
           </div>
         )}
-        <button type="button" className="btn btn-ghost" onClick={onOpen} tabIndex={-1}>
+        <button type="button" className="btn btn-ghost" onClick={() => onOpen(row.hash)} tabIndex={-1} aria-hidden="true">
           {t("integrations.action.settings")}
         </button>
         {/*
@@ -236,7 +259,7 @@ function OverviewCard({
           conflict the server permits replacing.
         */}
         {onOverwrite && (
-          <button type="button" className="btn btn-danger" onClick={onOverwrite} disabled={pending}>
+          <button type="button" className="btn btn-danger" onClick={onOverwrite} disabled={pending} aria-label={`${t(row.labelKey)} — ${t("integrations.action.overwrite")}`}>
             {t("integrations.action.overwrite")}
           </button>
         )}
@@ -247,7 +270,7 @@ function OverviewCard({
           instead of opening a dialog that could never load a plan.
         */}
         {onChooseProfile && (
-          <button type="button" className="btn btn-ghost" onClick={onChooseProfile} disabled={pending}>
+          <button type="button" className="btn btn-ghost" onClick={onChooseProfile} disabled={pending} aria-label={`${t(row.labelKey)} — ${t("integrations.action.chooseProfile")}`}>
             {t("integrations.action.chooseProfile")}
           </button>
         )}
@@ -256,32 +279,38 @@ function OverviewCard({
   );
 }
 
-/*
- * Apps that are not on this machine have nothing to switch on, so they fold away under
- * one disclosure instead of filling the page with "Not installed" cards. An unread
- * source (`unknown`) stays in the main grid: it may well be installed.
- */
 function elsewhere(row: OverviewRow): boolean {
-  return row.state !== "unknown"
+  return row.state !== "unknown" && row.state !== "recovering"
     && (row.state === "not-installed" || !row.installed)
     && !(row.toggleOn ?? row.applied);
+}
+
+function canReapply(row: OverviewRow, nativeOff: boolean): boolean {
+  return row.state === "modified"
+    && row.installed
+    && row.toggle !== null
+    && Boolean(row.toggleOn ?? row.applied)
+    && !nativeOff
+    && row.status?.clientId !== "aside";
 }
 
 export default function IntegrationsOverview({
   apiBase,
   active = true,
+  onOpen = navigateHash,
 }: {
   apiBase: string;
   active?: boolean;
+  onOpen?: (hash: string) => void;
 }) {
   const t = useT();
-  const help = useHelpToggle(t("integrations.catalog.title"));
+  const help = useHelpDisclosure(t("integrations.catalog.title"), { surface: "panel" });
   const [bulkPending, setBulkPending] = useState(false);
   const [bulkResult, setBulkResult] = useState<{ tone: "ok" | "err"; text: string } | null>(null);
   const [restoring, setRestoring] = useState<IntegrationJournalRow | null>(null);
   /* The row awaiting delete confirmation. */
   const [deleting, setDeleting] = useState<IntegrationJournalRow | null>(null);
-  const [cardResults, setCardResults] = useState<Partial<Record<OverviewRow["id"], { tone: "ok" | "err"; text: string }>>>({});
+  const [cardResults, setCardResults] = useState<Partial<Record<OverviewRow["id"], { tone: NoticeTone; text: string }>>>({});
   const [pendingToggle, setPendingToggle] = useState<OverviewRow | null>(null);
   const [plannedCard, setPlannedCard] = useState<{
     row: OverviewRow;
@@ -290,6 +319,7 @@ export default function IntegrationsOverview({
     loading: boolean;
     failure: string | null;
     recovery: PreviewRecovery | null;
+    fallbackFocus?: () => HTMLElement | null;
   } | null>(null);
   const [bulkPlans, setBulkPlans] = useState<BulkDisableState | null>(null);
   const cardPreviewAbortRef = useRef<AbortController | null>(null);
@@ -321,13 +351,6 @@ export default function IntegrationsOverview({
     async (signal: AbortSignal) => (await loadIntegrationJournal(apiBase, undefined, signal)).operations,
     [apiBase],
   );
-  /*
-   * The five surfaces that are not file clients. Each is read ONCE per visit
-   * and on an explicit refresh — deliberately no `pollMs`: `/api/claude-code`
-   * answers ~36 KB to give up two booleans and `/api/keys` measured 466 ms, so
-   * a timer would spend that repeatedly to learn nothing new. `enabled: active`
-   * keeps all five quiet while the panel is mounted but hidden.
-   */
   const fetchCodex = useCallback(
     (signal: AbortSignal) => loadCodexRoutingStatus(apiBase, signal),
     [apiBase],
@@ -418,23 +441,14 @@ export default function IntegrationsOverview({
   const history = historyResource.state.data ?? [];
   const appliedClients = clients.filter(isApplied);
   const installedFileClients = clients.filter(client => client.installed);
-  /*
-   * "Settled" is what separates a client the server omitted from one whose
-   * list has not answered yet. `undefined` covers both pre-response and cold
-   * failures, while a stale-with-error state still holds real rows.
-   */
   const clientsSettled = statesResource.state.data !== undefined;
   const native = nativeResource.state.data ?? null;
+  const nativeOff = (row: OverviewRow) => native?.some(status => status.clientId === row.toggle && status.desiredEnabled === false) ?? false;
   // `readOptional` returns null for a failed probe. Only an actual array is a
   // settled contract; an empty array is meaningful and removes both switches.
   const nativeSettled = native !== null;
-  /*
-   * The three phases the keys row distinguishes, read off the resource rather
-   * than guessed from a null — the same idiom as clientsSettled above. A failed
-   * read must never reach the count branch: `failed-with-stale` still carries
-   * the previous number, and rendering it would report a stale credential
-   * inventory as current.
-   */
+  // A failed read must never reach the count branch: `failed-with-stale` still carries the previous number, and
+  // rendering it would report a stale credential inventory as current.
   const keyPhase: ApiKeyReadPhase =
     keysResource.state.kind === "cold" || keysResource.state.kind === "retrying-cold"
       ? "checking"
@@ -456,12 +470,6 @@ export default function IntegrationsOverview({
   });
   const counts = countOverviewRows(rows);
 
-  /*
-   * `refresh()` on the resource layer is deliberately fire-and-forget: it
-   * kicks a fetch and stores the error rather than throwing. Awaiting it
-   * resolves immediately, so it can only ever repaint the UI — it can never
-   * tell a caller whether the new state actually arrived.
-   */
   const refresh = () => {
     statesResource.refresh();
     historyResource.refresh();
@@ -473,11 +481,6 @@ export default function IntegrationsOverview({
     nativeResource.refresh();
   };
 
-  /*
-   * There is deliberately no bulk route. Disabling sequences the same
-   * single-client PUT the card uses, so every client gets its own snapshot and
-   * its own journal row, and one refusal cannot silently swallow the rest.
-   */
   const requestDisableAll = async (
     /** Recovery replaces the failed plan set it is retrying; the first request never does. */
     replacing = false,
@@ -539,19 +542,6 @@ export default function IntegrationsOverview({
     setBulkResult(null);
     const failed = [...state.failures];
     const staleActions: BulkDisableAction[] = [];
-    /*
-     * Sequential ON PURPOSE — do not convert this to `Promise.all`.
-     *
-     * The server's single-flight guard is keyed per client, so it does not
-     * serialize across different ones, and `writeRecord`/`deleteRecord`
-     * read-modify-write a SHARED records.json with no lock. Firing six
-     * disables together interleaves those writes and drops an ownership
-     * record, which loses the proof that a block is ours — the next disable
-     * then refuses as `unowned-key` and the block is stranded in the user's
-     * config with nothing claiming it.
-     *
-     * Six loopback requests are cheap; a lost ownership record is not.
-     */
     // Bulk disable remains file-clients-only; Grok must keep its consequence gate.
     for (const item of state.actions) {
       if (item.plan && !item.plan.canApply) {
@@ -569,11 +559,6 @@ export default function IntegrationsOverview({
           staleActions.push({ ...item, plan: error.stalePlan });
           continue;
         }
-        // Report which clients survived rather than a single opaque failure:
-        // a partial result the user cannot see is worse than none.
-        // `describeRefusal` keeps the snapshot path and the residual warning,
-        // which a bare message would drop for exactly the clients that need
-        // manual recovery.
         failed.push(`${item.clientId}: ${describeRefusal(t, error)}`);
       }
     }
@@ -586,19 +571,10 @@ export default function IntegrationsOverview({
         : { tone: "err", text: t("integrations.bulk.partial", { clients: failed.join("; ") }) });
       return;
     }
-    /*
-     * Confirm the outcome against the server before claiming it.
-     *
-     * Announcing success while the cards still read "applied" tells the user
-     * two contradictory things at once, and the resource `refresh()` above
-     * cannot be awaited for the answer. So re-read the states directly: this
-     * one IS awaitable, and it also catches a client the server declined to
-     * change without raising an error we would have seen.
-     */
     let unsettled = false;
     try {
       const confirmed = await loadIntegrationStates(apiBase);
-      unsettled = confirmed.clients.some(isApplied);
+      unsettled = confirmed.clients.some(status => isApplied(status) || isRecovering(status));
     } catch {
       failed.push(t("integrations.error.stale"));
     }
@@ -613,21 +589,18 @@ export default function IntegrationsOverview({
 
   const lastChange = history[0]?.at;
 
-  /*
-   * The card carries its own switch. Sending the user to a sub-page to flip
-   * one client turns the overview into a directory of links, and the summary
-   * counts right above it exist precisely so a user can act on what they see.
-   */
   const [cardPending, setCardPending] = useState<OverviewRow["id"] | null>(null);
 
   const refreshNativeDetails = () => {
     nativeResource.refresh();
     codexResource.refresh();
     claudeResource.refresh();
+    // Desktop's badge reads its own route; without this a re-apply left "Update needed" on screen.
+    claudeDesktopResource.refresh();
     grokResource.refresh();
   };
 
-  const setCardResult = (id: OverviewRow["id"], result: { tone: "ok" | "err"; text: string } | null) => {
+  const setCardResult = (id: OverviewRow["id"], result: { tone: NoticeTone; text: string } | null) => {
     setCardResults(current => {
       const next = { ...current };
       if (result) next[id] = result;
@@ -636,7 +609,13 @@ export default function IntegrationsOverview({
     });
   };
 
-  const toggleCard = async (row: OverviewRow, next: boolean, plan?: IntegrationMutationPlan) => {
+  const toggleCard = async (
+    row: OverviewRow,
+    next: boolean,
+    plan?: IntegrationMutationPlan,
+    /** Re-applying a drifted client: the card says so on success instead of only flipping its badge. */
+    reapply = false,
+  ) => {
     if (cardPending) return;
     if (!row.toggle) return;
     setCardPending(row.id);
@@ -663,6 +642,12 @@ export default function IntegrationsOverview({
           });
         } else if (result.reason === "non_loopback_superseded") {
           setCardResult(row.id, { tone: "ok", text: t("integrations.native.msg.nonLoopbackSuperseded") });
+        } else if (reapply && result.reason === "apply_incomplete") {
+          setCardResult(row.id, { tone: "err", text: t("integrations.reapply.incomplete", { client: t(row.labelKey) }) });
+        } else if (reapply && (result.reason === "first_party_mode_unsaved" || result.reason === "gateway_state_unsaved")) {
+          setCardResult(row.id, { tone: "warn", text: t("integrations.reapply.stateUnsaved", { client: t(row.labelKey) }) });
+        } else if (reapply) {
+          setCardResult(row.id, { tone: "ok", text: t("integrations.reapply.done", { client: t(row.labelKey) }) });
         }
         refreshNativeDetails();
       }
@@ -686,6 +671,7 @@ export default function IntegrationsOverview({
     operation: Exclude<IntegrationPlanOperation, "restore">,
     /** Recovery replaces the failed plan it is retrying; the first request never does. */
     replacing = false,
+    fallbackFocus?: () => HTMLElement | null,
   ) => {
     if (!row.status || (plannedCard && !replacing)) return;
     const controller = new AbortController();
@@ -693,36 +679,24 @@ export default function IntegrationsOverview({
     cardPreviewGenerationRef.current = generation;
     cardPreviewAbortRef.current?.abort();
     cardPreviewAbortRef.current = controller;
-    setPlannedCard({ row, operation, plan: null, loading: true, failure: null, recovery: null });
+    setPlannedCard({ row, operation, plan: null, loading: true, failure: null, recovery: null, fallbackFocus });
     try {
       const plan = await previewIntegrationMutation(apiBase, row.status.clientId, operation, controller.signal);
       if (controller.signal.aborted || generation !== cardPreviewGenerationRef.current) return;
       cardPreviewAbortRef.current = null;
-      setPlannedCard({ row, operation, plan, loading: false, failure: null, recovery: null });
+      setPlannedCard({ row, operation, plan, loading: false, failure: null, recovery: null, fallbackFocus });
     } catch (error) {
       if (controller.signal.aborted || generation !== cardPreviewGenerationRef.current) return;
       cardPreviewAbortRef.current = null;
-      /*
-       * No retained roster is NOT a dead end. Closing the dialog, as this used
-       * to, looked like the button did nothing; keep the dialog and offer the
-       * one read that makes the next preview answerable.
-       */
       const recovery = previewRecoveryFor(error);
       setPlannedCard({
         row, operation, plan: null, loading: false, recovery,
         failure: recovery === null ? t("integrations.preview.failed") : null,
+        fallbackFocus,
       });
     }
   };
 
-  /*
-   * Read the collection again, then re-ask for the plan.
-   *
-   * The collection read is an ordinary authoritative load and is what retains
-   * the export roster the preview reads. Waiting for it — rather than the
-   * fire-and-forget refresh() — is the whole recovery; nothing here writes a
-   * client file, and the preview stays side-effect free.
-   */
   const recoverPlannedCard = async () => {
     const planned = plannedCard;
     if (!planned) return;
@@ -736,7 +710,7 @@ export default function IntegrationsOverview({
     }
     if (generation !== cardPreviewGenerationRef.current) return;
     refresh();
-    await requestFilePlan(planned.row, planned.operation, true);
+    await requestFilePlan(planned.row, planned.operation, true, planned.fallbackFocus);
   };
 
   const closePlannedCard = () => {
@@ -769,13 +743,11 @@ export default function IntegrationsOverview({
     setPendingToggle(row);
   };
 
-  /*
-   * Replace a conflicted block, after the dialog. File clients only: the native
-   * surfaces have their own ownership model and no writer path that takes this
-   * flag, which is why `row.status` gates the button that opens the dialog.
-   *
-   * Errors propagate so the dialog can show them while the user still has cancel.
-   */
+  const reapplyCard = (row: OverviewRow, fallbackFocus?: () => HTMLElement | null) => {
+    // File clients keep their consequence dialog; native clients re-run the same PUT the switch sends.
+    if (row.status) void requestFilePlan(row, "apply", false, fallbackFocus);
+    else void toggleCard(row, true, undefined, true);
+  };
   const presentRows = rows.filter(row => !elsewhere(row));
   const elsewhereRows = rows.filter(elsewhere);
   const renderCard = (row: OverviewRow) => (
@@ -784,14 +756,15 @@ export default function IntegrationsOverview({
       row={row}
       pending={cardPending !== null}
       result={cardResults[row.id] ?? null}
-      onOpen={() => navigateHash(row.hash)}
+      onOpen={onOpen}
       onToggle={row.toggle ? () => requestToggle(row, !(row.toggleOn ?? row.applied)) : null}
-      onOverwrite={row.status !== null && row.status.clientId !== "aside" && row.status.state === "conflict" && row.status.reason !== "candidate-conflict" && row.installed
+      onOverwrite={row.status !== null && row.status.clientId !== "aside" && fileClientState(row.status) === "conflict" && row.status.reason !== "candidate-conflict" && row.installed
         ? () => void requestFilePlan(row, "overwrite")
         : null}
       onChooseProfile={row.status?.clientId === "aside" && row.status.state === "conflict" && row.status.reason !== "candidate-conflict" && row.installed
-        ? () => navigateHash(row.hash)
+        ? () => onOpen(row.hash)
         : null}
+      onReapply={canReapply(row, nativeOff(row)) ? fallbackFocus => reapplyCard(row, fallbackFocus) : null}
     />
   );
 
@@ -880,7 +853,13 @@ export default function IntegrationsOverview({
         )
       ) : (
         <>
-          {presentRows.length > 0 && <ul className="integration-cards">{presentRows.map(renderCard)}</ul>}
+          {presentRows.length > 0 && (
+            <ul className="integration-cards">
+              {presentRows.flatMap(row => row.id === "codex"
+                ? [renderCard(row), <OrcaRoute key="orca" apiBase={apiBase} active={active} onOpen={onOpen} />]
+                : [renderCard(row)])}
+            </ul>
+          )}
           {elsewhereRows.length > 0 && (
             <details className="connect-elsewhere">
               <summary>
@@ -893,11 +872,13 @@ export default function IntegrationsOverview({
         </>
       )}
       {clientsSettled && installedFileClients.length === 0 && (
-        <div className="integration-empty">
+        <InlineEmptyState as="div" variant="legacy-box">
           <h4>{t("integrations.empty.title")}</h4>
           <p>{t("integrations.empty.body")}</p>
-        </div>
+        </InlineEmptyState>
       )}
+
+      <GatewayClientsOverview apiBase={apiBase} active={active} />
 
       {/* Read-only: where Codex and Claude go now, who owns their files, what switching back changes. */}
       <ConnectionsPanel apiBase={apiBase} active={active} />
@@ -917,17 +898,15 @@ export default function IntegrationsOverview({
       {historyResource.state.showSkeleton ? (
         <DataSurfaceSkeleton label={t("integrations.rollback.title")} rows={2} />
       ) : historyResource.state.kind === "failed-cold" ? (
-        <Notice tone="err">
-          {t("integrations.rollback.failed")}{" "}
-          <button type="button" className="btn btn-ghost btn-sm" onClick={() => void historyResource.refresh()}>
-            {t("common.retry")}
-          </button>
-        </Notice>
+        <RetryNotice
+          message={t("integrations.rollback.failed")}
+          onRetry={() => void historyResource.refresh()}
+        />
       ) : history.length === 0 ? (
-        <div className="integration-empty">
+        <InlineEmptyState as="div" variant="legacy-box">
           <p>{t("integrations.rollback.empty")}</p>
           <p className="page-sub">{t("integrations.rollback.emptyBody")}</p>
-        </div>
+        </InlineEmptyState>
       ) : (
         <RollbackHistory rows={history} showClient onRestore={setRestoring} onDelete={setDeleting} />
       )}
@@ -964,13 +943,6 @@ export default function IntegrationsOverview({
                 await historyResource.refresh();
                 return;
               }
-              /*
-               * Rethrown as a localized message because ConsequenceDialog renders
-               * `error.message` verbatim. The 409 and 404 here carry a `code` and
-               * no `reason`, so without this the server English reaches every
-               * locale. The dialog stays open and re-enables its confirm button,
-               * which makes the same press the retry.
-               */
               throw new Error(describeRefusal(t, error), { cause: error });
             }
             setDeleting(null);
@@ -1012,6 +984,7 @@ export default function IntegrationsOverview({
           planFailure={plannedCard.failure}
           previewRecovery={plannedCard.recovery}
           onPreviewRecovery={recoverPlannedCard}
+          fallbackFocus={plannedCard.fallbackFocus}
           onClose={closePlannedCard}
           onConfirm={async plan => {
             if (!plan) return;
@@ -1037,19 +1010,8 @@ export default function IntegrationsOverview({
     </section>
   );
 }
-/**
- * Credentials are one explicit action, not a clickable client card.
- *
- * No `IntegrationStateBadge`: it renders `current` as "Applied" and `absent` as
- * "Not applied" in all six locales, which is the one thing a credential row
- * must not claim — issuing a key does not apply an integration. The detail line
- * IS the state, and `data-key-state` is what keeps the four states testable and
- * stylable without borrowing client vocabulary.
- *
- * The card overlay is also deliberately absent. It exists because a card holds
- * a switch as well as a title; this row has no nested-control problem to solve,
- * so one plain button is the whole keyboard path.
- */
+
+// Omit IntegrationStateBadge here: it labels states "Applied"/"Not applied", which must not apply to an API-key row.
 function ApiKeysRow({ row }: { row: ApiKeysOverviewRow }) {
   const t = useT();
   const detail = row.detailKey ? t(row.detailKey, row.detailVars ?? undefined) : null;

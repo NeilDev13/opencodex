@@ -2,11 +2,12 @@ import { useCallback, useEffect, useId, useRef, useState } from "react";
 import { createBoundedFetch } from "../bounded-fetch";
 import { startVisibilityPoll } from "../visibility-poll";
 import { useT, type TKey } from "../i18n/shared";
-import { Select } from "../ui";
+import { Select, Switch } from "../ui";
 import { formatNamespacedModelId } from "../provider-icons";
 import { hardLockThresholds, type MainAccountHardLockStatus } from "../hooks/useCodexAccountPool";
+import MainHardLockThresholds from "./MainHardLockThresholds";
 
-type Props = { apiBase: string; onSaved: () => Promise<boolean> };
+type Props = { apiBase: string; targetKey?: string; onSaved: () => Promise<boolean> };
 type FallbackSetting = { enabled?: boolean; model?: string; reasoningEffort?: string } | null;
 type Snapshot = { codexMainAccountHardLock: boolean; mainAccountHardLock: MainAccountHardLockStatus; codexMainAccountHardLockFallback: FallbackSetting };
 type ModelInfo = { id: string; provider: string; namespaced: string; native?: boolean; disabled?: boolean };
@@ -87,10 +88,10 @@ function HardLockConfirmation({ pending, thresholds, onCancel, onConfirm }: {
 
 /** A changed proxy identity must not inherit another proxy's acknowledged setting. */
 export default function MainAccountHardLockSetting(props: Props) {
-  return <HardLockSetting key={props.apiBase} {...props} />;
+  return <HardLockSetting key={`${props.targetKey ?? ""}\0${props.apiBase}`} {...props} />;
 }
 
-function HardLockSetting({ apiBase, onSaved }: Props) {
+function HardLockSetting({ apiBase, targetKey, onSaved }: Props) {
   const t = useT();
   const id = useId();
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
@@ -345,20 +346,19 @@ function HardLockSetting({ apiBase, onSaved }: Props) {
           <button type="button" className="link-btn" disabled={saving} onClick={() => { void retryRefresh(); }}>{t("common.retry")}</button>
         </p>}
       </div>
+      {snapshot && <MainHardLockThresholds apiBase={apiBase} targetKey={targetKey} thresholds={thresholds} issues={snapshot.mainAccountHardLock.configIssues ?? []} onSaved={async () => { await load(); return mountedRef.current && await onSaved(); }} />}
       <div className="codex-main-hard-lock-fallback" role="group" aria-label={t("codexAuth.mainHardLockFallbackTitle")}
-        onFocusCapture={ensureModelsLoaded} onPointerDownCapture={ensureModelsLoaded} onClickCapture={ensureModelsLoaded}
+        onFocusCapture={ensureModelsLoaded} onPointerDownCapture={ensureModelsLoaded}
+        onClickCapture={ensureModelsLoaded} onKeyDownCapture={ensureModelsLoaded}
         style={{ flexBasis: "100%" }}>
         <div className="spread" style={{ alignItems: "center" }}>
           <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
             <span className="font-semibold">{t("codexAuth.mainHardLockFallbackTitle")}</span>
           </div>
           <div className="setting-controls" style={{ flex: "0 1 auto" }}>
-            <button type="button" className={`switch ${fallbackOn ? "on" : ""}`}
-              onClick={toggleFallback}
+            <Switch on={fallbackOn} onClick={toggleFallback}
               disabled={fallbackSaving || loadError || !fallback?.model}
-              aria-label={t("codexAuth.mainHardLockFallbackTitle")} aria-pressed={fallbackOn}>
-              <span className="knob" />
-            </button>
+              label={t("codexAuth.mainHardLockFallbackTitle")} />
             <Select value={fallback?.model ?? ""}
               options={[...new Set([fallback?.model, ...models.map(model => model.namespaced)]
                 .filter((value): value is string => Boolean(value)))]

@@ -1,21 +1,10 @@
-import { codexWsIncrementalHasRetainedState, codexWsIncrementalUploadEnabled, prepareIncrementalFrame } from "./codex-ws-incremental";
-import { assertSendAdmission } from "./send-admission";
+import { codexWsIncrementalUploadEnabled, prepareIncrementalFrame } from "./codex-ws-incremental";
+import { assertSendAdmission, assertTurnReplayAdmission } from "./send-admission";
+import type { PhysicalHeaderGuard } from "./fetch-helpers";
 import { OPENAI_API_RESPONSES_URL } from "./native-response-control";
 import { isInjectionRequest } from "./native-injection-protocol";
 import type { NativeResponseControl } from "./native-response-control";
 // Upstream WebSocket transport for the ChatGPT Codex backend.
-//
-// Why this exists: the Codex backend serves the responses_websockets path from
-// a measurably faster queue than the plain SSE POST path. Measured 2026-08-12
-// KST (same account, same payload, strictly sequential): gpt-5.6-luna TTFT p50
-// ~1.0s over WS vs ~3.9s over SSE. Codex CLI itself defaults to the WS
-// transport; opencodex previously always POSTed SSE, which is where its extra
-// 2-3s of TTFT came from.
-//
-// The wrapper only swaps the transport. It dials wss:// with the same headers,
-// sends the JSON body as a single `response.create` frame, and re-encodes the
-// returned event frames as an SSE byte stream, so every downstream consumer
-// (passthrough relay, adapter parsers, usage sniffing) is unchanged.
 
 import { codexWsReuseAcrossTurnsEnabled } from "../../config/codex-ws-reuse-setting";
 import { compareBunVersions } from "../../lib/bun-stream-caps";
@@ -27,9 +16,18 @@ import { codexWsExchange } from "./codex-ws-exchange";
 import { TURN_STATE_BINDING_INIT } from "../turn-state-handles";
 import { CodexWsSession } from "./codex-ws-session";
 import { codexWsPool, codexWsReuseIdentity } from "./codex-ws-pool";
-import { codexWsCreateFrameExceedsLimit, type CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
+import type { AttemptWsFallback } from "../../usage/attempt-wire";
+import { markAttemptWire } from "./attempt-wire-marks";
+import type { CodexWsPreOutputRefusalHold } from "./codex-ws-wire";
 import { isLoopbackUrl, rewriteWebSocketDial } from "../../plugins/upstream-hooks";
 import { outboundCredentials } from "../../lib/outbound-credential-registry";
+import type { PoolAccountRoute } from "../../lib/provider-egress";
+import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-forward-destination";
+import {
+  CodexWsCooldownTurn, codexWsCooldown, codexWsCooldownKey,
+  type CodexWsCooldownDecision, type CodexWsCooldownOutcome,
+} from "./codex-ws-cooldown";
+export { CodexWsCooldownTurn } from "./codex-ws-cooldown";
 export { CODEX_WS_LIVENESS_PING_INTERVAL_MS, CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS, MAX_CODEX_WS_FRAME_BYTES, MAX_CODEX_WS_QUEUE_BYTES,
   MAX_CODEX_WS_CREATE_FRAME_BYTES, CODEX_WS_CREATE_FRAME_LIMIT_BYTES, codexWsCreateFrameExceedsLimit,
   isCodexWsQuotaObservedResponse, isCodexWsUpstreamResponse, isCodexWsPreludeProjection } from "./codex-ws-wire";
@@ -157,25 +155,48 @@ export function shouldUseCodexWsUpstream(
   }
 }
 
-/** Select the bounded WS lane or HTTP fallback, forwarding receipts at physical dispatch. */
+/** #9434: an HTTPS answer to a send that had already taken a socket session names why the socket did not serve it. */
+function wsFellBack(response: Promise<Response>, reason: AttemptWsFallback): Promise<Response> {
+  return response.then(served => {
+    if (served instanceof Response) markAttemptWire(served, { transport: "https", wsFallback: reason });
+    return served;
+  });
+}
+
+export interface CodexWsCooldownOptions {
+  enabled: boolean;
+  provider: { adapter?: string; authMode?: string; baseUrl?: string; codexAccountMode?: string };
+  account?: () => PoolAccountRoute | undefined;
+  turn: CodexWsCooldownTurn;
+}
+
+function codexWsConversationWindow(headers: Record<string, string>): string | undefined {
+  const entry = Object.entries(headers).find(([name]) => name.toLowerCase() === "x-codex-window-id");
+  if (!entry) return undefined;
+  const value = entry[1].trim();
+  return value.length > 0 && value.length <= 256 && !/[\u0000-\u001f\u007f]/.test(value) ? value : undefined;
+}
+
 export async function codexWsUpstreamFetch(
   url: string,
   init: RequestInit,
   sseFallback: typeof globalThis.fetch,
   runtime: BunRuntimeGateInput = currentBunRuntimeIdentity(),
   onQuota?: CodexWsQuotaObserver,
-  beforeDispatch?: (headers: Headers) => void,
+  beforeDispatch?: PhysicalHeaderGuard,
   nativeControl?: NativeResponseControl,
   beforeContinuation?: () => Promise<void>,
   onPhysicalDispatch?: (body: BodyInit | null | undefined) => void,
   /** Opt-in pre-output refusal hold (#6969); see codexWsExchange. */
   preOutputRefusalHold?: CodexWsPreOutputRefusalHold,
-  onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string }) => void,
+  onContinuationDispatch?: (frame: { body: Record<string, unknown>; text: string; explicitReasoningOverride?: boolean }) => void,
   explicitProxy?: string,
   /** Trusted admitted caller (codexWsCallerKey); scopes pooled sockets and incremental prefixes. */
   caller?: string,
   recoverPhysicalSend?: (send: () => Promise<void>, estimatedInputTokens: number) => Promise<boolean>,
   providerName?: string,
+  onFrameSent?: (serviceTier: unknown, model?: unknown) => void,
+  cooldown?: CodexWsCooldownOptions,
 ): Promise<Response> {
   const prepared = prepareCodexWsRequest(url, init);
   if (!prepared) return sseFallback(url, prepareCodexHttpInit(url, init));
@@ -201,19 +222,6 @@ export async function codexWsUpstreamFetch(
     }
   }
 
-
-  // Decide before dialing. Once the socket is open the caller already holds a
-  // streaming Response, so the oversized close can only be surfaced as a stream
-  // error — and a resend at that point could double-generate. Measuring the
-  // frame we are about to send keeps the whole failure mode unreachable.
-  // An oversized frame dials only when some socket already holds an acknowledged prefix that
-  // could turn it into a delta; a cold oversized create goes straight to SSE.
-  // Without an admitted caller there is no prefix this request may inherit or seed.
-  const incrementalEligible = codexWsIncrementalUploadEnabled() && prepared.canonical && !control && caller !== undefined;
-  if ((!incrementalEligible || !codexWsIncrementalHasRetainedState()) && codexWsCreateFrameExceedsLimit(frameText)) {
-    return sseFallback(url, init);
-  }
-
   const wsUrl = wsUpstreamUrlFor(url);
   // Bun's WebSocket also skips an explicit proxy for a destination the process NO_PROXY exempts.
   // The HTTP path refuses that route rather than dialing around it.
@@ -230,11 +238,25 @@ export async function codexWsUpstreamFetch(
   // A local refusal is not a failed upgrade and must never enter the SSE fallback path.
   try {
     assertSendAdmission();
+    assertTurnReplayAdmission();
     beforeDispatch?.(new Headers(headers));
   } catch (error) {
     return Promise.reject(error);
   }
+  const cooldownEligible = cooldown?.enabled === true && prepared.canonical && url === CODEX_RESPONSES_HTTP_URL
+    && control === undefined
+    && isCanonicalOpenAiForwardProvider(cooldown.provider)
+    && cooldown.provider.codexAccountMode !== "direct"
+    && prepared.replayableOverHttp;
+  let cooldownDecision: CodexWsCooldownDecision | undefined;
+  let cooldownSettled = false;
+  const settleCooldown = (outcome: CodexWsCooldownOutcome): void => {
+    if (cooldownSettled) return;
+    cooldownSettled = true;
+    if (cooldownDecision) codexWsCooldown.settle(cooldownDecision, outcome);
+  };
   let session: CodexWsSession;
+  let frameGuard = beforeDispatch;
   try {
     // Steering keeps a private physical connection across successor responses; it
     // must never enter the idle-socket pool or move to a different credential.
@@ -243,6 +265,31 @@ export async function codexWsUpstreamFetch(
     // reused for a different destination or with stale plugin headers.
     const dial = planCodexWsDial(wsUrl, headers, proxy);
     if (!dial || (explicitProxy && (dial.url !== wsUrl || dial.proxy !== explicitProxy))) return sseFallback(url, init);
+    const finalCredentials = beforeDispatch?.finalCredentials;
+    if (finalCredentials) {
+      const effective = new Headers(dial.headers);
+      try { finalCredentials(effective); } catch (error) { return Promise.reject(error); }
+      frameGuard = actual => { beforeDispatch?.(actual); finalCredentials(effective); };
+    }
+    if (cooldownEligible && cooldown) {
+      let account: PoolAccountRoute | undefined;
+      try { account = cooldown.account?.(); } catch { account = undefined; }
+      if (account && typeof account.id === "string" && account.id.trim().length > 0) {
+        const window = codexWsConversationWindow(headers);
+        const key = codexWsCooldownKey({
+          caller: cooldown.turn.caller,
+          ...(window !== undefined ? { window } : {}),
+          account: account.id,
+          destination: url,
+          egress: JSON.stringify([dial.url, dial.proxy ?? null]),
+        });
+        const decision = cooldown.turn.decide(key, codexWsCooldown);
+        if (decision.transport === "https") {
+          return wsFellBack(Promise.resolve().then(() => sseFallback(url, init)), "recent-disconnects");
+        }
+        cooldownDecision = decision;
+      }
+    }
     // The final dial headers, after plugin rewrites, are what the WebSocket upstream receives; the
     // per-turn headers planning drops from the upgrade still reach it inside the frame metadata.
     outboundCredentials().remember(headers);
@@ -255,32 +302,49 @@ export async function codexWsUpstreamFetch(
         : codexWsPool.acquire(identity, dial.url, dial.headers, dial.proxy)
       : null;
     if (reuseAcrossTurns && signal?.aborted) {
+      pooled?.dispose();
+      settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
       return Promise.reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
     }
     session = pooled ?? new CodexWsSession(dial.url, dial.headers, false, undefined, dial.proxy);
     if (!session.busy && !session.reserve()) {
       session.dispose();
-      return sseFallback(url, init);
+      settleCooldown({ kind: "neutral", closeCode: null, stage: "fallback" });
+      return wsFellBack(sseFallback(url, init), "session-unavailable");
     }
   } catch {
-    return sseFallback(url, init);
+    settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
+    return wsFellBack(sseFallback(url, init), "session-unavailable");
   }
+  // Only this socket knows its accepted prefix and its upload ceiling. The exchange checks
+  // the final frame at open, when even a cold connection has validated its handshake.
+  const incrementalEligible = codexWsIncrementalUploadEnabled() && prepared.canonical && !control && caller !== undefined;
   const incrementalPlan = incrementalEligible ? prepareIncrementalFrame(session, frameText, caller) : undefined;
   const outboundPrepared = incrementalPlan ? { ...prepared, frameText: incrementalPlan.frameText } : prepared;
-  if (codexWsCreateFrameExceedsLimit(outboundPrepared.frameText)) {
-    session.dispose();
-    return sseFallback(url, init);
+  let exchange: Promise<Response>;
+  try {
+    exchange = codexWsExchange({
+      session, url, init, prepared: outboundPrepared, incrementalPlan, sseFallback, onQuota, beforeDispatch: frameGuard,
+      nativeControl: control,
+      // The exchange reports the frame that actually leaves: the delta for an incremental send,
+      // the full create for its cache-miss recovery (#8453 replay guard).
+      beforeContinuation, onPhysicalDispatch, onContinuationDispatch, onFrameSent,
+      recoverPhysicalSend: recoverPhysicalSend && (send => recoverPhysicalSend(send, estimateTokens(frameText, prepared.model))),
+      preOutputRefusalHold,
+      bunVersion: typeof runtime === "string" ? runtime : runtime.version,
+      metadataContext: codexWsMetadataContext(init, prepared.model),
+      onSettlement: settleCooldown,
+      onCooldownActivity: () => {
+        if (cooldownDecision) codexWsCooldown.renewProbeLease(cooldownDecision);
+      },
+    });
+  } catch (error) {
+    settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
+    throw error;
   }
-  return codexWsExchange({
-    session, url, init, prepared: outboundPrepared, incrementalPlan, sseFallback, onQuota, beforeDispatch,
-    nativeControl: control,
-    // The exchange reports the frame that actually leaves: the delta for an incremental send,
-    // the full create for its cache-miss recovery (#8453 replay guard).
-    beforeContinuation, onPhysicalDispatch, onContinuationDispatch,
-    recoverPhysicalSend: recoverPhysicalSend && (send => recoverPhysicalSend(send, estimateTokens(frameText, prepared.model))),
-    preOutputRefusalHold,
-    bunVersion: typeof runtime === "string" ? runtime : runtime.version,
-    metadataContext: codexWsMetadataContext(init, prepared.model),
+  return exchange.catch(error => {
+    settleCooldown({ kind: "neutral", closeCode: null, stage: "setup" });
+    throw error;
   });
 }
 

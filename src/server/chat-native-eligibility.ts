@@ -5,7 +5,8 @@ import type { RouteResult } from "../router";
 import type { OcxConfig } from "../types";
 import { isModelTextOnly, requiresVisionPreprocessing } from "../vision";
 import { isCommandCodeDecisionRoute } from "../providers/command-code-decision-models";
-import { isAdvisorDestination } from "./advisor-destination";
+import { isDeclaredEmbeddingModel } from "../providers/embedding-models";
+import { resolveAdvisorModelForRoute } from "./advisor-destination";
 
 type Rec = Record<string, unknown>;
 
@@ -27,11 +28,6 @@ export type NativeChatDeclineReason = Extract<
   | "compatibility-reject"
 >;
 
-/**
- * The first rule that keeps a Chat request off the native Chat lane, or `undefined` when the
- * route is eligible. The order is the order the checks always ran in, so the reason reported is
- * the one that actually decided.
- */
 export function nativeChatDeclineReason(
   route: RouteResult,
   rawBody: Rec,
@@ -39,6 +35,7 @@ export function nativeChatDeclineReason(
   options?: { advisorInternal?: boolean },
 ): NativeChatDeclineReason | undefined {
   const provider = route.provider;
+  if (isDeclaredEmbeddingModel(provider, route.modelId)) return "compatibility-reject";
   if (provider.adapter !== "openai-chat") return "cross-wire-ir";
   // Command Code's System One decision models are not chat models (#8997). The native lane would
   // forward the body verbatim; the translated path refuses it at the adapter guard before a send.
@@ -50,9 +47,7 @@ export function nativeChatDeclineReason(
   // enabled advisor has nothing to attach to and the worker never sees the tool. Route such a
   // turn through the translated lane instead (except advisor's own internal loopback hops, which
   // never recurse and can travel natively on openai-chat destinations).
-  const advisorModel = typeof config?.advisor?.model === "string" ? config.advisor.model.trim() : "";
-  const isSelfAdvisorRoute = advisorModel !== "" && config !== undefined && isAdvisorDestination(route, config, advisorModel);
-  if (config?.advisor?.enabled === true && advisorModel !== "" && !options?.advisorInternal && !isSelfAdvisorRoute) {
+  if (config?.advisor?.enabled === true && !options?.advisorInternal && resolveAdvisorModelForRoute(route, config) !== null) {
     return "responses-only-feature";
   }
   // Combo and policy execution own multi-candidate retries in the Responses pipeline.
@@ -68,12 +63,6 @@ export function nativeChatDeclineReason(
   // Gemini thought signatures (tool_calls[].extra_content) are Google's opaque state. Only Google's
   // own OpenAI-compatible endpoint reads them; for any other Chat vendor the bridge drops them.
   if (chatBodyCarriesGoogleOpaqueState(rawBody) && !isGoogleChatDestination(provider.baseUrl)) return "opaque-state-stripped";
-  // A standard Chat tool message accepts a string or text parts, not image_url, so
-  // normalizing a Pi/Anthropic tool image into image_url is not enough on its own —
-  // the part is still inside a tool message. The translated adapter already places
-  // tool-result images in a following user carrier after the complete paired batch
-  // (flushToolResultImages), so divert these requests there. Ordinary user images and
-  // text-only tool results keep the native fast path.
   if (chatBodyCarriesToolResultImage(rawBody)) return "tool-result-image";
   // Vision sidecar coverage (roadmap 180): a text-only routed model with an
   // image-bearing body must go through the Responses pipeline, whose plan
@@ -97,7 +86,6 @@ export function nativeChatDeclineReason(
   return undefined;
 }
 
-/** Whether an assistant turn in the Chat body echoes provider-opaque tool-call state. */
 function chatBodyCarriesGoogleOpaqueState(rawBody: Rec): boolean {
   if (!Array.isArray(rawBody.messages)) return false;
   return rawBody.messages.some(message => isRec(message) && Array.isArray(message.tool_calls)

@@ -105,34 +105,28 @@ describe("shouldUseCodexWsUpstream", () => {
 
   test("matches only streaming POSTs to the Codex backend", () => {
     expect(shouldUseCodexWsUpstream(CODEX_URL, streamingInit())).toBe(true);
-    // Non-streaming turns keep HTTP: the WS path only speaks the event protocol.
     expect(shouldUseCodexWsUpstream(CODEX_URL, {
       method: "POST",
       body: JSON.stringify({ model: "gpt-5.5" }),
     })).toBe(false);
     expect(shouldUseCodexWsUpstream(CODEX_URL, { method: "GET" })).toBe(false);
     expect(shouldUseCodexWsUpstream("https://api.openai.com/v1/responses", streamingInit())).toBe(false);
-    // Body must be the adapter's serialized string, not a stream.
     expect(shouldUseCodexWsUpstream(CODEX_URL, { method: "POST", body: new Blob(["x"]) as unknown as string })).toBe(false);
   });
 
   test("requires a ROOT-level stream flag, not a serialized substring", () => {
-    // Nested stream:true must not flip the transport.
     expect(shouldUseCodexWsUpstream(CODEX_URL, {
       method: "POST",
       body: JSON.stringify({ model: "gpt-5.5", metadata: { stream: true } }),
     })).toBe(false);
-    // Whitespace-formatted JSON still routes.
     expect(shouldUseCodexWsUpstream(CODEX_URL, {
       method: "POST",
       body: "{\n  \"model\": \"gpt-5.5\",\n  \"stream\" : true\n}",
     })).toBe(true);
-    // Non-boolean stream values stay on HTTP.
     expect(shouldUseCodexWsUpstream(CODEX_URL, {
       method: "POST",
       body: JSON.stringify({ stream: "true" }),
     })).toBe(false);
-    // Malformed JSON stays on HTTP.
     expect(shouldUseCodexWsUpstream(CODEX_URL, { method: "POST", body: "{\"stream\":true" })).toBe(false);
   });
 
@@ -141,17 +135,14 @@ describe("shouldUseCodexWsUpstream", () => {
     // Bun cannot reject oversized messages before assembling them, so even an
     // opted-in provider cannot join the WebSocket lane.
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/responses", streamingInit(), true)).toBe(false);
-    // The first-party api.openai.com lane still honors the operator opt-in.
     expect(shouldUseCodexWsUpstream("https://api.openai.com/v1/responses", streamingInit(), true)).toBe(true);
     expect(shouldUseCodexWsUpstream("https://api.openai.com/v1/responses", streamingInit(), false)).toBe(false);
     // Plain HTTP stays on SSE; never send credentials or request data through ws://.
     expect(shouldUseCodexWsUpstream("http://10.0.0.5:8080/v1/responses", streamingInit(), true)).toBe(false);
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/responses", streamingInit(), false)).toBe(false);
-    // Non-Responses paths on a configured provider stay on HTTP.
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/chat/completions", streamingInit(), true)).toBe(false);
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/images", streamingInit(), true)).toBe(false);
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/alpha/search", streamingInit(), true)).toBe(false);
-    // The usual streaming/body rules still apply to configured providers.
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/responses", { method: "GET" }, true)).toBe(false);
     expect(shouldUseCodexWsUpstream("https://sub2api.example.com/v1/responses", {
       method: "POST",
@@ -311,7 +302,6 @@ describe("providerFetch routing", () => {
     expect(baseCalls).toHaveLength(1);
     expect(FakeWebSocket.instances).toHaveLength(0);
 
-    // The same provider's non-Responses paths (images/search/chat) stay on the base fetch.
     await wrapped("https://sub2api.example.com/v1/images", streamingInit());
     expect(baseCalls).toHaveLength(2);
     expect(FakeWebSocket.instances).toHaveLength(0);
@@ -766,7 +756,6 @@ describe("codexWsUpstreamFetch", () => {
     expect(response.headers.get("x-codex-primary-window-minutes")).toBe("10080");
     expect(response.headers.get("x-codex-credits-balance")).toBe("12.5");
     expect(response.headers.has("x-models-etag")).toBe(false);
-    // The handle is bound to the send that received it, and redeems only under that binding.
     expect(resolveTurnStateHandle(response.headers.get("x-codex-turn-state")!, "send-a")).toEqual({ value: "turn-state" });
     expect(resolveTurnStateHandle(response.headers.get("x-codex-turn-state")!, "send-b")).toEqual({ dropped: "mismatch" });
     expect(response.headers.has("authorization")).toBe(false);
@@ -826,7 +815,6 @@ describe("codexWsUpstreamFetch", () => {
     expect(response.headers.get("content-type")).toContain("text/event-stream");
     expect(isCodexWsUpstreamResponse(response)).toBe(true);
     const text = await response.text();
-    // Native control frames remain available; stock HTTP clients use their prelude headers.
     expect(text).toContain("codex.rate_limits");
     expect(text).toContain("event: response.created");
     expect(text).toContain('data: {"type":"response.output_text.delta","delta":"hi"}');
@@ -837,7 +825,6 @@ describe("codexWsUpstreamFetch", () => {
     expect(ws.sent).toHaveLength(1);
     const frame = JSON.parse(ws.sent[0]) as Record<string, unknown>;
     expect(frame.type).toBe("response.create");
-    // The HTTP-only stream flag must not reach the WS create frame.
     expect("stream" in frame).toBe(false);
     expect(ws.closed).toBe(true);
   });
@@ -904,7 +891,6 @@ describe("codexWsUpstreamFetch", () => {
       return response;
     }
 
-    // Independent oracle: openai/codex d2d5b702, responses_websocket.rs:1016-1064
     test("a wrapped Astra refusal reaches the alternate-account recovery predicate", async () => {
       const message = "The 'gpt-6-astra' model is not supported when using Codex with a ChatGPT account.";
       const response = await receive({ type: "error", status_code: 400,
@@ -913,7 +899,6 @@ describe("codexWsUpstreamFetch", () => {
       expect(await response.json()).toEqual({ error: { type: "invalid_request_error", code: "invalid_request_error", message } });
     });
 
-    // explicitly accepts numeric window-minutes as the HTTP header string "15".
     test.each(["status", "status_code"])("returns %s 429 as bounded HTTP JSON with scalar quota headers", async field => {
       const { status_code, ...frame } = refusal;
       const response = await receive({ ...frame, [field]: status_code, headers: {
@@ -942,6 +927,12 @@ describe("codexWsUpstreamFetch", () => {
       const response = await receive({ ...refusal, status_code });
       expect(response.status).toBe(status_code);
       expect(await response.json()).toEqual({ error: refusal.error });
+    });
+
+    test("preserves a strong-session 403 from the WebSocket prelude", async () => {
+      const error = { code: "daybreak_red_strong_session_required" }; const response = await receive({ type: "error", status_code: 403, error });
+      expect(response.status).toBe(403);
+      expect(await response.json()).toEqual({ error });
     });
 
     test.each([
@@ -1030,8 +1021,6 @@ describe("codexWsUpstreamFetch", () => {
         for (const name of Object.keys(headers)) expect(response.headers.get(name)).toBeNull();
         expect(await response.json()).toEqual({ error: refusal.error });
       } else {
-        // The overflow lands before any response event: an honest 502, never a 200 whose
-        // body then fails, and never the HTTP fallback (the frame was sent).
         expect(response.status).toBe(502);
         expect(isCodexWsUpstreamResponse(response)).toBe(false);
         expect(response.headers.get("content-type")).toBe("application/json");
@@ -1234,7 +1223,6 @@ describe("codexWsUpstreamFetch", () => {
       return sentinel;
     }) as unknown as typeof fetch;
     const response = await codexWsUpstreamFetch(CODEX_URL, streamingInit(), fallback);
-    // The real HTTP status must reach the existing refresh/rotation handlers.
     expect(response).toBe(sentinel);
     expect(isCodexWsUpstreamResponse(response)).toBe(false);
     expect(fallbackCalls).toBe(1);
@@ -1369,8 +1357,6 @@ describe("codexWsUpstreamFetch", () => {
     const relayed = relaySseWithFailedTail(response.body!, new AbortController());
     const text = await new Response(relayed).text();
     expect(text).toContain("event: response.created");
-    // The relay converts the erroring read into a failed terminal + [DONE], so
-    // no client ever sees a terminal-less stream.
     expect(text).toContain("event: response.failed");
     expect(text).toContain("data: [DONE]");
   });
@@ -1399,7 +1385,6 @@ describe("codexWsUpstreamFetch", () => {
     expect(seen[0].headers?.originator).toBeUndefined();
     expect(seen[0].headers?.["openai-beta"]).toContain("responses_websockets");
     expect(seen[0].headers?.authorization).toBe("Bearer test");
-    // HTTP body-framing headers do not belong on a WS handshake.
     expect(seen[0].headers?.["content-type"]).toBeUndefined();
 
     // A genuine caller originator is forwarded verbatim.
@@ -1521,8 +1506,6 @@ describe("codexWsUpstreamFetch", () => {
       await opened.promise;
       jest.advanceTimersByTime(CODEX_WS_RESPONSE_PRELUDE_TIMEOUT_MS);
       const response = await pending;
-      // 504 is a transient status for the wrapper; the non-replayable marker is what stops
-      // the second send, and the status is what lets the client apply its own policy.
       expect(response.status).toBe(504);
       expect(isNonReplayableResponse(response)).toBe(true);
       const failure = ((await response.json()) as { error: { code: string; message: string } }).error;
@@ -1569,7 +1552,6 @@ describe("codexWsUpstreamFetch", () => {
         expect(await response.text()).toContain("event: response.completed");
         expect(ws.sent).toHaveLength(1);
         expect(counter.http).toBe(0);
-        // The pinger stops once the exchange settles.
         jest.advanceTimersByTime(CODEX_WS_LIVENESS_PING_INTERVAL_MS * 4);
         expect(pingsSent).toBe(8);
         expect([...ws.listeners.values()].every(listeners => listeners.length === 0)).toBe(true);
@@ -1745,7 +1727,6 @@ describe("native WS metadata boundaries", () => {
 
 describe("codexWsCreateFrameExceedsLimit", () => {
   test("measures the frame in UTF-8 bytes, not code units", () => {
-    // Two UTF-8 bytes per code unit, so half the limit in "é" is exactly the limit.
     const halfLimit = CODEX_WS_CREATE_FRAME_LIMIT_BYTES / 2;
     expect(codexWsCreateFrameExceedsLimit("é".repeat(halfLimit))).toBe(true);
     expect(codexWsCreateFrameExceedsLimit("é".repeat(halfLimit - 1))).toBe(false);
@@ -1756,7 +1737,7 @@ describe("codexWsCreateFrameExceedsLimit", () => {
     expect(codexWsCreateFrameExceedsLimit("x".repeat(CODEX_WS_CREATE_FRAME_LIMIT_BYTES - 1))).toBe(false);
   });
 
-  test("keeps a margin under the backend's measured ceiling", () => {
+  test("keeps a margin under the historical ceiling for sockets without an advertisement", () => {
     // Measured against the live endpoint: 16,777,000 B completed, 16,777,300 B
     // closed the socket. The gate has to trip below the smaller of those.
     expect(MAX_CODEX_WS_CREATE_FRAME_BYTES).toBe(16 * 1024 * 1024);
@@ -1765,8 +1746,8 @@ describe("codexWsCreateFrameExceedsLimit", () => {
 });
 
 describe("oversized Codex create frames", () => {
-  test("takes the HTTP SSE path instead of dialing a socket the backend would close", async () => {
-    installFake(() => { throw new Error("WS must not be dialed for an oversized frame"); });
+  test("takes the HTTP SSE path before sending when the socket advertises no limit", async () => {
+    installFake(ws => ws.emit("open"));
     const sentinel = new Response("sse");
     let fallbackCalls = 0;
     const fallback = (async () => {
@@ -1777,12 +1758,12 @@ describe("oversized Codex create frames", () => {
     const oversized = streamingInit({ padding: "x".repeat(CODEX_WS_CREATE_FRAME_LIMIT_BYTES) });
     expect(await codexWsUpstreamFetch(CODEX_URL, oversized, fallback)).toBe(sentinel);
     expect(fallbackCalls).toBe(1);
-    // Nothing was sent, so the SSE resend cannot double-generate a turn.
-    expect(FakeWebSocket.instances).toHaveLength(0);
+    expect(FakeWebSocket.instances[0]!.sent).toHaveLength(0);
+    expect(FakeWebSocket.instances[0]!.closed).toBe(true);
   });
 
   test("keeps the provider's HTTP version pin on the fallback", async () => {
-    installFake(() => { throw new Error("WS must not be dialed for an oversized frame"); });
+    installFake(ws => ws.emit("open"));
     const seen: RequestInit[] = [];
     const provider = {
       upstreamHttpVersion: "http1.1",
@@ -1795,9 +1776,8 @@ describe("oversized Codex create frames", () => {
 
     await wrapped(CODEX_URL, streamingInit({ padding: "x".repeat(CODEX_WS_CREATE_FRAME_LIMIT_BYTES) }));
 
-    expect(FakeWebSocket.instances).toHaveLength(0);
-    // Falling back means serving the turn over HTTP, so the operator's pin has
-    // to survive the transport switch.
+    expect(FakeWebSocket.instances[0]!.sent).toHaveLength(0);
+    expect(seen).toHaveLength(1);
     expect((seen[0] as { protocol?: string }).protocol).toBe("http1.1");
   });
 
@@ -1821,7 +1801,6 @@ describe("oversized Codex create frames", () => {
   // sending, so padding sized against the body would sit at a different offset than
   // the bytes actually transmitted. An off-by-one lives exactly here and nowhere else.
   describe("the adjacent-byte transport boundary", () => {
-    // Build padding such that the serialized frame is EXACTLY `target` bytes.
     function initForFrameBytes(target: number): RequestInit {
       const probe = frameTextFor(0);
       const padding = "x".repeat(target - Buffer.byteLength(probe, "utf8"));
@@ -1861,8 +1840,8 @@ describe("oversized Codex create frames", () => {
         .toBe(CODEX_WS_CREATE_FRAME_LIMIT_BYTES - 1);
     });
 
-    test("the very next byte takes SSE without dialing", async () => {
-      installFake(() => { throw new Error("WS must not be dialed at the limit"); });
+    test("the very next byte takes SSE before sending on an unadvertised socket", async () => {
+      installFake(ws => ws.emit("open"));
       const sentinel = new Response("sse");
       let fallbackCalls = 0;
       const fallback = (async () => { fallbackCalls += 1; return sentinel; }) as unknown as typeof fetch;
@@ -1874,7 +1853,7 @@ describe("oversized Codex create frames", () => {
       );
       expect(response).toBe(sentinel);
       expect(fallbackCalls).toBe(1);
-      expect(FakeWebSocket.instances).toHaveLength(0);
+      expect(FakeWebSocket.instances[0]!.sent).toHaveLength(0);
     });
   });
 
@@ -1929,7 +1908,6 @@ describe("oversized Codex create frames", () => {
     expect(stage?.reused).toBe(false);
     expect(typeof stage?.ocxVersion).toBe("string");
     expect(stage?.bunVersion).toBe(BOUNDED_WS_RUNTIME);
-    // Content-free: the close reason is upstream text and never enters the record.
     expect(JSON.stringify(stage)).not.toContain("abnormal closure detail");
     expect(JSON.stringify(stage)).not.toContain("reason");
   });
@@ -1948,7 +1926,6 @@ describe("oversized Codex create frames", () => {
     await response.text();
     const stage = readCodexWsStage(response);
     expect(stage).toBeDefined();
-    // The happy path skips the UTF-8 walk of the create frame on purpose.
     expect(stage?.requestBytes).toBeNull();
     expect(stage?.closeCode).toBeNull();
     expect(stage?.sent).toBe(true);

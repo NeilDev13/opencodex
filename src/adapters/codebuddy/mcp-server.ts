@@ -1,14 +1,10 @@
 /**
- * Isolated MCP catalog used by the CodeBuddy adapter.
- *
- * This process advertises the current Codex tool schemas but deliberately never
- * executes a call. The parent adapter captures CodeBuddy's completed `tool_use`
- * frame, terminates this process tree, and returns the call to the Codex host,
+ * Isolated MCP catalog used by the CodeBuddy adapter. The parent adapter captures CodeBuddy's
+ * completed `tool_use` frame, terminates this process tree, and returns the call to the Codex host,
  * where the normal approval and sandbox boundary remains authoritative.
  */
 
 import { open } from "node:fs/promises";
-import { serveCodingAgentMcpTools } from "../coding-agent/mcp-server";
 import { CODEBUDDY_TOOL_LIMITS } from "./tool-bridge";
 
 interface ToolDefinition {
@@ -110,9 +106,11 @@ function assertBoundedSchema(schema: Record<string, unknown>): void {
   }
 }
 
-async function loadTools(path: string): Promise<ToolDefinition[]> {
-  const bytes = await readCatalogBounded(path);
-  const parsed: unknown = JSON.parse(bytes.toString("utf8"));
+export function parseToolCatalog(text: string): ToolDefinition[] {
+  if (utf8Bytes(text) > CODEBUDDY_TOOL_LIMITS.maxCatalogBytes) {
+    throw new Error("tool catalog is too large");
+  }
+  const parsed: unknown = JSON.parse(text);
   if (!Array.isArray(parsed)) throw new Error("tool catalog must be an array");
   if (parsed.length > CODEBUDDY_TOOL_LIMITS.maxTools) {
     throw new Error("tool catalog contains too many definitions");
@@ -149,8 +147,13 @@ async function loadTools(path: string): Promise<ToolDefinition[]> {
   });
 }
 
+async function loadTools(path: string): Promise<ToolDefinition[]> {
+  return parseToolCatalog((await readCatalogBounded(path)).toString("utf8"));
+}
+
 export async function runCodeBuddyMcpServer(catalogPath: string): Promise<void> {
   if (!catalogPath) throw new Error("missing tool catalog");
+  const { serveCodingAgentMcpTools } = await import("../coding-agent/mcp-server");
   await serveCodingAgentMcpTools(await loadTools(catalogPath), "opencodex-codebuddy-capture");
 }
 

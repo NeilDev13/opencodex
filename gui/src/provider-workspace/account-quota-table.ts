@@ -1,22 +1,24 @@
-/**
- * One row per account, one column per quota pool: the at-a-glance account table on the
- * Providers page. Pure data so the shape is testable without rendering.
- *
- * A pool is a registry entry, not a branch per provider: each entry names the window labels
- * (or standard fields) that carry its 5-hour and weekly readings, and a provider shows the
- * pools its accounts actually report.
- */
+import { hasNonEmptyOverageAfterLimit, isTerminalShortWindow, resetAtToMs, type CodexSpendableCredits } from "../../../src/codex/quota-types";
+import { isModelQuotaWindow, isQuotaPercentExhausted } from "../quota/unified-model";
+import { isThirtyDayOnlyPlan, type QuotaWindowReading } from "../codex-quota-utils";
+import { formatRemainingTime } from "../intl-formatters";
 
-export type PoolWindow = "fiveHour" | "weekly";
+type PoolWindow = "fiveHour" | "weekly";
 export type PoolKey = "gemini" | "claudeGpt" | "argon" | "subscription";
 
-interface QuotaWindowLike { label: string; percent: number; resetAt?: number }
-export interface QuotaLike {
+interface QuotaLike {
   fiveHourPercent?: number;
   fiveHourResetAt?: number;
+  shortPercent?: number;
+  shortResetAt?: number;
+  shortObservedAt?: number;
   weeklyPercent?: number;
   weeklyResetAt?: number;
-  customWindows?: readonly QuotaWindowLike[];
+  monthlyPercent?: number;
+  monthlyResetAt?: number;
+  credits?: CodexSpendableCredits | null;
+  creditsUsd?: { unlimited?: boolean; remaining?: number; percent?: number };
+  customWindows?: readonly QuotaWindowReading[];
 }
 
 type Reading = { percent: number; resetAt?: number };
@@ -34,7 +36,7 @@ const byLabel = (fiveHour: string, weekly: string) => {
   POOL_LABELS.add(fiveHour);
   POOL_LABELS.add(weekly);
   return (quota: QuotaLike) => {
-    const find = (label: string) => quota.customWindows?.find(window => window.label === label);
+    const find = (label: string) => quota.customWindows?.find(window => window.label === label && !isModelQuotaWindow(window));
     const out: Partial<Record<PoolWindow, Reading>> = {};
     const short = find(fiveHour);
     const long = find(weekly);
@@ -44,7 +46,7 @@ const byLabel = (fiveHour: string, weekly: string) => {
   };
 };
 
-export const QUOTA_POOLS: readonly PoolSpec[] = [
+const QUOTA_POOLS: readonly PoolSpec[] = [
   { key: "gemini", scarce: false, read: byLabel("Gem", "Gem (Weekly)") },
   { key: "claudeGpt", scarce: true, read: byLabel("Cla", "Cla (Weekly)") },
   { key: "argon", scarce: false, read: byLabel("Argon", "Argon (Weekly)") },
@@ -59,8 +61,8 @@ export const QUOTA_POOLS: readonly PoolSpec[] = [
 ];
 
 /** Custom windows no pool column shows (per-model rows, unknown labels), in their original order. */
-export function uncoveredWindows<W extends { label: string }>(windows: readonly W[] | undefined): W[] {
-  return (windows ?? []).filter(window => !POOL_LABELS.has(window.label));
+export function uncoveredWindows<W extends Pick<QuotaWindowReading, "label" | "scope" | "modelId">>(windows: readonly W[] | undefined): W[] {
+  return (windows ?? []).filter(window => isModelQuotaWindow(window) || !POOL_LABELS.has(window.label));
 }
 
 /** Upstream tier ids seen in the wild, mapped to their product names. Anything else shows raw. */
@@ -86,7 +88,12 @@ export function planDisplayName(plan: string | null | undefined, planLabel?: str
   return Object.hasOwn(PLAN_NAMES, tier) ? PLAN_NAMES[tier]! : label;
 }
 
-export type AccountFlag = "ok" | "banned" | "paused" | "verify" | "reauth" | "rateLimited" | "quotaLimited" | "warning" | "probeFailed" | "slow" | "stale";
+export type AccountFlag = "ok" | "banned" | "paused" | "verify" | "reauth" | "rateLimited" | "quotaLimited" | "quotaExhausted" | "quotaFull" | "warning" | "probeFailed" | "slow" | "stale";
+
+interface QuotaFlagWindow {
+  period: "short" | "weekly" | "monthly";
+  resetAt?: number;
+}
 
 /** A probe slower than this is flagged; real Antigravity quota reads answer in about a second. */
 export const SLOW_PROBE_MS = 8_000;
@@ -98,13 +105,18 @@ export interface QuotaTableAccount {
   planLabel?: string;
   active: boolean;
   paused: boolean;
+  /** True only for Codex accounts, where go/free plans ignore weekly windows in favor of 30-day + burst. */
+  isCodex?: boolean;
+  creditsAfterLimit?: boolean;
+  credits?: {
+    hasCredits?: boolean;
+    unlimited?: boolean;
+    overageLimitReached?: boolean;
+    balance?: string;
+  };
   needsReauth?: boolean;
   /** Upstream asked for account verification (a 403), as opposed to a refused refresh token. */
   verifyRequired?: boolean;
-  /**
-   * Auto-paused because upstream refused the account itself (`account_permission_denied`).
-   * The row replaces its quota cells with one notice; resuming is the manual way back.
-   */
   banned?: { message?: string; pausedAt?: number; statusCode?: number };
   health?: { status: string; reason?: string };
   quota?: QuotaLike | null;
@@ -125,27 +137,110 @@ export interface QuotaTableRow {
   flag: AccountFlag;
   /** Probe status when the flag came from a probe, for its label. */
   probeStatus?: string;
+  /** Governing window behind `quotaExhausted` or `quotaFull`, for per-window tooltips. */
+  quotaFlagWindow?: QuotaFlagWindow;
   cells: Partial<Record<PoolKey, Partial<Record<PoolWindow, PoolCell>>>>;
   /** Scarce pools whose soonest reset among usable accounts belongs to this row. */
   next: PoolKey[];
 }
 
-export interface QuotaTable {
+interface QuotaTable {
   pools: PoolSpec[];
   rows: QuotaTableRow[];
 }
 
 /** Upstream resets arrive in seconds or milliseconds; QuotaBars reads them the same way. */
 function toMs(value: number | undefined): number | undefined {
-  if (typeof value !== "number" || !Number.isFinite(value)) return undefined;
-  return value > 10_000_000_000 ? value : value * 1000;
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) return undefined;
+  return resetAtToMs(value);
 }
 
 function clampUsed(usedPercent: number): number {
   return Math.max(0, Math.min(100, usedPercent));
 }
 
-function accountFlag(account: QuotaTableAccount): { flag: AccountFlag; probeStatus?: string } {
+type WindowExhaustion = { state: "none" | "window_full" | "unavailable"; resetAt?: number };
+
+function classifyQuotaWindow(percent: number | undefined, resetAt: number | undefined, now: number): WindowExhaustion {
+  if (!isQuotaPercentExhausted(percent)) return { state: "none" };
+  const resetMs = toMs(resetAt);
+  if (resetMs !== undefined) {
+    return resetMs > now ? { state: "unavailable", resetAt: resetMs } : { state: "none" };
+  }
+  return { state: "window_full" };
+}
+
+function evaluateGoverningQuotaFlag(
+  account: QuotaTableAccount,
+  now: number,
+): { flag: "quotaExhausted" | "quotaFull"; quotaFlagWindow?: QuotaFlagWindow } | null {
+  if (account.quotaUnavailable || !account.quota) return null;
+  const quota = account.quota;
+  if (hasNonEmptyOverageAfterLimit({
+    creditsAfterLimit: account.creditsAfterLimit,
+    credits: account.credits,
+    quotaCredits: quota.credits,
+    creditsUsd: quota.creditsUsd,
+  })) return null;
+
+  const shortPercent = quota.fiveHourPercent ?? quota.shortPercent;
+  const shortResetAt = quota.fiveHourResetAt ?? quota.shortResetAt;
+  const shortState: WindowExhaustion = account.isCodex === true
+    && isTerminalShortWindow({
+      ...(typeof shortPercent === "number" ? { shortPercent } : {}),
+      ...(typeof shortResetAt === "number" ? { shortResetAt } : {}),
+      ...(typeof quota.shortObservedAt === "number" ? { shortObservedAt: quota.shortObservedAt } : {}),
+    }, now)
+    ? { state: "unavailable", resetAt: toMs(shortResetAt) }
+    : classifyQuotaWindow(shortPercent, shortResetAt, now);
+
+  // Only Codex accounts treat `go`/`free` as 30-day-only plans; other providers keep weekly governing.
+  const codexThirtyDayOnly = account.isCodex === true && isThirtyDayOnlyPlan(account.plan);
+  const standardCandidates: Array<{ period: QuotaFlagWindow["period"]; result: WindowExhaustion }> = [
+    ...(codexThirtyDayOnly ? [] : [{ period: "weekly" as const, result: classifyQuotaWindow(quota.weeklyPercent, quota.weeklyResetAt, now) }]),
+    { period: "monthly", result: classifyQuotaWindow(quota.monthlyPercent, quota.monthlyResetAt, now) },
+    { period: "short", result: shortState },
+  ];
+
+  const standardUnavailable = standardCandidates.find(entry => entry.result.state === "unavailable");
+  if (standardUnavailable) {
+    return {
+      flag: "quotaExhausted",
+      quotaFlagWindow: {
+        period: standardUnavailable.period,
+        ...(standardUnavailable.result.resetAt !== undefined ? { resetAt: standardUnavailable.result.resetAt } : {}),
+      },
+    };
+  }
+  const standardFull = standardCandidates.find(entry => entry.result.state === "window_full");
+  if (standardFull) {
+    return { flag: "quotaFull", quotaFlagWindow: { period: standardFull.period } };
+  }
+
+  // Vendor-specific multi-pool providers (Antigravity Gem / Cla / Argon): flag the whole account
+  // only when every reported non-subscription pool has an active (non-expired) full window.
+  const vendorPoolStates: Array<"none" | "window_full" | "unavailable"> = [];
+  for (const pool of QUOTA_POOLS) {
+    if (pool.key === "subscription") continue;
+    const readings = pool.read(quota);
+    const present = [readings.fiveHour, readings.weekly].filter((reading): reading is Reading =>
+      reading !== undefined && Number.isFinite(reading.percent));
+    if (present.length === 0) continue;
+    const classified = present.map(reading => classifyQuotaWindow(reading.percent, reading.resetAt, now));
+    if (classified.some(entry => entry.state === "unavailable")) vendorPoolStates.push("unavailable");
+    else if (classified.some(entry => entry.state === "window_full")) vendorPoolStates.push("window_full");
+    else vendorPoolStates.push("none");
+  }
+  if (vendorPoolStates.length > 0 && vendorPoolStates.every(state => state !== "none")) {
+    return { flag: vendorPoolStates.every(state => state === "unavailable") ? "quotaExhausted" : "quotaFull" };
+  }
+  return null;
+}
+
+function accountFlag(
+  account: QuotaTableAccount,
+  now: number,
+): { flag: AccountFlag; probeStatus?: string; quotaFlagWindow?: QuotaFlagWindow } {
   if (account.banned) return { flag: "banned" };
   if (account.paused) return { flag: "paused" };
   if (account.verifyRequired) return { flag: "verify" };
@@ -154,6 +249,8 @@ function accountFlag(account: QuotaTableAccount): { flag: AccountFlag; probeStat
   const probe = account.probe;
   // An expired access token is routine (refreshed on the next request), not a failed probe.
   if (probe && probe.status !== "ok" && probe.status !== "paused" && probe.status !== "token_expired") return { flag: "probeFailed", probeStatus: probe.status };
+  const quotaFlag = evaluateGoverningQuotaFlag(account, now);
+  if (quotaFlag) return quotaFlag;
   if (account.health?.status === "warning") return { flag: "warning" };
   if (probe?.status === "ok" && typeof probe.latencyMs === "number" && probe.latencyMs > SLOW_PROBE_MS) return { flag: "slow" };
   if (account.quotaUnavailable) return { flag: account.quota ? "warning" : "stale" };
@@ -162,10 +259,6 @@ function accountFlag(account: QuotaTableAccount): { flag: AccountFlag; probeStat
 
 const USABLE: ReadonlySet<AccountFlag> = new Set(["ok", "slow", "stale", "warning"]);
 
-/**
- * `strategy` is the pool's effective selection strategy. The `next` marker projects reset-first
- * ordering only, so any other (or unknown) strategy gets no marker rather than a wrong guess.
- */
 export function buildQuotaTable(accounts: readonly QuotaTableAccount[], now = Date.now(), strategy?: string): QuotaTable {
   const rows: QuotaTableRow[] = accounts.map(account => {
     const cells: QuotaTableRow["cells"] = {};
@@ -182,7 +275,7 @@ export function buildQuotaTable(accounts: readonly QuotaTableAccount[], now = Da
         if (cell.fiveHour || cell.weekly) cells[pool.key] = cell;
       }
     }
-    return { account, plan: planDisplayName(account.plan, account.planLabel), ...accountFlag(account), cells, next: [] };
+    return { account, plan: planDisplayName(account.plan, account.planLabel), ...accountFlag(account, now), cells, next: [] };
   });
 
   const pools = QUOTA_POOLS.filter(pool => rows.some(row => row.cells[pool.key]));
@@ -194,7 +287,7 @@ export function buildQuotaTable(accounts: readonly QuotaTableAccount[], now = Da
       const cell = row.cells[pool.key];
       if (!cell || !USABLE.has(row.flag)) continue;
       const windows = [cell.fiveHour, cell.weekly].filter((window): window is PoolCell => window !== undefined);
-      if (windows.some(window => window.used >= 100)) continue;
+      if (windows.some(window => isQuotaPercentExhausted(window.used))) continue;
       const resetAt = (cell.weekly ?? cell.fiveHour)?.resetAt;
       if (resetAt === undefined) continue;
       if (!best || resetAt < best.resetAt) best = { row, resetAt };
@@ -204,14 +297,7 @@ export function buildQuotaTable(accounts: readonly QuotaTableAccount[], now = Da
   return { pools, rows };
 }
 
-/** "45m", "3h 12m", "2d 5h"; under a minute reads "<1m". */
-export function formatCountdown(resetAt: number, now = Date.now()): string {
-  const minutes = Math.floor((resetAt - now) / 60_000);
-  if (minutes < 1) return "<1m";
-  const days = Math.floor(minutes / 1440);
-  const hours = Math.floor((minutes % 1440) / 60);
-  const mins = minutes % 60;
-  if (days > 0) return `${days}d ${hours}h`;
-  if (hours > 0) return `${hours}h ${mins}m`;
-  return `${mins}m`;
+/** Compact, locale-aware countdown: "45m", "3h 12m", "2d 5h" in English; null once past. */
+export function formatCountdown(resetAt: number, now = Date.now(), locale = "en"): string | null {
+  return formatRemainingTime(resetAt, locale, now, "narrow");
 }

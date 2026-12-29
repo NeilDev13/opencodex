@@ -5,6 +5,7 @@ import { durableBunChildEnv, durableBunPath } from "../lib/bun-runtime";
 import { selfLaunchArgv } from "../lib/self-launch-argv";
 import { isDesktopSupervised } from "../lib/system-restart-contract";
 import { withLoginShellPath } from "./login-shell-path";
+import { readServiceBackend } from "../service/state";
 import {
   WINDOWS_SCHTASKS_CREATE_ACCESS_DENIED_MARKER,
   isWindowsSchtasksCreateAccessDenied,
@@ -126,9 +127,12 @@ export function resetStartupInstallStateForTests(): void {
 export function startupInstallArgv(
   action: StartupInstallAction,
   options?: { repair?: boolean },
+  installedBackend = readServiceBackend,
 ): string[] {
   if (action === "install-service") {
-    return options?.repair ? ["service", "repair"] : ["service", "install"];
+    if (options?.repair) return ["service", "repair"];
+    return process.platform === "win32" && installedBackend() === "scheduler"
+      ? ["service", "install", "--allow-uac"] : ["service", "install"];
   }
   return ["codex-shim", "install"];
 }
@@ -148,10 +152,6 @@ function extractOcxErrorCode(text: string): string | null {
   return match ? match[0] : null;
 }
 
-/**
- * Classify a CLI install failure, keeping the machine marker separate from the
- * truncated user-facing diagnostic.
- */
 export function classifyCliInstallFailure(stdout: string, stderr: string, error: Error): CliInstallFailure {
   const stdoutText = stdout.trim();
   const stderrText = stderr.trim();
@@ -173,10 +173,6 @@ export function installFailureDetail(stdout: string, stderr: string, error: Erro
   return classifyCliInstallFailure(stdout, stderr, error).detail;
 }
 
-/**
- * Under OpenCodex Desktop the proxy has the GUI launch PATH, where no user-installed Codex is
- * visible. The shim installer gets the user's login-shell PATH instead (#6971).
- */
 async function installChildEnv(action: StartupInstallAction): Promise<NodeJS.ProcessEnv> {
   if (action !== "install-shim" || !(installLaunch.isDesktopSupervised ?? isDesktopSupervised)()) return process.env;
   return (installLaunch.withLoginShellPath ?? withLoginShellPath)(process.env);

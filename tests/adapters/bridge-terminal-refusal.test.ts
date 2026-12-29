@@ -3,12 +3,6 @@ import { bridgeToResponsesSSE } from "../../src/bridge";
 import { isTerminalRefusalCode } from "../../src/lib/errors";
 import type { AdapterEvent, OcxUsage } from "../../src/types";
 
-/**
- * #4312: codex-rs maps every `response.incomplete` to a retryable stream error and never reads
- * `incomplete_details.retryable`, so an upstream refusal delivered that way is re-sent through the
- * whole stream retry budget. Only `response.failed` with a terminal-refusal `error.code` ends the
- * turn, and only the Responses inbound wire opts into that delivery.
- */
 type BridgeOptions = NonNullable<Parameters<typeof bridgeToResponsesSSE>[7]>;
 type Frame = { name: string; data: Record<string, any> };
 
@@ -67,7 +61,6 @@ describe("Responses bridge: terminal upstream refusal", () => {
     expect(response.error.message).toContain("start a new conversation");
     expect(response.retryable).toBe(false);
     expect(response.incomplete_details).toBeUndefined();
-    // A refused turn still consumed tokens.
     expect(response.usage.input_tokens).toBe(120);
     expect(response.usage.output_tokens).toBe(7);
     expect(usages).toEqual([USAGE]);
@@ -183,6 +176,8 @@ describe("Responses bridge: terminal upstream refusal", () => {
       { type: "incomplete", reason: "max_output_tokens", usage: USAGE },
       // A cap is a legitimate truncation the client may continue, whatever the verdict says.
       { type: "incomplete", reason: "max_output_tokens", retryable: false, usage: USAGE },
+      { type: "incomplete", reason: "structured_output_not_conforming", usage: USAGE },
+      { type: "incomplete", reason: "structured_output_not_conforming", retryable: true, usage: USAGE },
       { type: "incomplete", reason: "upstream_stall_timeout", retryable: false },
     ];
     for (const event of stillIncomplete) {
@@ -192,6 +187,28 @@ describe("Responses bridge: terminal upstream refusal", () => {
       expect(frame.data.response.incomplete_details.reason).toBe((event as { reason: string }).reason);
       expect(frame.data.response.error).toBeUndefined();
     }
+  });
+
+  test("a non-retryable structured-output mismatch becomes response.failed with the shared message", async () => {
+    const frame = await terminal([{
+      type: "incomplete",
+      reason: "structured_output_not_conforming",
+      retryable: false,
+      message: "The provider's final output did not conform to the requested structured output format.",
+      usage: USAGE,
+    }], { terminalRefusalAsFailed: true });
+
+    expect(frame.name).toBe("response.failed");
+    const response = frame.data.response;
+    expect(response.error).toEqual(response.last_error);
+    expect(response.error).toMatchObject({
+      type: "invalid_request_error",
+      code: "invalid_prompt",
+      message: "The provider's final output did not conform to the requested structured output format.",
+    });
+    expect(isTerminalRefusalCode(response.error.code)).toBe(true);
+    expect(response.retryable).toBe(false);
+    expect(response.incomplete_details).toBeUndefined();
   });
 
   test("a done carrying a filter stop reason is not promoted", async () => {

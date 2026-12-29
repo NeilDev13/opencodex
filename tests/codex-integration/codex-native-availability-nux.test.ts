@@ -22,6 +22,7 @@ import { saveConfig } from "../../src/config";
 import { CODEX_FORWARD_BASE_URL } from "../../src/providers/openai-tiers";
 import type { OcxConfig } from "../../src/types";
 import { createTempHome, type TempHome } from "../helpers/temp-home";
+import { installIsolatedCodexHome, type IsolatedCodexHome } from "../helpers/isolated-codex-home";
 
 const MODEL = "gpt-6-astra";
 const WRITER_MODEL = "gpt-5.6-sol";
@@ -29,7 +30,7 @@ const CLIENT_VERSION = "0.146.0";
 setDefaultTimeout(30_000);
 const mainCredential: CodexModelEntitlementCredentialSnapshot = {
   accountId: MAIN_CODEX_ACCOUNT_ID, accessToken: "synthetic-main-token",
-  chatgptAccountId: "synthetic-main-account", credentialIdentity: "synthetic:main",
+  chatgptAccountId: "synthetic-main-account", credentialIdentity: "main:synthetic-main-account",
 };
 const poolCredential: CodexModelEntitlementCredentialSnapshot = {
   accountId: "synthetic-pool", accessToken: "synthetic-pool-token",
@@ -52,7 +53,20 @@ async function snapshot(main: unknown[], pool: unknown[] = [], mainFails = false
   });
 }
 
-beforeEach(() => { resetCodexModelEntitlementCacheForTests(); bindStoredCodexPoolRoutingForTests(["synthetic-pool"]); });
+let mainHome: IsolatedCodexHome;
+beforeEach(() => {
+  resetCodexModelEntitlementCacheForTests();
+  bindStoredCodexPoolRoutingForTests(["synthetic-pool"]);
+  mainHome = installIsolatedCodexHome("ocx-roster-nux-");
+  writeFileSync(join(mainHome.path, "auth.json"), JSON.stringify({ tokens: { access_token: mainCredential.accessToken, account_id: mainCredential.chatgptAccountId } }));
+});
+
+test("a roster fetched with a different main bearer cannot supply a prompt for the active login", async () => {
+  writeFileSync(join(mainHome.path, "auth.json"), JSON.stringify({ tokens: { access_token: "replacement", account_id: mainCredential.chatgptAccountId } }));
+  const result = await snapshot([rosterRow(MODEL, { message: "Stale main prompt" })]);
+  expect(result.confirmedAccountIds.has(MAIN_CODEX_ACCOUNT_ID)).toBeFalse();
+  expect(result.availabilityNuxByAccount?.has(MAIN_CODEX_ACCOUNT_ID)).toBeFalse();
+});
 
 test("confirmed main roster projects only its bounded message onto a bare native row", async () => {
   const result = await snapshot([rosterRow(MODEL, { message: `  ${"M".repeat(2_100)}  `, extra: "ignored" })],
@@ -89,7 +103,6 @@ test.each([undefined, null, "bad", [], {}, { message: "  " }, { message: 42 }])(
 );
 
 test("the cap never splits a surrogate pair and lone surrogates are dropped", async () => {
-  // 1,999 ASCII units then an emoji: the 2,000-unit cut lands between its two halves.
   const straddling = `${"a".repeat(1_999)}\u{1F600}tail`;
   const cut = await snapshot([rosterRow(MODEL, { message: straddling })]);
   const cutMessage = cut.availabilityNuxByAccount?.get(MAIN_CODEX_ACCOUNT_ID)?.get(MODEL)?.message ?? "";
@@ -262,7 +275,7 @@ test.each(["retained", "convergence"] as const)("%s projects fresh per-account r
   }));
   saveCodexAccountCredential("synthetic-pool", {
     accessToken: "synthetic-pool-token", refreshToken: "synthetic-pool-refresh",
-    expiresAt: Date.now() + 300_000, chatgptAccountId: "synthetic-pool-account",
+    expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: "synthetic-pool-account",
   });
   globalThis.fetch = (async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input : input.url);
@@ -297,8 +310,6 @@ test.each(["retained", "convergence"] as const)("%s projects fresh per-account r
     for (const slug of [`desktop/${WRITER_MODEL}`, `team/${WRITER_MODEL}`]) {
       expect(rows.find(row => row.slug === slug)).not.toHaveProperty("availability_nux");
     }
-    // Compare the persisted window with the final roster projection, not the
-    // temporary pinned value used during the observed-state merge.
     for (const slug of [WRITER_MODEL, `desktop/${WRITER_MODEL}`, `team/${WRITER_MODEL}`]) {
       rows.find(row => row.slug === slug)!.auto_compact_token_limit = 100_000;
     }
@@ -309,8 +320,6 @@ test.each(["retained", "convergence"] as const)("%s projects fresh per-account r
         expect(rows.find(row => row.slug === slug)?.auto_compact_token_limit).toBe(100_000);
       }
     }
-    // The first duplicate survives publication, whether its budget is lower or
-    // higher than the later row. Projection must use that same incoming row.
     for (const [firstBudget, laterBudget] of [[100_000, 150_000], [150_000, 100_000]]) {
       const duplicates = [WRITER_MODEL, `desktop/${WRITER_MODEL}`, `team/${WRITER_MODEL}`].map(slug => {
         const first = rows.find(row => row.slug === slug)!;
@@ -332,7 +341,7 @@ test.each(["retained", "convergence"] as const)("%s projects fresh per-account r
     resetCodexModelEntitlementCacheForTests();
     rows = await writeWith(writer, config);
     const fallback = rows.find(row => row.slug === WRITER_MODEL);
-    expect(fallback).toMatchObject({ context_window: 272_000, max_context_window: 922_000, auto_compact_token_limit: 244_800 });
+    expect(fallback).toMatchObject({ context_window: 272_000, max_context_window: 872_000, auto_compact_token_limit: 244_800 });
     expect(fallback?.supports_experimental_context).not.toBe(true);
     expect(rows.find(row => row.slug === WRITER_MODEL)?.availability_nux).toBeNull();
     for (const slug of [`desktop/${WRITER_MODEL}`, `team/${WRITER_MODEL}`]) {
@@ -356,4 +365,4 @@ test.each(["retained", "convergence"] as const)("%s projects fresh per-account r
   }
 });
 
-afterEach(() => resetCodexModelEntitlementCacheForTests());
+afterEach(() => { resetCodexModelEntitlementCacheForTests(); mainHome.restore(); });

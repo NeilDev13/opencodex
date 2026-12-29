@@ -1,10 +1,14 @@
+import { automaticCodexWriteSkip } from "../change-record";
+import { withDerivedCatalogInstructions } from "./native-instructions";
 import { projectAntigravitySelectedModels } from "../../providers/antigravity-effort-families";
 import { configuredUltraFastSlugs, retainedFlexPolicyBySlug } from "./configured-tiers";
+import { rankPickerUsage } from "./picker-order-policy";
+import { persistMostUsedPickerSnapshot, refreshMostUsedPickerSnapshot, type RefreshedPickerSnapshot } from "./picker-order-policy-runtime";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { initializeConfigOwnership } from "../../lib/config-ownership";
 import { getConfigDir, loadConfig, ultraFastTierEnabled, websocketsEnabled, withConfigMutationLockSync } from "../../config";
-import { resolveMultiAgentMode } from "../../config/multi-agent-surface";
+import { resolveMultiAgentMode, resolveMultiAgentModeByModel } from "../../config/multi-agent-surface";
 import { resolveRoutedCatalogDefaults } from "../../config/schema/routed-catalog-defaults";
 import { shouldSyncCodexOnStart } from "../desired-state";
 import { legacyCustomModelCatalogSlugs } from "../custom-model-catalog-migration";
@@ -19,6 +23,7 @@ import { codexAccountNamespaceEntries, isMainCodexAccountTarget } from "../accou
 import { MAIN_CODEX_ACCOUNT_ID } from "../main-account";
 import { applyNativeRosterMetadata } from "./access-programs";
 import { advanceNativeInheritanceTemplate, captureNativeInheritanceTemplate } from "./native-template";
+import { applyAutoSpeed } from "./auto-speed";
 import { omitDisabledNativeCatalogEntries } from "./native-omission";
 import {
   availableAccountGatedNativeModels,
@@ -33,6 +38,7 @@ import {
   activeCodexModelsCachePath,
   catalogBackupPathFor,
   catalogHasRoutedEntries,
+  catalogModelSlug,
   findNativeTemplate,
   isDefaultCatalogPath,
   legacyCatalogBackupPath,
@@ -59,11 +65,12 @@ import {
   upstreamNativeEntry,
 } from "./metadata";
 import { trustedAccountBoundNativeCatalogSlug } from "./account-models";
-import { bundledCatalogCacheState, bundledCodexCatalogSnapshot, loadBundledCodexCatalogAsync } from "./bundled";
+import { bundledCatalogCacheState, bundledCatalogObservationSnapshot, bundledCodexCatalogSnapshot, loadBundledCodexCatalogAsync } from "./bundled";
 import { isMultiAgentV2Enabled } from "../features";
 import { clampCatalogModelsToCodexSupport } from "./effort";
 import { suppressedSyntheticMaxCatalogSlugs } from "./model-hints";
-import { filterCatalogVisibleModels, gatherRoutedModels, type CatalogGatherProviderModelOutcome } from "./provider-fetch";
+import { gatherRoutedModels, type CatalogGatherProviderModelOutcome } from "./provider-fetch";
+import { filterCodexCatalogVisibleModels } from "./model-visibility";
 import { comboCatalogDescriptions, dedupeCatalogEntriesBySlug, enforceCatalogSlugUniqueness, exactComboCatalogSlugs, type ComboCatalogOmission } from "./aggregation";
 import {
   withCatalogWriteSerialization,
@@ -93,6 +100,8 @@ import { finishUpstreamNativeEntry } from "./derive-entry";
 import { finalizeAutoReviewModelOverride } from "./auto-review";
 import { gatedNativeAccountLabel, gatedNativeReauthSuppressionReason, warnGatedNativeSuppressedOnce } from "./gated-native-warn";
 import { reserveCatalogSuppressionReason, warnReserveSuppressedOnce } from "./reserve-warn";
+import { observedUltraFastModelsBySelector } from "./native-ultrafast";
+import { clientWriteRefusal } from "../../features/kill-switches";
 
 interface RetainedCatalogSyncRead {
   readonly catalogPath: string;
@@ -112,35 +121,22 @@ interface RetainedCatalogSyncResult {
   path: string;
   catalogWritten: boolean;
   comboOmissions: ComboCatalogOmission[];
-  /** Validated catalog commit (including identical bytes), or a refused refresh. */
   refreshOutcome?: "committed" | "refused";
-  /**
-   * `desired_disabled`: observed under K after the provider await. `unbacked_routed_removal`: the
-   * catalog would lose routed namespaces config.json still enables, or config.json is missing or
-   * unreadable (#6529). `foreign_owner`: this Codex home is bound to another OPENCODEX_HOME. Nothing
-   * was written in any of these cases.
-   */
-  skippedReason?: "desired_disabled" | "unbacked_routed_removal" | "foreign_owner" | "owner_unknown";
+  skippedReason?: "desired_disabled" | "recovery_pending" | "unbacked_routed_removal" | "foreign_owner" | "owner_unknown";
   /** With `unbacked_routed_removal`: how many routed namespaces the refused write would have emptied. */
   protectedRoutedNamespaces?: number;
 }
 
-/**
- * Catalog/cache commit overrides.
- *
- * An explicit `ocx sync` is also the refresh path for side profiles that consume
- * the OpenCodex catalog without injection (for example a custom `model_provider`
- * that routes to the proxy). In that mode the Codex integration toggle only
- * governs config/history injection; the catalog and models cache may still be
- * refreshed, so `allowWhenDesiredDisabled` lets the commit path ignore the OFF
- * gate that otherwise protects a fully native home.
- */
+/** Catalog/cache commit overrides. */
 export interface CodexCatalogSyncOptions {
   allowWhenDesiredDisabled?: boolean;
+  /** Nobody asked for it, so it writes nothing while an interrupted Codex change waits for a person. */
+  automatic?: boolean;
 }
 
 interface RetainedCatalogSyncWrite {
   readonly config: OcxConfig;
+  readonly modelPickerOrderOverride?: readonly string[];
   readonly goModels: CatalogModel[];
   readonly providerModelOutcomes: readonly CatalogGatherProviderModelOutcome[];
   readonly comboOmissions: ComboCatalogOmission[];
@@ -169,7 +165,7 @@ function loadCatalogForRetainedSync(path: string): RawCatalog | null {
   if (active && (!isDefaultCatalogPath(path) || findNativeTemplate(active))) return active;
   return readCatalog(catalogBackupPathFor(path))
     ?? (isDefaultCatalogPath(path) ? readCatalog(legacyCatalogBackupPath()) : null)
-    ?? readCatalog(activeCodexModelsCachePath())
+    ?? withDerivedCatalogInstructions(readCatalog(activeCodexModelsCachePath()))
     ?? active;
 }
 
@@ -195,33 +191,13 @@ function retainedCatalogSyncEvidence(
   });
 }
 
-/**
- * The bundled-template half of the same evidence, observed separately.
- *
- * The runtime process memo is deliberately NOT here, and that exclusion took three
- * attempts to get honest. Gathering resolves the Codex runtime lazily and under its
- * own cache key, so this path cannot pre-settle that memo: baselining it before the
- * await always detected our own side effect and refused every write, and baselining
- * it after the await captured a runtime that ANOTHER process had moved as though it
- * were ours — a catalog prepared from R1 committing after authority reached R2.
- *
- * Runtime authority is covered where it is actually durable instead: the persisted
- * `codex-runtime.json` bytes sit in the pre-await filesystem evidence, PRESENT or
- * ABSENT, so a cross-process runtime move is caught. What is left uncovered, and is
- * written down rather than papered over, is a same-process in-memory runtime swap
- * that never touches that file — WP11 owns the lock that makes that case decidable.
- */
+/** The bundled-template half of the same evidence, observed separately. */
 function retainedCatalogProcessEvidence(): string {
   return JSON.stringify({
     bundledCatalogCache: bundledCatalogCacheState(),
   });
 }
 
-/**
- * Capture every local catalog input the retained sync path consults before its
- * provider await. The exact evidence is compared after K acquisition; a newer
- * catalog/backup/cache or target selection makes this attempt a no-write.
- */
 function readRetainedCatalogSync(config: OcxConfig): RetainedCatalogSyncRead | null {
   const catalogPath = readCodexCatalogPath();
   const catalog = loadCatalogForRetainedSync(catalogPath);
@@ -285,9 +261,9 @@ function catalogModelsForMergeWithNativeRecovery(
   ]);
 }
 
-/** Merge retained rows, project confirmed account metadata, and publish only changed catalog bytes. */
 function writeRetainedCatalogSync({
   config,
+  modelPickerOrderOverride,
   goModels,
   providerModelOutcomes,
   comboOmissions,
@@ -327,7 +303,7 @@ function writeRetainedCatalogSync({
 
   // Hide disabled models from Codex, then feature the chosen subagent models (native OR routed)
   // by giving them the lowest priority — see buildCatalogEntries for why priority, not array order.
-  const enabledGo = filterCatalogVisibleModels(goModels, config);
+  const enabledGo = filterCodexCatalogVisibleModels(goModels, config);
   const featured = config.subagentModels ?? [];
   const orderedGoModels = orderForSubagents(enabledGo, featured); // stable tie-break among equal priorities
   const suppressedSyntheticMaxSlugs = suppressedSyntheticMaxCatalogSlugs(
@@ -335,7 +311,7 @@ function writeRetainedCatalogSync({
     orderedGoModels,
     catalogModelsForMerge,
   );
-  const modelPickerOrder = config.modelPickerOrder ?? [];
+  const modelPickerOrder = modelPickerOrderOverride ?? config.modelPickerOrder ?? [];
   const multiAgentMode: MultiAgentMode = resolveMultiAgentMode(config);
   const exactComboSlugs = exactComboCatalogSlugs(config);
   const bareEligibleAccountIds = providerCodexAccountMode(
@@ -514,6 +490,7 @@ function writeRetainedCatalogSync({
       disabledNativeAccountSlugs: new Set([...disabledNativeSlugs(config)].filter(slug => suppressedBareNativeSlugs.has(slug))),
       multiAgentV2Enabled,
       keepNativeChatGptOnV1: config.keepNativeChatGptOnV1 === true,
+      multiAgentModeByModel: resolveMultiAgentModeByModel(config),
       openaiContextCap,
       accountNativeSlugs,
       accountNativeSlugsBySelector,
@@ -522,9 +499,11 @@ function writeRetainedCatalogSync({
     : [];
   catalog.models = mergeCatalogEntriesFromObservedState({
     ultraFastTier: ultraFastTierEnabled(config),
+    observedUltraFastModelsBySelector: observedUltraFastModelsBySelector(config),
     configuredUltraFastSlugs: configuredUltraFastSlugs(orderedGoModels),
     retainedFlexPolicyBySlug: retainedFlexPolicyBySlug(config.providers ?? {}, catalogModelsForMerge, orderedGoModels),
     modelPickerOrder,
+    modelPickerOrderMode: config.modelPickerOrderMode,
     accountSelectors,
     catalogModels: catalogModelsForMerge,
     baselineCatalogModels: baselineCatalog?.models ?? [],
@@ -542,6 +521,7 @@ function writeRetainedCatalogSync({
     multiAgentMode,
     multiAgentV2Enabled,
     keepNativeChatGptOnV1: config.keepNativeChatGptOnV1 === true,
+    multiAgentModeByModel: resolveMultiAgentModeByModel(config),
     exactComboSlugs,
     comboDescriptions: comboCatalogDescriptions(config),
     hasPhysicalComboProvider,
@@ -559,26 +539,18 @@ function writeRetainedCatalogSync({
     },
   });
   applyNativeRosterMetadata(catalog.models, modelEntitlements, accountTargets, openaiContextCap, catalogModelsForMerge);
-  clampCatalogModelsToCodexSupport(catalog.models, { observedCatalog: bundledCodexCatalogSnapshot() });
+  clampCatalogModelsToCodexSupport(catalog.models, bundledCatalogObservationSnapshot());
   finalizeAutoReviewModelOverride(catalog.models, catalogModelsForMerge, config);
   advanceNativeInheritanceTemplate(catalog, catalog.models, shouldUpgradeToUpstreamEntry);
+  applyAutoSpeed(catalog.models, config);
   // Last mutation before serialization; see `enforceCatalogSlugUniqueness` for why the ordering
   // against the effort clamp is load-bearing rather than cosmetic.
   catalog.models = enforceCatalogSlugUniqueness(omitDisabledNativeCatalogEntries(catalog.models, config), true);
 
   const added = goEntries.length + accountBoundEntries.length;
   const content = `${JSON.stringify(catalog, null, 2)}\n`;
-  // A byte-identical rewrite is not a catalog change, but every mtime-keyed reader
-  // has to treat it as one. The app-server staleness classifier (#857) is the one
-  // that matters: it compares this file's mtime against each running Codex's start
-  // time, so an ordinary `ocx start` — or any dashboard action that re-syncs an
-  // unchanged model set — marked every already-running Codex as holding an outdated
-  // in-memory catalog. Since #1407 that verdict silences opencodex's own model
-  // guidance entirely (no preferred model, no roster) for the rest of that Codex's
-  // lifetime, so a configured injectionModel stops reaching the session even though
-  // nothing about the catalog changed. Skipping the no-op write keeps both the mtime
-  // and `catalogWritten` honest; `added` still reports the routed rows the catalog
-  // carries, because they are on disk either way.
+  // A byte-identical rewrite is not a catalog change, but every mtime-keyed reader has to treat it
+  // as one.
   const preparedCatalog: PreparedCatalogFileWrite = { path: catalogPath, content };
   if (!preparedBytesDifferFromDisk(preparedCatalog)) {
     return { added, path: catalogPath, catalogWritten: false, comboOmissions };
@@ -641,7 +613,6 @@ export async function syncCatalogModels(
     await resolvePendingInitialModelSelection(config);
   }
   const owningCodexHome = getCodexHome();
-  // Settle before reading content and its matching evidence; no pre-refresh catalog is reused.
   await loadBundledCodexCatalogAsync();
   const preflightRead = readRetainedCatalogSync(config);
   if (preflightRead === null) {
@@ -678,6 +649,9 @@ export async function syncCatalogModels(
     }),
     resolveAdmittedCodexModelEntitlements(config),
   ]);
+  const pickerSnapshot = providerModelOutcomes.some(outcome => outcome.state === "degraded")
+    ? null : await refreshMostUsedPickerSnapshot(config, filterCodexCatalogVisibleModels(goModels, config));
+  let snapshotToPersist: RefreshedPickerSnapshot | null = null;
   const committed = withCatalogWriteSerialization(owningCodexHome, permit => {
     // Desired state can flip OFF during the provider await above. The catalog
     // evidence revalidation below cannot see that — intent lives in our config,
@@ -686,7 +660,7 @@ export async function syncCatalogModels(
     // of a routed catalog/cache surviving a completed disable. An explicit
     // catalog-only sync opts out of that gate: the user asked for a refresh even
     // when injection is OFF, and the toggle only protects config/history writes.
-    if (!shouldSyncCodexOnStart(loadConfig()) && options?.allowWhenDesiredDisabled !== true) {
+    if (!shouldSyncCodexOnStart(loadConfig()) && (options?.allowWhenDesiredDisabled !== true || clientWriteRefusal() !== null)) {
       return {
         added: 0,
         path: prepared.catalogPath,
@@ -694,6 +668,10 @@ export async function syncCatalogModels(
         comboOmissions,
         skippedReason: "desired_disabled" as const,
       };
+    }
+    // The same for a change of Codex that was interrupted during the await.
+    if (options?.automatic && automaticCodexWriteSkip()) {
+      return { added: 0, path: prepared.catalogPath, catalogWritten: false, comboOmissions, skippedReason: "recovery_pending" as const };
     }
     const current = revalidateRetainedCatalogSync(config, prepared);
     if (current === null) return null;
@@ -703,8 +681,16 @@ export async function syncCatalogModels(
     if (!finalizeModelDiscovery(config, discoveryBaseline, goModels,
       providerModelOutcomes.filter(outcome => outcome.state === "authoritative").map(outcome => outcome.provider),
       providerContentRevisions)) return null;
+    if (pickerSnapshot && config.modelPickerOrderMode === "most-used"
+      && JSON.stringify(config.modelPickerOrder ?? []) === JSON.stringify(pickerSnapshot.baseline)) {
+      const identities = filterCodexCatalogVisibleModels(goModels, config).map(model => ({
+        provider: model.provider, id: model.id, namespaced: catalogModelSlug(model),
+      })).filter(row => row.namespaced.includes("/"));
+      snapshotToPersist = { ...pickerSnapshot, order: rankPickerUsage(identities.map(row => row.namespaced), pickerSnapshot.usage, identities) };
+    }
     return writeRetainedCatalogSync({
       config,
+      ...(snapshotToPersist ? { modelPickerOrderOverride: snapshotToPersist.order } : {}),
       goModels,
       providerModelOutcomes,
       comboOmissions,
@@ -715,6 +701,7 @@ export async function syncCatalogModels(
     });
   }, { intent: "refresh", writer: "retained-sync" });
   if (committed.kind === "completed" && committed.value !== null) {
+    if (!committed.value.skippedReason && snapshotToPersist) persistMostUsedPickerSnapshot(config, snapshotToPersist);
     return {
       ...committed.value,
       refreshOutcome: committed.value.skippedReason ? "refused" : "committed",
@@ -733,7 +720,7 @@ export async function syncCatalogModels(
   };
 }
 
-export type CodexCacheInvalidationOutcome = "written" | "unchanged" | "missing_catalog" | "desired_disabled" | "failed";
+export type CodexCacheInvalidationOutcome = "written" | "unchanged" | "missing_catalog" | "desired_disabled" | "recovery_pending" | "failed";
 
 export function invalidateCodexModelsCacheWithPermitOutcome(
   permit: CatalogWritePermit,
@@ -747,7 +734,8 @@ export function invalidateCodexModelsCacheWithPermitOutcome(
     // routed cache write — re-read intent under this permit, same as the commit.
     // The catalog-only sync override applies here too so an explicit refresh
     // keeps the cache consistent with the catalog it just wrote.
-    if (!shouldSyncCodexOnStart(loadConfig()) && options?.allowWhenDesiredDisabled !== true) return "desired_disabled";
+    if (!shouldSyncCodexOnStart(loadConfig()) && (options?.allowWhenDesiredDisabled !== true || clientWriteRefusal() !== null)) return "desired_disabled";
+    if (options?.automatic && automaticCodexWriteSkip()) return "recovery_pending";
     const catalogPath = readCodexCatalogPathForHome(owningCodexHome);
     if (!existsSync(catalogPath)) return "missing_catalog";
     const catalog = JSON.parse(readFileSync(catalogPath, "utf8"));
@@ -784,19 +772,8 @@ export function invalidateCodexModelsCacheWithPermitOutcome(
       path: cachePath,
       content: `${JSON.stringify(wrapper, null, 2)}\n`,
     };
-    // The same no-op rule the active catalog already applies (#1459), for the same
-    // reason and at the second writer that has to obey it.
-    //
-    // This function is what `refreshCodexModelCatalog` reports as `cacheSynced`, and
-    // `handleStart` ORs that into the stale-app-server warning. Rewriting identical
-    // bytes bumped this file's mtime and returned `true`, so on a start where the
-    // catalog reproduced byte-identically — the settled case — the warning still
-    // claimed "Disk catalog/cache were updated" and told the operator their Codex
-    // model list might be stale, when nothing on disk had changed and Codex held the
-    // same model set the file already described. Returning `false` here makes
-    // `cacheSynced` mean what its name and its consumers already assume, and what
-    // `pullRemoteCatalog` and the early returns in `refreshCodexModelCatalog`
-    // already assert: a write happened.
+    // The same no-op rule the active catalog already applies, for the same reason and at the second
+    // writer that has to obey it.
     return replaceCodexModelsCache(permit, owningCodexHome, preparedCache).kind;
   } catch {
     return "failed";

@@ -1,4 +1,5 @@
 import { classifyUpdatePlanProbe, remoteUpdatePlanArgv, type SshResult } from "./child-gated-ocx";
+import { classifyDesktopCheck, DESKTOP_CHECK_TIMEOUT_MS, DEB_UNCHANGED, DESKTOP_OUTPUT_MAX_BYTES, DESKTOP_UNCHANGED, remoteDesktopCheckArgv } from "./child-desktop-update";
 import type { PlanClassification, UpdateRoute } from "./child-update-contract";
 import type { ChildObservation } from "./child-observations";
 import type { LinkPeerEntry } from "./peer-report";
@@ -8,6 +9,7 @@ import { SshRunnerError, type SshRunner } from "./ssh-runner";
 import type { LinkRecord } from "./store";
 import { parseOcxVersion } from "./sync-fanout-classify";
 import { parseStrictSemver } from "../lib/strict-semver";
+import { readRunningChildVersion } from "./child-running-version";
 
 export const OBSERVE_TIMEOUT_MS = 60_000;
 export const OBSERVE_MAX_OUTPUT_BYTES = 65_536;
@@ -31,7 +33,7 @@ export interface ObserveOutcome {
 }
 
 type ObservedFields = Pick<ChildObservation, "source" | "installedVersion" | "installKind" | "runtimeOwner" | "updateRoute" | "updateReason"
-  | "targetVersion" | "updateInFlight"> & Pick<Partial<ChildObservation>, "platform">;
+  | "targetVersion" | "updateInFlight"> & Pick<Partial<ChildObservation>, "platform" | "homeVersion">;
 
 function observation(fields: ObservedFields, now: Date): ChildObservation {
   return {
@@ -53,14 +55,32 @@ export function windowsLocalUpdateRoute(platform: "posix" | "windows" | null | u
   return { updateRoute: "owner-action", updateReason: platform === "windows" ? "windows-apply" : "recheck-required" };
 }
 const strictVersion = (value: string | null | undefined): string | null => typeof value === "string" && parseStrictSemver(value) ? value : null;
-const peerVersion = (deps: ObserveDeps, record: LinkRecord): string | null => strictVersion(deps.peer(record.id).observed?.version);
+/**
+ * The version the Child last reported, and when: a report can be much older than the check that reads it. One without a
+ * usable time, or from the future, is no version.
+ */
+function told(deps: ObserveDeps, record: LinkRecord): { version: string | null; at: Date } {
+  const now = deps.now(), report = deps.peer(record.id).observed, at = new Date(report?.observedAt ?? NaN);
+  const version = strictVersion(report?.version);
+  return version !== null && at.getTime() <= now.getTime() ? { version, at } : { version: null, at: now };
+}
 const outcome = (state: ObserveOutcome["state"], reason: string | null, value: ChildObservation | null = null): ObserveOutcome =>
   ({ state, reason, observation: value, probe: null });
 
-function ephemeral(now: Date): ObserveOutcome {
-  // An ocx-child's version is a protocol constant (D10), so no version is stored.
-  return outcome("succeeded", null, observation({ source: "peer", installedVersion: null, installKind: "ocx-child", runtimeOwner: null,
-    updateRoute: "replant", updateReason: "ocx-child", targetVersion: null, updateInFlight: null }, now));
+/**
+ * The version that ocx-child --version and the peer report give is a protocol constant (D10), so the one stored is what
+ * the running relay says of its build. Unknown is stored as unknown, never as what was known before, also when the
+ * Child does not answer: the plant can be shared, so another link may have changed it.
+ */
+async function ephemeral(record: LinkRecord, deps: ObserveDeps, platform: "posix" | "windows" | null): Promise<ObserveOutcome> {
+  let installedVersion: string | null = null, failure: ObserveOutcome | null = platform ? null : outcome("offline", "platform-unknown");
+  if (platform === "posix") {
+    try { installedVersion = await readRunningChildVersion(deps.runner, record, deps.knownHostsFile); } catch (error) {
+      failure = error instanceof LinkSshArgumentError ? outcome("failed", "ssh-argument-invalid") : runnerFailure(error);
+    }
+  }
+  return outcome(failure?.state ?? "succeeded", failure?.reason ?? null, observation({ source: "peer", installedVersion, installKind: "ocx-child", runtimeOwner: null,
+    updateRoute: "replant", updateReason: "ocx-child", targetVersion: null, updateInFlight: null }, deps.now()));
 }
 
 function runnerFailure(error: unknown): ObserveOutcome {
@@ -70,19 +90,41 @@ function runnerFailure(error: unknown): ObserveOutcome {
 }
 
 /**
+ * #9395: a POSIX plan that says only "the Desktop app owns this install" is followed by the Child's own read-only
+ * `update --desktop --check --json --version <home>`, which says whether this install can take a Home-requested update.
+ * A failed or unreadable check leaves the plan's row (owner-action, desktop-app-owned).
+ */
+async function desktopRoute(record: LinkRecord, deps: ObserveDeps, classification: PlanClassification): Promise<PlanClassification> {
+  // A Debian-package Desktop install reads as deb-managed (an unknown installer at /usr/bin/ocx) or, while the app owns
+  // the runtime, as desktop-app-owned; its own check says whether non-interactive root can install the Home's version.
+  const unchanged = classification.updateReason === "deb-managed" ? DEB_UNCHANGED : DESKTOP_UNCHANGED;
+  if (classification.updateRoute !== "owner-action" || classification.updateReason !== unchanged.updateReason) return classification;
+  let result: SshResult | null;
+  try {
+    const argv = buildExecArgv({ alias: record.alias, knownHostsFile: deps.knownHostsFile, argv: remoteDesktopCheckArgv(deps.homeVersion), route: record.explicitRoute ?? null });
+    result = await deps.runner.run(argv, { timeoutMs: DESKTOP_CHECK_TIMEOUT_MS, maxOutputBytes: DESKTOP_OUTPUT_MAX_BYTES });
+  } catch { result = null; }
+  const route = result ? classifyDesktopCheck(result, deps.homeVersion, unchanged) : unchanged;
+  return { ...classification, ...route };
+}
+
+/**
  * The observe operation (D3): one gated `ocx update --plan` over the link's pinned SSH channel, reduced to closed
- * tokens. It never changes an install. Client-initiated and ocx-child links never reach SSH; a pre-2.97 POSIX Child
- * costs one more read-only SSH call to read its version. No remote text is returned.
+ * tokens. It never changes an install. Client-initiated links never reach SSH; an ocx-child answers one read-only
+ * status call instead (POSIX); a pre-2.97 POSIX Child costs one more SSH call to read its version. No remote text is
+ * returned.
  */
 export async function observeChild(record: LinkRecord, deps: ObserveDeps): Promise<ObserveOutcome> {
   if (record.direction === "client-initiated") {
+    // An ocx-child reports a protocol constant (D10), not its version.
+    const report = record.childKind === "ephemeral" ? { version: null, at: deps.now() } : told(deps, record);
     return { state: "unsupported", reason: "child-initiated", probe: null, observation: observation({ source: "peer",
-      installedVersion: peerVersion(deps, record), installKind: "unknown", runtimeOwner: null, updateRoute: "none",
-      updateReason: "child-initiated", targetVersion: null, updateInFlight: null }, deps.now()) };
+      installedVersion: report.version, installKind: "unknown", runtimeOwner: null, updateRoute: "none",
+      updateReason: "child-initiated", targetVersion: null, updateInFlight: null }, report.at) };
   }
-  if (record.childKind === "ephemeral") return ephemeral(deps.now());
   let platform: "posix" | "windows";
-  try { platform = record.remotePlatform ?? await deps.platformOf(record); } catch { return outcome("offline", "platform-unknown"); }
+  try { platform = record.remotePlatform ?? await deps.platformOf(record); } catch { return record.childKind === "ephemeral" ? ephemeral(record, deps, null) : outcome("offline", "platform-unknown"); }
+  if (record.childKind === "ephemeral") return ephemeral(record, deps, platform);
   let argv: string[];
   try {
     argv = buildExecArgv({ alias: record.alias, knownHostsFile: deps.knownHostsFile, argv: remoteUpdatePlanArgv(deps.homeVersion, platform), route: record.explicitRoute ?? null });
@@ -96,23 +138,23 @@ export async function observeChild(record: LinkRecord, deps: ObserveDeps): Promi
   try {
     result = await deps.runner.run(argv, { timeoutMs: OBSERVE_TIMEOUT_MS, maxOutputBytes: OBSERVE_MAX_OUTPUT_BYTES });
   } catch (error) { return runnerFailure(error); }
-  const peerFeatures = deps.peer(record.id).observed?.features ?? [];
   // Always pass the platform: the Windows script prints no entry marker and only this lets the classifier infer binary.
-  const verdict = classifyUpdatePlanProbe(result, { homeVersion: deps.homeVersion, desktopUpdateRequest: peerFeatures.includes("desktop-update-request/1"), platform });
+  // desktop-request comes only from the Child's own Desktop check below, never from a peer feature (#9395).
+  const verdict = classifyUpdatePlanProbe(result, { homeVersion: deps.homeVersion, desktopUpdateRequest: false, platform });
   switch (verdict.kind) {
     case "plan": {
-      const { classification } = verdict;
+      const classification = platform === "posix" ? await desktopRoute(record, deps, verdict.classification) : verdict.classification;
       // The probe keeps the plan's own route for the runner; the observation the dashboard reads gets the local route.
       const route = windowsLocalUpdateRoute(platform, classification.updateRoute, classification.updateReason);
       return { state: "succeeded", reason: null, probe: { classification, childNowMs: verdict.childNowMs, startedAt, platform },
         observation: observation({ source: "plan", installedVersion: strictVersion(classification.installedVersion),
           installKind: classification.installKind, runtimeOwner: classification.runtimeOwner,
           updateRoute: route.updateRoute, updateReason: route.updateReason, targetVersion: strictVersion(classification.targetVersion),
-          updateInFlight: classification.updateInFlight, platform }, deps.now()) };
+          updateInFlight: classification.updateInFlight, platform, homeVersion: deps.homeVersion }, deps.now()) };
     }
-    case "ephemeral": return ephemeral(deps.now());
+    case "ephemeral": return ephemeral(record, deps, platform);
     case "legacy": {
-      let installedVersion: string | null;
+      let installedVersion: string | null, at = deps.now();
       let source: ChildObservation["source"];
       if (platform === "posix") {
         source = "inspect";
@@ -123,10 +165,10 @@ export async function observeChild(record: LinkRecord, deps: ObserveDeps): Promi
       } else {
         // Windows inspection does not read the served census, so the peer report is the better source.
         source = "peer";
-        installedVersion = peerVersion(deps, record);
+        ({ version: installedVersion, at } = told(deps, record));
       }
       return outcome("owner-action", "legacy-ocx", observation({ source, installedVersion, installKind: "unknown", runtimeOwner: null,
-        updateRoute: "owner-action", updateReason: "legacy-ocx", targetVersion: null, updateInFlight: null }, deps.now()));
+        updateRoute: "owner-action", updateReason: "legacy-ocx", targetVersion: null, updateInFlight: null, homeVersion: deps.homeVersion }, at));
     }
     case "offline": return outcome("offline", "ssh-failed");
     case "failed": return outcome("failed", verdict.reason);

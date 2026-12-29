@@ -26,7 +26,7 @@ function saveTestCredential(id: string): void {
   saveCodexAccountCredential(id, {
     accessToken: `access-${id}`,
     refreshToken: `refresh-${id}`,
-    expiresAt: Date.now() + 5 * 60_000,
+    expiresAt: Date.now() + 60 * 60_000,
     chatgptAccountId: `acct-${id}`,
   });
 }
@@ -75,8 +75,6 @@ describe("resolveCodexAccountForThread", () => {
 
   test("same thread-id returns same account (affinity)", () => {
     const config = makeActivePoolConfig("work", ["work", "personal"]);
-    // Known low quota keeps "work" the deterministic active (this case tests
-    // thread affinity, not the all-unknown quota rotation added in Phase 10).
     updateAccountQuota("work", 10);
     updateAccountQuota("personal", 10);
     resolveCodexAccountForThread("t1", config);

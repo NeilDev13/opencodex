@@ -12,6 +12,9 @@ import { listManagementModelRows, type ManagementModelRow } from "../../src/serv
 import { routedSlug } from "../../src/providers/slug-codec";
 import { clearModelCache } from "../../src/codex/model-cache";
 import { fetchAllModels } from "../../src/server/management/shared";
+import { modelRowPrice } from "../../src/server/management/model-row-price";
+import { refreshUserCostOverlays } from "../../src/usage/user-cost-overlays";
+import type { OcxConfig } from "../../src/types";
 
 const TEST_DIR = join(import.meta.dir, `.tmp-model-visibility-management-${process.pid}`);
 const previousOpencodexHome = process.env.OPENCODEX_HOME;
@@ -71,9 +74,7 @@ async function put(body: unknown): Promise<Response> {
 describe("atomic model visibility management", () => {
   test("catalog busy maps management and v1 models to 503 startup to warn-skip and system-env to skip", async () => {
     const management = await Bun.file(new URL("../../src/server/management-api.ts", import.meta.url)).text();
-    // The catalog-busy mapping moved into the serve-options leaf when src/server/index.ts
-    // became a facade.
-    const server = await Bun.file(new URL("../../src/server/index/serve-options.ts", import.meta.url)).text();
+    const server = await Bun.file(new URL("../../src/server/index/serve-models-route.ts", import.meta.url)).text();
     const prewarm = await Bun.file(new URL("../../src/cli/catalog-prewarm.ts", import.meta.url)).text();
     const systemEnv = await Bun.file(new URL("../../src/server/system-env.ts", import.meta.url)).text();
     for (const source of [management, server]) {
@@ -361,7 +362,6 @@ describe("atomic model visibility management", () => {
   });
 
   test("an unknown native id is still rejected (#2886)", async () => {
-    // The validation set widens to what this build knows, not to anything a caller names.
     const before = loadConfig();
     expect((await put({
       scope: "models",
@@ -429,7 +429,6 @@ test("an invalid trailing target leaves a mixed OpenAI provider-group update ato
   saveConfig(config);
 
   for (const enabled of [false, true]) {
-    // Both valid targets would change state before the final invalid target is reached.
     config.disabledModels = enabled ? ["other/keep", "openai/gpt-5.5", "gpt-5.6-luna"] : ["other/keep"];
     saveConfig(config);
     const before = structuredClone(config);
@@ -490,6 +489,32 @@ test("manual models replace management rows with the same provider/id and deleti
   ]);
 });
 
+test("an account-bound native row is priced as its underlying model", async () => {
+  const config = loadConfig();
+  const accountModel = "gpt-5.5-account-fixture";
+  config.providers.openai = {adapter:"openai-responses",authMode:"forward",baseUrl:"https://chatgpt.com/backend-api/codex",liveModels:false,
+    modelCosts: { [accountModel]: { input: 3, output: 7, cacheRead: 0, cacheWrite: 0 } }};
+  config.codexAccountNamespaces = { desktop: "@main" };
+  config.codexAccountPickerEnabled = true;
+  writeFileSync(join(isolatedCodexHome!.path, "models_cache.json"), JSON.stringify({
+    models: [{
+      slug: accountModel, supported_in_api: true, visibility: "list",
+      base_instructions: "You are Codex.", comp_hash: null, shell_type: "unified_exec",
+      supported_reasoning_levels: [{ effort: "medium" }], model_messages: {},
+    }],
+  }));
+  saveConfig(config);
+  refreshUserCostOverlays(config);
+  try {
+    const rows = await listManagementModelRows(config, { entitlementWaitMs: 0 });
+    const row = rows.find(candidate => candidate.id === `desktop/${accountModel}` && candidate.native);
+    expect(row?.price).toEqual(modelRowPrice("openai", accountModel));
+    expect(row?.price).toMatchObject({ source: "manual", input: 3, output: 7 });
+  } finally {
+    refreshUserCostOverlays({ port: 0, defaultProvider: "none", providers: {} } as OcxConfig);
+  }
+});
+
 test("drifted file-backed model reads project arrival disables without changing live config or disk", async () => {
   const provider = "fixture-drift";
   const upstream = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () =>
@@ -513,7 +538,6 @@ test("drifted file-backed model reads project arrival disables without changing 
     config.providers[provider]!.models!.push("local-extra");
     const before = structuredClone(config);
     const diskBefore = readFileSync(join(TEST_DIR, "config.json"), "utf8");
-    // The same inventory is publishable as a synthetic caller: provenance is the difference.
     const syntheticRows = await listManagementModelRows(structuredClone(config), { entitlementWaitMs: 0 });
     expect(syntheticRows.find(row => row.namespaced === `${provider}/c`)?.disabled).toBe(true);
 

@@ -178,12 +178,13 @@ describe("release pipeline contract", () => {
             *) return 92 ;;
           esac
         }
+        git() { :; }; bun() { :; }
       `;
       const calls = join(root, "calls");
       const run = (assetDigest: string) => {
         writeFileSync(calls, "");
         const result = Bun.spawnSync(["bash", "-e", "-c", mock + attach!], { cwd: root, env: {
-          PATH: process.env.PATH ?? "/usr/bin:/bin", RELEASE_VERSION: "2.1.0", RUNNER_TEMP: root, CALLS: calls,
+          PATH: process.env.PATH ?? "/usr/bin:/bin", RELEASE_VERSION: "2.1.0", NPM_DIST_TAG: "latest", SOURCE_SHA: "a".repeat(40), RUNNER_TEMP: root, CALLS: calls,
           RELEASE_INFO: JSON.stringify({ isDraft: false, assets: [{ name: "app.zip", state: "uploaded", digest: assetDigest }] }),
         }, stdout: "pipe", stderr: "pipe" });
         return { result, calls: readFileSync(calls, "utf8") };
@@ -225,13 +226,15 @@ describe("release pipeline contract", () => {
             *) return 92 ;;
           esac
         }
+        # The promotion check before the draft is published: release-promotion-check.test.ts covers it.
+        git() { :; }; bun() { :; }
       `;
       const calls = join(root, "calls");
       const execute = (finalInfo: string) => {
         writeFileSync(calls, "");
         const marker = join(root, "uploaded"); if (existsSync(marker)) unlinkSync(marker);
         const result = Bun.spawnSync(["bash", "-e", "-c", mock + attach!], { cwd: root, env: {
-          PATH: process.env.PATH ?? "/usr/bin:/bin", RELEASE_VERSION: "2.1.0", RUNNER_TEMP: root, CALLS: calls,
+          PATH: process.env.PATH ?? "/usr/bin:/bin", RELEASE_VERSION: "2.1.0", NPM_DIST_TAG: "latest", SOURCE_SHA: "a".repeat(40), RUNNER_TEMP: root, CALLS: calls,
           INITIAL_INFO: remote(["existing.zip"]), FINAL_INFO: finalInfo,
         }, stdout: "pipe", stderr: "pipe" });
         return { result, calls: readFileSync(calls, "utf8") };
@@ -381,7 +384,8 @@ describe("release pipeline contract", () => {
       expect(manifest.exitCode, manifest.stderr.toString()).toBe(0);
       expect(JSON.parse(manifest.stdout.toString()).gitHead).toBe(source);
       const output = join(root, "output"), summary = join(root, "summary"); writeFileSync(output, ""); writeFileSync(summary, "");
-      const proc = Bun.spawn(["bash", "-e", "-c", publish!], { cwd: publisher, env: { ...baseEnv, NPM_TARBALL: tarball,
+      // The promotion check before npm publish has its own tests (release-promotion-check.test.ts).
+      const proc = Bun.spawn(["bash", "-e", "-c", "git() { :; }; bun() { :; }\n" + publish!], { cwd: publisher, env: { ...baseEnv, NPM_TARBALL: tarball,
         NPM_DIST_TAG: "latest", RESUME: "false", SOURCE_SHA: source, RELEASE_VERSION: "9.8.7", GITHUB_OUTPUT: output, GITHUB_STEP_SUMMARY: summary }, stdout: "pipe", stderr: "pipe" });
       const [exit, stdout, stderr] = await Promise.all([proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text()]);
       expect(exit, stdout + stderr).toBe(0);
@@ -675,12 +679,17 @@ describe("release pipeline contract", () => {
     const verify = release.jobs?.["verify-release"];
     expect(verify).toBeDefined();
     expect(needsOf(verify).sort())
-      .toEqual(["package-desktop", "package-standalone", "validate-dispatch"]);
+      .toEqual(["package-desktop", "package-npm", "package-ocx-child", "package-standalone", "validate-dispatch"]);
     // Verification is not a publication-mode step: a dry run must prove the same chain
     // a real release relies on, so the job carries no dry-run exemption.
     expect(verify!.if).toBeUndefined();
     expect(verify!.steps?.some(candidate => candidate.run?.includes("verify-release-assets.ts")))
       .toBe(true);
+    // The ocx-child digest manifest packed into npm is bound to the bundle on every run, dry runs included.
+    expect(verify!.steps?.find(candidate => candidate.name === "Verify release assets")?.run)
+      .toContain("--ocx-child-manifest verification-ocx-child-SHA256SUMS");
+    expect(verify!.steps?.find(candidate => candidate.name === "Download npm package by immutable artifact ID")?.with?.["artifact-ids"])
+      .toBe("${{ needs.package-npm.outputs.artifact_id }}");
 
     const publish = release.jobs?.publish;
     expect(publish).toBeDefined();
@@ -792,11 +801,12 @@ describe("release pipeline contract", () => {
               *) return 97 ;;
             esac
           }
+          git() { :; }; bun() { :; }
           ${run}
           printf 'attach-completed\\n'
         `);
         const result = Bun.spawnSync([bash!, "--noprofile", "--norc", "-e", "-o", "pipefail", "attach-step.sh"], {
-          cwd, env: releaseTestEnv({ PATH: releaseShellPath(dirname(Bun.which("node")!), bash!, process.platform === "win32"), RUNNER_TEMP: ".", RELEASE_VERSION: "2.65.0", DRAFT_STATE: "true",
+          cwd, env: releaseTestEnv({ PATH: releaseShellPath(dirname(Bun.which("node")!), bash!, process.platform === "win32"), RUNNER_TEMP: ".", RELEASE_VERSION: "2.65.0", NPM_DIST_TAG: "latest", SOURCE_SHA: "a".repeat(40), DRAFT_STATE: "true",
           RELEASE_INFO: '{"isDraft":true,"assets":[]}', INITIAL_STATUS: "0",
           FINAL_INFO: JSON.stringify({ isDraft: true, assets: [{ name: "app.zip", state: "uploaded", digest: `sha256:${digest}` }] }),
           UPLOAD_STATUS: "0", VIEW_STATUS: "0", EDIT_STATUS: "0", ...env }),
@@ -899,5 +909,32 @@ describe("service lifecycle trigger coverage", () => {
 
     expect(serviceChangeRequired(["src/router.ts"])).toBe(false);
     expect(serviceChangeRequired(["docs-site/src/pages/index.astro"])).toBe(false);
+  });
+});
+
+describe("ocx-child release builds", () => {
+  const release = readWorkflow(".github", "workflows", "release.yml");
+  const builds = readWorkflow(".github", "workflows", "release-ocx-child.yml");
+  test("every release builds, hashes and ships the five ocx-child targets and packs their digests into npm", async () => {
+    const caller = release.jobs?.["package-ocx-child"] as (WorkflowJob & { uses?: string; with?: Record<string, string> }) | undefined;
+    expect(caller?.uses).toBe("./.github/workflows/release-ocx-child.yml");
+    expect(caller?.if).toBeUndefined();
+    expect(caller?.with).toEqual({ source_sha: "${{ needs.validate-dispatch.outputs.source_sha }}", version: "${{ needs.validate-dispatch.outputs.version }}" });
+    expect(Object.keys((builds.on as { workflow_call?: unknown }) ?? {})).toEqual(["workflow_call"]);
+    const job = builds.jobs?.build;
+    const { CHILD_CACHE_ARTIFACT_FILES } = await import("../../src/link/child-binary-cache-fill.mjs");
+    const assets = ((job as unknown as { strategy: { matrix: { include: Array<{ asset: string }> } } }).strategy.matrix.include).map(leg => leg.asset).sort();
+    expect(assets).toEqual([...CHILD_CACHE_ARTIFACT_FILES].sort());
+    const build = job!.steps?.find(step => step.name === "Build ocx-child")?.run ?? "";
+    expect(build).toContain('OCX_CHILD_BUILD_VERSION="$RELEASE_VERSION" cargo build --release --locked');
+    expect(build).toContain(".sha256");
+    expect(builds.jobs?.digests?.steps?.find(step => step.name === "Write the ocx-child digest manifest")?.run)
+      .toContain("scripts/ocx-child-manifest.ts write");
+    const pack = release.jobs?.["package-npm"];
+    expect(needsOf(pack)).toContain("package-ocx-child");
+    expect(pack!.steps?.find(step => step.name === "Download the ocx-child digest manifest")?.with)
+      .toEqual({ name: "child-release-digests", path: "native/ocx-child" });
+    const files = JSON.parse(readFileSync(repoPath("package.json"), "utf8")).files as string[];
+    expect(files).toContain("native/ocx-child/SHA256SUMS");
   });
 });

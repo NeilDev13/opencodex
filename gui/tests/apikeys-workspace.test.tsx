@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
@@ -8,9 +8,7 @@ import ApiKeysWorkspace, {
 } from "../src/components/apikeys-workspace/ApiKeysWorkspace";
 import type { ApiKeyEntry } from "../src/pages/api-keys-utils";
 
-const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
-let testWindow: Window;
+let dom: DomHarness;
 
 const sampleKeys: ApiKeyEntry[] = [
   { id: "k1", name: "alpha", prefix: "ocx_data_aaaaaaaa...", createdAt: "2026-01-01T00:00:00.000Z",
@@ -29,24 +27,9 @@ const endpoints = {
 
 const FULL_SECRET = "ocx_FULL_SECRET_ONLY_ONCE";
 
-beforeEach(() => {
-  previousGlobals = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
-});
+beforeEach(() => { dom = installDom(); });
 
-afterEach(() => {
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
-  }
-});
+afterEach(async () => { await dom.teardown(); });
 
 async function mountWorkspace(
   props: Partial<ApiKeysWorkspaceProps> = {},
@@ -84,7 +67,7 @@ async function mountWorkspace(
     onDismissNewKey: () => {},
     onCopyKey: () => {},
     onDelete: async () => true,
-    onRename: async () => true,
+    onRename: async () => ({ ok: true }),
     onModelQueryChange: () => {},
     onRetryModels: () => {},
     onCopyModelId: () => {},
@@ -104,7 +87,7 @@ async function mountWorkspace(
 
   let root!: Root;
   await act(async () => {
-    root = createRoot(container);
+    root = dom.trackRoot(createRoot(container));
     root.render(<Harness value={latest} />);
   });
 
@@ -145,7 +128,7 @@ test("incomplete usage qualifies key list and detail without asserting never use
     expect(container.textContent).toContain("No use in readable records");
     await act(async () => { keyButton(container, "beta").click(); });
     expect(container.textContent).toContain("Some usage records could not be included");
-    expect(container.textContent).toContain("Requests in available history");
+    expect(container.textContent).toContain("Available attribution since");
     expect(container.textContent).toContain("No use in readable records");
     await rerender({ attributionSince: undefined });
     expect(container.textContent).toContain("Some usage records could not be included");
@@ -226,16 +209,69 @@ test("stale selected key falls back to overview when list refreshes without it",
   await act(async () => { root.unmount(); });
 });
 
-test("capped API-key history qualifies total requests and attribution date in the rendered detail", async () => {
+test("a failed Disable alert stays with its key when the next one opens", async () => {
+  const deleted: string[] = [];
+  const { root, container, rerender } = await mountWorkspace({
+    onUpdatePolicy: async () => ({ ok: false, kind: "failed" }),
+    onDelete: async (id) => { deleted.push(id); return true; },
+  });
+  const button = (label: string) => [...container.querySelectorAll<HTMLButtonElement>("button")]
+    .find(el => el.textContent?.trim() === label)!;
+  const failDisable = async () => {
+    await act(async () => { button("Disable").click(); });
+    expect(container.querySelector('[role="alert"]')?.textContent).toBe("Could not save the change. Try again.");
+  };
+
+  // The key leaves the list on a refresh.
+  await act(async () => { keyButton(container, "alpha").click(); });
+  await failDisable();
+  await rerender({ keys: [sampleKeys[1]!] });
+  await act(async () => { keyButton(container, "beta").click(); });
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+
+  // The key is deleted.
+  await rerender({ keys: sampleKeys });
+  await failDisable();
+  await act(async () => { button("Delete key").click(); });
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 350)); });
+  await act(async () => { button("Confirm").click(); });
+  expect(deleted).toEqual(["k2"]);
+  await act(async () => { keyButton(container, "alpha").click(); });
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+
+  await act(async () => { root.unmount(); });
+});
+
+test("a failed rotation start alert stays with its key when the next one opens", async () => {
+  const started: string[] = [];
+  const { root, container } = await mountWorkspace({
+    onRotationStart: async (id) => { started.push(id); return false; },
+  });
+  const button = (label: string) => [...container.querySelectorAll<HTMLButtonElement>("button")]
+    .find(el => el.textContent?.trim() === label)!;
+
+  await act(async () => { keyButton(container, "alpha").click(); });
+  await act(async () => { button("Start rotation").click(); });
+  expect(started).toEqual(["k1"]);
+  expect(container.querySelector('[role="alert"]')?.textContent)
+    .toBe("The rotation action did not complete. Refresh before retrying.");
+
+  await act(async () => { overviewButton(container).click(); });
+  await act(async () => { keyButton(container, "beta").click(); });
+  expect(button("Start rotation")).toBeDefined();
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+
+  await act(async () => { root.unmount(); });
+});
+
+test("capped API-key history qualifies the attribution date in the rendered detail", async () => {
   const { root, container, rerender } = await mountWorkspace({ historyTruncated: true });
   await act(async () => { keyButton(container, "alpha").click(); });
 
   const labels = () => [...container.querySelectorAll("dt")].map(node => node.textContent);
-  expect(labels()).toContain("Requests in available history");
   expect(labels()).toContain("Available attribution since");
 
   await rerender({ historyTruncated: false });
-  expect(labels()).toContain("Total attributed requests");
   expect(labels()).toContain("Attribution available since");
 
   await act(async () => { root.unmount(); });

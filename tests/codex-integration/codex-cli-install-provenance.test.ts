@@ -24,6 +24,8 @@ import {
   isCodexCliUpdateVersionManagerPath,
   type CodexCliInstallProvenanceDeps,
 } from "../../src/codex/cli-install-provenance";
+import { inspectWindowsStandaloneCodexInstall } from "../../src/codex/cli-windows-standalone-provenance";
+import type { inspectWindowsInstallationFiles } from "../../src/codex/windows-installation-files";
 import { buildUnixCodexShim } from "../../src/codex/shim";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 import {
@@ -146,6 +148,7 @@ describe("Codex CLI install provenance", () => {
       platform: "win32",
       configDir: "C:\\OpenCodex",
       env: { PATH: "C:\\Tools" },
+      windowsStandaloneBinDir: null,
     });
     // Persisted state is still never read on Windows, so the command cannot
     // know whether a candidate exists. It must not claim that none does.
@@ -372,8 +375,6 @@ describe("Codex CLI install provenance", () => {
       selectionAttested: true,
       inspectShim: () => ({ status: "not-tracked" }),
     });
-    // The flag attests the environment channel only; a persisted candidate records
-    // the configured intent, not the resolved runtime.
     expect(report.selectionAttested).toBe(false);
     expect(report.managed).toBe(false);
     expect(report.reason).toBe("selection_unattested");
@@ -876,7 +877,6 @@ describe("install content binding", () => {
     // PATH is empty: node cannot be resolved, so <node-prefix>/lib/node cannot be
     // probed and the require.resolve failure the fallback needs is unproven.
     const report = await inspectCodexCliInstall(virtualInspectionDeps(fs, { observeInstallContent: true }));
-    // Selection stays intact; only the content observation is refused.
     expect(report.managed).toBe(true);
     expect(report.installContentDigest).toBeNull();
   });
@@ -887,7 +887,6 @@ describe("install content binding", () => {
     });
     const env = { CODEX_CLI_PATH: VIRTUAL_LAUNCHER, PATH: "/virtual-npm/bin" };
     const deps = virtualInspectionDeps(fs, { observeInstallContent: true, env });
-    // Missing HOME/NODE_PATH does not affect a local optional-package hit.
     expect((await inspectCodexCliInstall(deps)).installContentDigest).toMatch(/^[0-9a-f]{64}$/);
 
     fs.remove(VIRTUAL_BACKING_MANIFEST);
@@ -899,7 +898,6 @@ describe("install content binding", () => {
     fs.create(globalRoot + "/vendor/x86_64-unknown-linux-musl/bin/codex", {
       data: VIRTUAL_BACKING_TEXT, mode: 0o755,
     });
-    // This same in-prefix Node-global backing binds with complete lookup seeds.
     expect((await inspectCodexCliInstall({ ...deps, env: { ...env, HOME: "/virtual-home" } }))
       .installContentDigest).toMatch(/^[0-9a-f]{64}$/);
     // Without them, unknown earlier global lanes can shadow the observed hit.
@@ -1047,8 +1045,6 @@ describe("install content binding", () => {
     };
     const fdCount = () => readdirSync("/proc/self/fd").length;
 
-    // A healthy install must bind before the refusal checks: without this the
-    // loops below could pass while never reaching the descriptor path at all.
     writeFileSync(backingBin, "#!/bin/sh\n# synthetic fixture backing\n");
     const healthy = await inspectCodexCliInstall(deps);
     expect(healthy.installContentDigest).toMatch(/^[0-9a-f]{64}$/);
@@ -1149,7 +1145,6 @@ describe("install content binding", () => {
       },
     });
     expect(flipped).toBe(true);
-    // Selection still classified; only the content observation refused.
     expect(report.managed).toBe(true);
     expect(report.installContentDigest).toBeNull();
   });
@@ -1198,4 +1193,122 @@ describe("install content binding", () => {
     expect(oversized.managed).toBe(true);
     expect(oversized.installContentDigest).toBeNull();
   });
+});
+
+const STANDALONE_RELEASE = "0.172.0-x86_64-pc-windows-msvc";
+const STANDALONE_MANIFEST = JSON.stringify({
+  layoutVersion: 1,
+  version: "0.172.0",
+  target: "x86_64-pc-windows-msvc",
+  variant: "codex",
+  entrypoint: "bin/codex.exe",
+  execServer: "bin/codex-exec-server.exe",
+});
+
+describe("Windows standalone installer layout", () => {
+  const VISIBLE = "C:\\Users\\u\\AppData\\Local\\Programs\\OpenAI\\Codex\\bin";
+  const CURRENT_BIN = "C:\\Users\\u\\.codex\\packages\\standalone\\current\\bin";
+  const CURRENT = "C:\\Users\\u\\.codex\\packages\\standalone\\current";
+  const RELEASE = "C:\\Users\\u\\.codex\\packages\\standalone\\releases\\" + STANDALONE_RELEASE;
+
+  function fakeFiles(manifest: string, opened: string[]): typeof inspectWindowsInstallationFiles {
+    return async (requests, finalize) => {
+      const files = requests.map(request => {
+        opened.push(request.path);
+        return {
+          path: request.path,
+          identity: { volumeSerial: "1", fileId: "1", size: 0, lastWriteTime: "0", changeTime: "0" },
+          bytes: request.path.endsWith("codex-package.json") ? new TextEncoder().encode(manifest) : new Uint8Array(),
+          digest: "",
+        };
+      });
+      if (finalize && !await finalize(files)) return { kind: "refused", reason: "identity-changed" };
+      return { kind: "observed", files };
+    };
+  }
+
+  test("reads the selected release version through both installer junctions", async () => {
+    const opened: string[] = [];
+    const junctions: Record<string, string> = { [VISIBLE]: CURRENT_BIN, [CURRENT]: RELEASE };
+    const install = await inspectWindowsStandaloneCodexInstall(VISIBLE, {
+      readJunction: path => junctions[path] ?? null,
+      inspectFiles: fakeFiles(STANDALONE_MANIFEST, opened),
+    });
+    expect(install).toEqual({ version: "0.172.0" });
+    // Each junction is read while its parent is held; the release files are read directly.
+    expect(opened).toEqual([
+      "C:\\Users\\u\\AppData\\Local\\Programs\\OpenAI\\Codex",
+      "C:\\Users\\u\\.codex\\packages\\standalone",
+      RELEASE + "\\codex-package.json",
+      RELEASE + "\\bin\\codex.exe",
+    ]);
+  });
+
+  test("refuses other junction targets, mismatched manifests and a selection that moves", async () => {
+    const selected = { [VISIBLE]: CURRENT_BIN, [CURRENT]: RELEASE };
+    const cases: { junctions: Record<string, string>; manifest?: string; moved?: boolean }[] = [
+      { junctions: { [VISIBLE]: "C:\\Tools\\codex\\bin", [CURRENT]: RELEASE } },
+      { junctions: { [VISIBLE]: CURRENT_BIN, [CURRENT]: "C:\\Elsewhere\\" + STANDALONE_RELEASE } },
+      { junctions: selected, manifest: STANDALONE_MANIFEST.replace("0.172.0", "0.171.0") },
+      { junctions: selected, manifest: STANDALONE_MANIFEST.replace("bin/codex.exe", "codex.exe") },
+      { junctions: selected, moved: true },
+    ];
+    for (const { junctions, manifest, moved } of cases) {
+      let currentReads = 0;
+      const install = await inspectWindowsStandaloneCodexInstall(VISIBLE, {
+        readJunction: path => {
+          if (path === CURRENT && moved) currentReads += 1;
+          // The installer retargets current after the release files were read.
+          if (path === CURRENT && currentReads > 1) return RELEASE + ".next";
+          return junctions[path] ?? null;
+        },
+        inspectFiles: fakeFiles(manifest ?? STANDALONE_MANIFEST, []),
+      });
+      expect(install).toBeNull();
+    }
+  });
+
+  test.skipIf(process.platform !== "win32" || process.arch !== "x64")(
+    "reports a real installer layout as an unmanaged standalone install",
+    async () => {
+      const root = realpathSync.native(tempRoot("ocx-standalone-"));
+      const standalone = join(root, "codex-home", "packages", "standalone");
+      const release = join(standalone, "releases", STANDALONE_RELEASE);
+      mkdirSync(join(release, "bin"), { recursive: true });
+      writeFileSync(join(release, "codex-package.json"), STANDALONE_MANIFEST);
+      writeFileSync(join(release, "bin", "codex.exe"), "MZ");
+      symlinkSync(release, join(standalone, "current"), "junction");
+      const visible = join(root, "Programs", "OpenAI", "Codex", "bin");
+      mkdirSync(dirname(visible), { recursive: true });
+      symlinkSync(join(standalone, "current", "bin"), visible, "junction");
+
+      const discovered = await inspectCodexCliInstall({
+        platform: "win32", env: { PATH: "" }, windowsStandaloneBinDir: visible,
+      });
+      expect(discovered).toMatchObject({
+        candidateSource: "installer-default", provenance: "standalone-unverified", managed: false,
+        reason: "unverified_standalone", packageVersion: "0.172.0", versionEvidence: { kind: "package-manifest" },
+        location: "<path>/codex.exe",
+      });
+      // A dot component names the same launcher and must not fall back to lexical classification.
+      for (const launcher of [join(visible, "codex.exe"), visible + "\\.\\codex.exe"]) {
+        const configured = await inspectCodexCliInstall({
+          platform: "win32", env: { CODEX_CLI_PATH: launcher, PATH: "" }, windowsStandaloneBinDir: visible,
+        });
+        expect(configured).toMatchObject({
+          candidateSource: "environment", provenance: "standalone-unverified", packageVersion: "0.172.0",
+        });
+      }
+
+      // A plain directory holding copied binaries is outside the recognized layout.
+      const copied = join(root, "Copied", "bin");
+      mkdirSync(copied, { recursive: true });
+      writeFileSync(join(copied, "codex.exe"), "MZ");
+      const unrecognized = await inspectCodexCliInstall({
+        platform: "win32", env: { PATH: "" }, windowsStandaloneBinDir: copied,
+      });
+      expect(unrecognized.reason).toBe("windows_inspection_deferred");
+      expect(unrecognized.candidateAvailable).toBe(false);
+    },
+  );
 });

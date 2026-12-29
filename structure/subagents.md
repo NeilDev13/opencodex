@@ -15,13 +15,13 @@ ordinary subagent fallback configuration does not authorize a destination outsid
 
 Catalog HTTP acquisition follows the [proxy-routing contract](catalog.md#remote-catalog-http-proxy-routing).
 
-Concurrent refreshes triggered by independent agent work share the [credential refresh-lock contract](catalog.md#accounts-namespaces-and-pool-rotation); unknown lock identity remains available for stale recovery rather than immediate removal, and a failed path probe cannot mask the callback outcome. Cooperating lock metadata changes serialize through the existing SQLite mutation transaction; release keeps the descriptor open through identity comparison and any unlink, then closes it. Failed metadata writes remove only a matching owned path after successful coordination; unknown identity, failed probes or unavailable coordination retain the path for stale recovery. Async refresh work holds no metadata transaction.
+Concurrent refreshes triggered by independent agent work follow the [credential refresh protocol](providers/credential-refresh.md): one process sends a token, and the others wait up to 60 seconds for its result. After that they get an error that can be retried.
 
 CLI installation inspection reason codes, including Windows deferral, follow the [runtime inspection contract](runtime.md#lifecycle).
 
 ## Plaintext V2 agent messages
 
-`src/responses/plaintext-v2-agent-messages.ts` owns the experimental request compiler and response restoration. `src/types/multi-agent.ts` owns the shared surface-mode type used by configuration and re-exported by catalog parsing. The legacy `plaintextV2AgentMessages` field defaults to unset; explicit true or the explicitly selected `v2-plaintext` mode enables it through `isPlaintextV2AgentMessagesEnabled` in `src/config/multi-agent-surface.ts`. Selecting or leaving that mode preserves the independent legacy field. Only Responses ingress to the final canonical ChatGPT forward route activates rewriting. Catalog pins affect new sessions, but the compiler predicate is evaluated for every eligible request, including later requests from existing V2 sessions. Disabling this setting does not delete retained history, provider, response-cache or diagnostic copies.
+`src/responses/plaintext-v2-agent-messages.ts` owns the experimental request compiler and response restoration. `src/types/multi-agent.ts` owns the shared surface-mode type used by configuration and re-exported by catalog parsing. The legacy `plaintextV2AgentMessages` field defaults to unset; explicit true, the explicitly selected `v2-plaintext` mode, or a per-model `v2-plaintext` entry in `multiAgentModeByModel` enables it through `isPlaintextV2AgentMessagesEnabled` in `src/config/multi-agent-surface.ts`; `isPlaintextV2AgentMessagesEnabledForModel` decides per request, and a model's own entry overrides the global mode. Selecting or leaving that mode preserves the independent legacy field. By default, only Responses ingress to the final canonical ChatGPT forward route activates rewriting. The experimental process flag described in the [configuration reference](../docs-site/src/content/docs/reference/configuration/agents.md#plaintext-v2-agent-messages) extends that opt-in to the official OpenAI key-auth Responses endpoint. Its namespace is compiled before routed tool flattening, then restored in reverse order. Catalog pins affect new sessions, but the compiler predicate is evaluated for every eligible request, including later requests from existing V2 sessions. Disabling this setting does not delete retained history, provider, response-cache or diagnostic copies.
 A default collaboration catalog is required: top-level `tools`, or, when that field is absent,
 the first input item's developer `additional_tools` catalog used by Responses Lite. Explicit
 top-level catalogs take precedence; user-role and later historical catalogs do not opt in.
@@ -67,40 +67,35 @@ See [surface selection and capacity](subagent-capacity.md#multi-agent-surface-se
 
 See [concurrent child limit](subagent-capacity.md#concurrent-child-limit) for GUI/API units and canonical Codex setting ownership.
 
-### What the five-model `spawn_agent` window is, and how V1 differs from V2
+### What the sixteen-model `spawn_agent` window is, and how V1 differs from V2
 
-`MAX_SPAWN_AGENT_MODEL_OVERRIDES = 5` (mirrored in `src/codex/catalog/subagent-roster.ts`) is **not** a
-subagent concurrency limit and **not** an eligibility limit. Upstream uses it in exactly two
-places: the model list rendered into the `spawn_agent` tool description
-(`multi_agents_spec.rs:789`) and the "Available models:" suggestions in an unknown-model error
-(`multi_agents_common.rs:448`, inside the `ok_or_else` closure that runs only *after* the lookup
-already failed). The success path `find_spawn_agent_model_name` (`:431-442`) scans the whole
-catalog with neither the cap nor a `show_in_picker` filter, so a model outside the advertised
-five is still accepted when named exactly.
+Codex 0.171 raised `MAX_SPAWN_AGENT_MODEL_OVERRIDES` from 5 to 16 (codex-rs
+`core/src/agent/child_config.rs`). `MAX_SUBAGENT_MODELS` in `src/config/subagent-models.ts` mirrors it
+and caps the roster on every write path; `src/codex/catalog/subagent-roster.ts` uses the same value for
+the guidance window. The cap is **not** a subagent concurrency limit and **not** an eligibility limit.
+Upstream uses it to list choices: in the `spawn_agent` tool description, in the `<model_catalog>`
+context fragment or the `list_agent_models` tool that replace it in newer sessions, and in the
+"Available models:" suggestions of an unknown-model error. The lookup itself scans the whole catalog
+with neither the cap nor a `show_in_picker` filter, so a model outside the advertised window is still
+accepted when named exactly. Codex up to 0.170 advertises the first five rows of a longer roster.
+
+Featured rows take ranks `0..N-1`. `routedNaturalPriority` keeps unfeatured routed rows at `5` for a
+roster of up to five models and moves them to `16` for a longer one, so a featured row never ties
+with an unfeatured one.
 
 Three different numbers, often conflated:
 
 | Quantity | Value | Source |
 | --- | --- | --- |
-| Models **advertised** as overrides | `min(5, picker-visible eligible rows)` | `multi_agents_spec.rs:785-790` |
+| Models **advertised** as overrides | `min(16, picker-visible eligible rows)` | `multi_agents_spec.rs` |
 | Models **eligible** as targets | no numeric cap (only `"disabled"` is excluded, and only on V2) | `multi_agents_common.rs:36-42` |
-| **Concurrent** subagents | Configurable child limit, independent of the five-model window | [Concurrent child limit](#concurrent-child-limit) |
+| **Concurrent** subagents | Configurable child limit, independent of the advertised window | [Concurrent child limit](#concurrent-child-limit) |
 
-**The cap is the same 5 on both surfaces, but the window's contents are not.** The eligibility
-filter runs *before* `.take(5)`, and it behaves differently per surface: on a V1 call
+**The cap is the same on both surfaces, but the window's contents are not.** The eligibility
+filter runs *before* the cap is taken, and it behaves differently per surface: on a V1 call
 `model_supports_multi_agent_backend` short-circuits true for every row (including `disabled`
-ones), while a V2 call drops `Some(Disabled)` first ??which lets a later row move into the five.
-Same catalog, different advertised list:
-
-| # | Model | pin | V1 advertises | V2 advertises |
-| ---: | --- | --- | :---: | :---: |
-| 1 | `v2-a` | `v2` | ??| ??|
-| 2 | `disabled-a` | `disabled` | ??| ??|
-| 3 | `v1-a` | `v1` | ??| ??|
-| 4 | `null-a` | absent | ??| ??|
-| 5 | `v2-b` | `v2` | ??| ??|
-| 6 | `disabled-b` | `disabled` | ??| ??|
-| 7 | `null-b` | absent | ??| ??|
+ones), while a V2 call drops `Some(Disabled)` first ??which lets a later row move into the window.
+V1 can therefore advertise a disabled row that V2 replaces with the next eligible one.
 
 opencodex already matches this: `effectiveSubagentRoster` filters with
 `surface !== "v2" || isEligibleV2SubagentEntry(entry)`, so the V1 path skips the eligibility
@@ -117,15 +112,16 @@ is omitted *and* the `model`/`reasoning_effort` schema fields are removed). And 
 `modelPickerOrder` (#1649) separates **OpenCodex guidance** from native advertisement.
 `SPAWN_PRIORITY_FIELD` preserves the natural priority used by `effectiveSubagentRoster`, so
 OpenCodex's preferred/guidance candidate calculation stays independent of display order.
-Native Codex ignores that private field: its advertised five on V1 and exposed V2 follow the
+Native Codex ignores that private field: its advertised rows on V1 and exposed V2 follow the
 native `priority` and may change when the picker is reordered. Exact-name override lookup is
-not restricted to those five advertised rows. V1 receives no OpenCodex preferred-roster
+not restricted to those advertised rows. V1 receives no OpenCodex preferred-roster
 injection; V2 can additionally receive natural-priority guidance when its catalog state permits.
 The helper tests pin guidance behavior, not native tool-description equivalence.
 
 A nonblank bare id in `modelPickerOrder` opts into complete-picker display ordering. Exact
-ids take precedence over raw/encoded equivalents; routed-only and empty lists keep the legacy
-ordering behavior. This does not change the separate `opencodex_spawn_priority` contract.
+ids take precedence over raw/encoded equivalents; manual routed-only and empty lists keep the
+legacy ordering behavior. Saved presets order the current visible routed rows, including featured
+rows, while retaining their natural ranks for `opencodex_spawn_priority`.
 Retained rows recompute their natural ranks from the current featured roster and account-selector
 stride before display order is applied, so a discovery outage cannot preserve an obsolete
 featured or picker rank. Canonical `opencode-go` rows retain their configured reasoning ladder
@@ -140,7 +136,7 @@ remain sidecar-backed by default. OpenCode Go's `deepseek-v4.1-flash` was reclas
 vision on 2026-09-19 (probed on that gateway); its sibling `deepseek-v4-flash` stays sidecar-backed,
 and the Zen tiers keep their classification because they could not be measured.
 
-Full derivation with per-line citations: `devlog/_plan/260816_codexrs_multiagent_v2_and_history_perf/013_five_cap_v1_vs_v2.md`.
+Derivation for the earlier five-row window, with per-line citations: `devlog/_plan/260816_codexrs_multiagent_v2_and_history_perf/013_five_cap_v1_vs_v2.md`.
 
 ## Multipart encrypted task recovery
 
@@ -158,7 +154,7 @@ owns its [recovery attempt telemetry](transports/response-turn-membership.md). C
 Recovery recognises all four codex-rs message types (NEW_TASK, MESSAGE, FOLLOWUP_TASK,
 FINAL_ANSWER); a FINAL_ANSWER envelope may omit the Task name line, in which case the
 structured recipient is not cross-checked because the envelope names no recipient, and
-admission remains the trust boundary.
+admission remains the trust boundary. [Policy candidates](data-planes/policy-task-recovery.md) share one recovery.
 
 `src/server/responses/encrypted-payload.ts` uses bounded concatenation only to recognize otherwise
 unreadable split-token shapes. The sanitizer preserves just those fragment objects and continues
@@ -246,8 +242,8 @@ final catalog merge fences pending retained rows, including delete/re-add recove
 Raw management rows remain visible as pending/OFF. Config listener bindings are
 excluded from inventory identity because live and persisted bindings may differ.
 
-Codex `spawn_agent` advertises only the highest-priority first five picker-visible catalog rows.
-Use at most five configured `subagentModels` ids; they may contain bare catalog ids, routed
+Codex `spawn_agent` advertises only the highest-priority first 16 picker-visible catalog rows.
+Use at most 16 configured `subagentModels` ids; they may contain bare catalog ids, routed
 `provider/model` ids, or exact account-qualified `<selector>/<native-openai-model>` ids. The
 dashboard offers bare native and routed choices; exact account-qualified choices are configured
 through `ocx agent subagents set` or the opencodex configuration. Retired native rows are
@@ -264,7 +260,7 @@ upstream snapshot, finally `9`. Invalid candidates are skipped. Published `prior
 carries its unbanded source value; `src/codex/catalog/derive-entry.ts` strips it from template clones.
 Featured bare rows retain their rank. With a nonempty featured list, unfeatured bare natives use
 `featured.length + 100 + sourcePriority`; otherwise they use `sourcePriority`. Account-selector
-stride priorities and routed priority `5` (or their existing selector band) keep their own rules;
+stride priorities and the routed natural priority (or their existing selector band) keep their own rules;
 the source bound does not promise disjointness from account-selector priorities. Complete picker
 ordering remains the final display override, independently of private guidance priority.
 
@@ -278,7 +274,7 @@ and `tests/server/server-native-catalog-priority.test.ts`.
 
 When account selectors are active, one featured bare native id expands into a complete selector row
 group. Catalog priorities use the selector count as a stride so each group stays together without
-widening Codex's five-row advertisement window. Fresh defaults are GPT-6.2 Astra, GPT-6.2 Sol and GPT-6 Luna
+widening Codex's advertisement window. Fresh defaults are GPT-6.3 Astra, GPT-6.2 Sol and GPT-6 Luna
 (`DEFAULT_SUBAGENT_MODELS`). Startup upgrades unmarked rosters once: prepend `gpt-6-astra`, retain the first four unique
 non-Astra choices, then move retained bare `gpt-5.5` last. The old fifth choice is dropped;
 an unmarked empty list becomes Astra only, and an unset list receives the fresh defaults.
@@ -287,11 +283,11 @@ and drops every other bare `gpt-5.5`/`gpt-5.6` id; ids with a `/` are untouched,
 empty by the cleanup receives the defaults.
 A third one-time step (version 3) rewrites bare `gpt-6-sol` to `gpt-6.1-sol` in place without
 duplicating it; routed and account-qualified ids keep their spelling, and GPT-6 Sol re-added later
-stays. Version 4 replaces bare `gpt-6-astra` and `gpt-6.1-sol` in place with their GPT-6.2 successors and deduplicates while keeping qualified IDs.
-`subagentModelsVersion: 4` records completion, so later user edits (including an empty list or
+stays. Version 4 replaces bare `gpt-6-astra` and `gpt-6.1-sol` in place with their GPT-6.2 successors; version 5 advances bare `gpt-6.2-astra` to `gpt-6.3-astra`, deduplicating while keeping qualified IDs.
+`subagentModelsVersion: 5` records completion, so later user edits (including an empty list or
 removing Astra) persist. The migration rebases on the latest disk config under the existing
 mutation lock; failed persistence degrades to an in-memory roster for that run without a stale
-whole-config overwrite. Existing disabled-model visibility rules remain unchanged.
+whole-config overwrite, and the next startup step that can save repeats the move on the file. Existing disabled-model visibility rules remain unchanged.
 
 Quota-aware fallback walks a configured chain when the featured model is exhausted, probing
 availability on a bounded interval (default 60 s, `src/codex/subagent-model-fallback.ts`). It rewrites
@@ -361,21 +357,21 @@ the same refusal as the PUT. Applying a proposal is the ordinary
   sizing model never names a model.
 - **Mapping is deterministic code.** `src/codex/role-auto-assign.ts` draws candidates from `subagentSelectableModels` (the
   same list the role picker renders) and tiers them: `codexRoleTiers` in the opencodex config first, then measured score in
-  the role's task domain, then price rank (input plus output per 1M tokens). The sizing answer carries a neutral `domain`
+  the role's task domain, then the class word in the model's family name (`src/codex/model-family.ts`), then price rank (input plus output per 1M tokens). The sizing answer carries a neutral `domain`
   (coding, agentic, reasoning, writing, knowledge, general; missing means general), and `src/codex/role-capability.ts` reads
   that domain's scores from Artificial Analysis once per UTC day when `codexRoleCapability.artificialAnalysis.apiKey`
   resolves, page by page from the free list `/api/v2/language/models/free` until `pagination.has_more` is false (the legacy `/api/v2/data/llms/models` answers 410 Gone after 2026-11-04); every domain takes the Intelligence Index, since the Coding and Agentic Indexes are always null and the free list has no math index. The source refuses redirects, keeps a 30-second timeout per request, and fails the read past ten pages or 16 MiB across them. With no key or on failure it
-  keeps configured tiers and price signals, reports the reason through `capability.error`, and returns null source
+  keeps configured tiers, family and price signals, reports the reason through `capability.error`, and returns null source
   attribution. The `capability` block attributes the source; Artificial Analysis terms forbid redistribution, so its scores
   are dropped from that block. Mapped models keep their mapped tier either way. With two or more measured unmapped
   candidates, those are tiered by distinct score values (equal scores share a tier) without requiring prices, and unmeasured
-  unmapped ones are not proposed; otherwise price rank decides. `capability.error` is set only when no key is configured or
+  unmapped ones are not proposed; otherwise family class decides, and price rank places the names it does not know. The family table maps class words to tiers and holds no version, so a release that keeps its family's word needs no edit; an id with a variant word, an unknown class or no version is left to price. While a newer major version of a family is on offer, the older one sits one tier lower. An unmet tier leaves the task unassigned. `capability.error` is set only when no key is configured or
   the source cannot be read; a source that answered but matched fewer than two candidates leaves it null, and a
-  proposal picked by price rank carries `tierSource: "price"`. Three or more priced models split evenly across the three
+  proposal picked by family carries `tierSource: "family"` and one picked by price rank `tierSource: "price"`. Three or more priced models split evenly across the three
   tiers. Fewer are anchored at the top, the dearest frontier and each cheaper one a tier lower, so one is frontier and two
   are standard and frontier; fast is the tier left empty, which keeps a standard role on the cheaper model. Price tiering
-  excludes unpriced, unmapped models. A role gets the lowest sufficient tier, then the lowest price, then the higher
-  measured score, then the model it already uses when that model is in the tie, then picker order. Effort binds to ladder
+  excludes unpriced models that are neither mapped nor in a known family. A family model is dropped when a newer version of it costs no more. A role then gets the lowest sufficient tier, then a tier backed by a mapping, a score or a family over
+  one ranked by price alone, then the lowest price, then the higher measured score, then the model it already uses when that model is in the tie, then picker order. Effort binds to ladder
   positions of the chosen model (floor, default or middle, the rung above, ceiling), collapsing inside the range; it is
   proposed for every sized role whose chosen model has a non-empty ladder. Apply and `--apply` insert or replace
   `model_reasoning_effort` through the same span-preserving editor as `model`, located by the same TOML-aware scan. An empty
@@ -396,7 +392,7 @@ most 1500 characters, the role excerpt limit); `proposeDelegationModel` in
 `src/server/management/codex-role-auto-assign.ts` sends it as one role named `delegated-work` with the same
 parser and the role rubric followed by a short addendum (`DELEGATED_WORK_SIZING_SYSTEM_PROMPT`) that has the
 sizer size the described one-shot work rather than a standing role; the role rubric's own text is unchanged.
-It maps the answer with the same `buildRoleProposals`. Candidates are the `available` list
+Both routes end in one step, `recommendFor` in that file: it reads measured capability for the sized domains and calls the pure `recommendModels` in `src/codex/role-auto-assign.ts`, so the same sizing over the same candidates gives the same model and effort, and both responses carry the `capability` block. Candidates are the `available` list
 `GET /api/injection-model` offers (one helper builds both), with effort ladders cut to the Codex
 levels `PUT /api/injection-model` accepts. As with roles, a non-empty ladder gives an effort
 proposal even when no effort is set; an empty ladder gives none. The route writes nothing; the page shows tier, effort, rationale and move triggers,
@@ -422,7 +418,12 @@ catalog-state gates still apply; stale or unknown catalog state suppresses proxy
 V1 uses the shared `MULTI_AGENT_MODE_HINT_RECOMMENDATION.text` inside `<multi_agent_mode>`
 at `max` or `ultra`. Only the separate explicit delegation-request trigger changes; user,
 authority, task-scope and collaboration-tool rules remain applicable. This is guidance,
-not an enforcement mechanism or a change to native settings or tool access.
+not an enforcement mechanism or a change to native settings or tool access. While the main-account hard lock blocks, a routed request's guidance omits native rows ([hard-lock side requests](codex-account-controls.md#native-side-requests-of-routed-sessions)).
+
+`subagentAnyModel` (default off) adds a separate `<opencodex_any_model>` developer message on V1 and V2: every visible, eligible
+catalog id in natural priority order, bounded by `ANY_MODEL_IDS_CHAR_BUDGET`, with rules for matching a model the user names.
+`src/server/responses/any-model-guidance.ts` owns it. It ignores `multiAgentGuidanceEnabled` and is sent under a stale catalog, since it
+only answers an explicit request and tells the agent what a refused id means. Its own tag keeps replay deduplication per family. Covered by `tests/codex-integration/codex-any-model-guidance.test.ts`.
 
 Both guidance paths start from `collabSurface()`, which reads only what the request declares. A
 directly declared `spawn_agent` and its companions decide the surface as before. Codex
@@ -500,14 +501,13 @@ behaviors.
 
 ### Saved picker presets
 
-The Models page saves routed snapshots in `modelPickerOrder` and records their origin in
-`modelPickerOrderMode` (`alphabetical`, `provider`, `most-used`). Mode is UI provenance, not a
-catalog sorting policy: catalog writers consume the saved array. Routed-only featured/native
-bands and complete-picker natural-rank preservation remain as described above. Public
-`buildCatalogEntries` accepts the order before optional native-source inputs and applies the complete-order
-pass after building. On-disk convergence retains its existing post-merge final pass.
+The Models page saves `modelPickerOrder` and its preset in `modelPickerOrderMode`
+(`alphabetical`, `provider`, `most-used`). Writers apply presets to current routed rows,
+including outage-retained rows; manual orders and native rows keep their existing treatment.
+`buildCatalogEntries` applies the preset to live Codex lists. Most-used refreshes from the cooperative usage aggregate on visible-set changes.
+A successful commit persists it only while picker settings and inventory match; incomplete usage retains the snapshot.
 
-Claude ModelInfo ordering receives optional `{ modelPickerOrder, featured }` after `fastRows`.
+Claude ModelInfo ordering receives optional `{ modelPickerOrder, modelPickerOrderMode, featured }` after `fastRows`.
 It orders routed output groups after alias deduplication, preserving the collision winner and
 base/1M/Fast siblings. Native groups and explicit Desktop profile ownership are unchanged.
 Native Codex advertisements still follow display priority; private guidance ranks do not freeze them.
@@ -570,7 +570,7 @@ vision support from a provider-wide multimodal label.
 [Anthropic seed image metadata](runtime.md#capability-aware-image-admission) supplies missing capability evidence; subagent selection and eligibility rules remain unchanged.
 
 Opper's fallback pool seeds carry provider-scoped text/image declarations from
-`src/providers/registry/model-seeds.ts`. They feed the same capability-aware image admission and
+`data/providers/registry.v1.json`. They feed the same capability-aware image admission and
 do not change subagent selection, roster order, or eligibility.
 
 Provider-scoped approval reviewer settings are projected by the [catalog owner](catalog.md#provider-scoped-approval-reviewer); this surface retains its existing routing, transport and account-selection behavior.
@@ -595,6 +595,6 @@ Automatic account exhaustion and recovery use the [spendable Codex credit eviden
 
 ### Forced Claude Code subagent model
 
-`src/claude/subagent-model.ts` shares the roster alias and authoritative context-marker resolver with routed launch force. `claudeCode.subagentModelForce` is opt-in and default-off. Force availability excludes retained unavailable roster entries. Caller-added `[1m]` suffixes require a finite authoritative long window (`src/claude/long-context.ts`: 1M, or at least the 829,800 default compact window; a genuine 1M for Claude models on either Anthropic pool or a bare `claude-*` id) or an exact advertised marked identity; generated markers follow the same rule; exact upstream ids remain literal, while legacy roster marker handling is unchanged. `claudeCode.contextAccounting` `"200k"` stops automatic marking on generated and forced selectors; an explicit `[1m]` still follows the window rule above ([Claude Desktop picker mode](clients/claude-desktop.md#picker-mode-the-desktop-egress-proxy)). The generated-agent legacy directive cannot replace a wire selector matching the configured forced alias. `src/claude/subagent-force-status.ts` performs bounded, read-only server-local version and settings-key inspection; unknown is not supported.
+`src/claude/subagent-model.ts` shares the roster alias and authoritative context-marker resolver with routed launch force. `entryParts` resolves configured combo aliases (including bare aliases) to canonical `combo/<id>` aliases unless a physical `combo` provider is preserved or a `nativeAlias` combo is disabled in `disabledModels`, so roster generation, force exposure, disabled-model checks, and `[1m]` context lookup share the same combo identity while enabled native OpenAI slugs stay usable when a `nativeAlias` combo is disabled or omitted from catalog selectors. A generated agent keeps its name from the roster entry as written (`ocx-<alias>`), so existing references survive; only its model route is canonical. `claudeCode.subagentModelForce` is opt-in and default-off. Force availability excludes retained unavailable roster entries. Caller-added `[1m]` suffixes require a finite authoritative long window (`src/claude/long-context.ts`: 1M, or at least the 829,800 default compact window; a genuine 1M for Claude models on either Anthropic pool or a bare `claude-*` id) or an exact advertised marked identity; generated markers follow the same rule; exact upstream ids remain literal, while legacy roster marker handling is unchanged. `claudeCode.contextAccounting` `"200k"` stops automatic marking on generated and forced selectors; an explicit `[1m]` still follows the window rule above ([Claude Desktop picker mode](clients/claude-desktop.md#picker-mode-the-desktop-egress-proxy)). The generated-agent legacy directive cannot replace a wire selector matching the configured forced alias. `src/claude/subagent-force-status.ts` performs bounded, read-only server-local version and settings-key inspection; unknown is not supported.
 
 Explicit gateway selectors outrank generated-agent `ocx-route` fallback independently of saved force state. `src/claude/inbound-model-options.ts` shares this precedence across Messages and count-tokens; bare Claude fallback and requests without directives retain their existing behavior. Native Claude force targets use reversible native aliases, restored before existing credential/model-map checks. Connected launch exposure comes from fresh authenticated gateway rows, not cached context-window keys; acquisition is independent of cache-write success.

@@ -61,7 +61,6 @@ describe("desktop runtime identity", () => {
     expect(body).toContain("recorded.pid != binding.identity.pid");
     expect(body).toContain("recorded.port != binding.identity.port");
     expect(body).toContain("if self.binding() != Some(binding)");
-    // The minted proof is bound to the method and path, and the raw token is never read here.
     expect(body).toContain("CapabilityHeaders::mint(&recorded, method, path)");
     expect(body).not.toContain("self.auth.token()");
   });
@@ -107,7 +106,9 @@ describe("desktop runtime identity", () => {
     // Nothing listening is only proof the child is gone if the child said so.
     expect(body).toContain("watch.exit().is_some()");
     expect(body).toContain("Ownership::Unknown");
-    const drain = exit.slice(exit.indexOf("pub async fn drain_current("));
+    const drainStart = exit.indexOf("\nasync fn drain_current(app: &AppHandle, for_update: bool)");
+    expect(drainStart).toBeGreaterThan(-1);
+    const drain = exit.slice(drainStart);
     const drainBody = drain.slice(0, drain.indexOf("\nenum Ownership"));
     expect(drainBody).toContain("Ownership::Foreign => DrainVerdict::Drained");
     expect(drainBody).toContain("Ownership::Unknown => DrainVerdict::OwnershipUnknown");

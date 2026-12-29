@@ -52,10 +52,15 @@ function fixtureDiagnostics(value: string): string {
 }
 
 const MACOS_JOB = (Bun.YAML.parse(readFileSync(repoPath(".github/workflows/ci.yml"), "utf8")) as {
-  jobs: Record<string, { steps: Array<{ name?: string; run?: string }>; strategy?: { matrix?: { shard?: number[] } } }>;
+  jobs: Record<string, { steps: Array<{ name?: string; run?: string }>; strategy?: { matrix?: { shard?: number[] | string } } }>;
 }).jobs["platform-macos"];
-// Every shard the workflow actually runs, so ownership is checked at the real divisor.
-const MACOS_SHARDS = MACOS_JOB?.strategy?.matrix?.shard ?? [];
+// Every shard the workflow actually runs on full dispatch, so ownership is checked at the real divisor.
+const rawMacosShards = MACOS_JOB?.strategy?.matrix?.shard;
+const MACOS_SHARDS: number[] = Array.isArray(rawMacosShards)
+  ? rawMacosShards
+  : new Function("github", "needs", "fromJSON", `return (${String(rawMacosShards ?? "[]").replace(/^\$\{\{|\}\}$/g, "")});`)(
+      { event_name: "workflow_dispatch" }, { changes: { outputs: {} } }, JSON.parse,
+    ) as number[];
 
 function macosTestBlock(shard: number): string {
   const run = MACOS_JOB?.steps.find(step => step.name === "Test in fresh-process batches")?.run;
@@ -328,13 +333,14 @@ describe.skipIf(process.platform === "win32")("macOS bounded shard shell ownersh
     // Inject into the shard that owns the target; any other shard never runs it.
     const owner = MACOS_SHARDS.find(shard => selectedFiles(shard).includes(targetPath)) ?? 0;
     const primaryCount = selectedFiles(owner).indexOf(targetPath) + 1;
-    test(`${target}: assertion failure stops all later primary files`, async () => {
+    test(`${target}: an assertion failure keeps the shard red and every later file still runs`, async () => {
       const run = await runShard(owner, { target, outcomes: ["assert"] });
       expect(run.status, run.output).toBe(ASSERTION_STATUS);
       const calls = testCalls(run);
-      expect(calls).toHaveLength(primaryCount);
-      expect(targets(calls.at(-1)!, target)).toBe(true);
-      expect(run.output).toContain("not retrying assertion/test failures");
+      // This fixture's Bun writes no report, so nothing may be repeated.
+      expect(calls.flatMap(testPaths)).toEqual(selectedFiles(owner));
+      expect(targets(calls[primaryCount - 1]!, target)).toBe(true);
+      expect(run.output).toContain("report does not account for every file");
       expect(run.output).not.toContain("Attribution:");
     }, SPAWN_BUDGET_MS);
 

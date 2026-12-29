@@ -20,14 +20,7 @@ function scopedFamily(row: Record<string, unknown>): "fable" | "opus" | "sonnet"
   return (["fable", "opus", "sonnet"] as const).find(family => label.includes(family));
 }
 
-/**
- * A family window's usage restated on the shared weekly scale.
- *
- * A scoped percent is relative to the family's own allowance: Fable at 60% of an allowance
- * that is 50% of the week has 20 weekly points left, not 40. Ranking that compares a family
- * request across accounts must use this figure alongside the shared weekly percent; a window
- * without a valid allowance keeps its own percent. 100 maps to 100, so exhaustion is unchanged.
- */
+/** A family window's usage restated on the shared weekly scale. */
 export function familyWeeklyEquivalentPercent(window: { percent?: number; weeklyAllowancePercent?: number }): number | undefined {
   const percent = window.percent;
   if (typeof percent !== "number" || !Number.isFinite(percent)) return undefined;
@@ -37,11 +30,8 @@ export function familyWeeklyEquivalentPercent(window: { percent?: number; weekly
   return percent >= 100 ? percent : 100 - allowance * (100 - used) / 100;
 }
 
-/**
- * `weekly_scoped_shares[]` names, by raw `limits` index, the share of the weekly limit a scoped
- * row may consume (Fable: "up to 50% of your weekly limit"). Only a recognized scoped row,
- * routed or display-only, receives it; a malformed, out-of-range or conflicting share is ignored.
- */
+// `weekly_scoped_shares[]` names, by raw `limits` index, the share of the weekly limit a scoped row may
+// consume (Fable: "up to 50% of your weekly limit").
 function applyWeeklyShares(body: Record<string, unknown>, scopedRows: Map<number, AnthropicUsageBucket>): void {
   if (!Array.isArray(body.weekly_scoped_shares)) return;
   const conflicted = new Set<AnthropicUsageBucket>();
@@ -89,20 +79,18 @@ export function anthropicExtraUsageMonthlyPercent(
 }
 
 /**
- * Recognized rows supersede legacy duplicates even when skipped or malformed; duplicates
- * and malformed shared measurements make family enumeration incomplete. Shared finite
- * measurements apply regardless of the binding flag, though an unknown flag also makes
- * enumeration incomplete. A null legacy five_hour requires an explicitly active session.
- * Scoped rows retain active-only behavior for routing; an inactive scoped row is returned
- * separately as display-only evidence. Unknown kinds/families cannot clear refusals.
+ * Recognized rows supersede legacy duplicates even when skipped or malformed; duplicates and
+ * malformed shared measurements make family enumeration incomplete.
  */
 export function anthropicUsageBuckets(body: Record<string, unknown>): {
   buckets: AnthropicUsageBucket[]; displayBuckets: AnthropicUsageBucket[]; familyEnumeration: boolean; hasPlanWindow: boolean;
+  inactiveSession?: AnthropicUsageBucket;
 } {
   const selected = new Map<UsageWindow, AnthropicUsageBucket>();
   const displayOnly = new Map<UsageWindow, AnthropicUsageBucket>();
   const represented = new Set<UsageWindow>();
   const scopedRows = new Map<number, AnthropicUsageBucket>();
+  let inactiveSession: AnthropicUsageBucket | undefined;
   const limits = Array.isArray(body.limits) ? body.limits : [];
   let familyEnumeration = Array.isArray(body.limits);
   for (const [index, raw] of limits.entries()) {
@@ -116,6 +104,10 @@ export function anthropicUsageBuckets(body: Record<string, unknown>): {
       const flag = row.is_active;
       if (flag !== undefined && typeof flag !== "boolean") familyEnumeration = false;
       if (toFiniteNumber(row.percent) === undefined) { familyEnumeration = false; continue; }
+      if (window === "5h" && flag === false) {
+        if (body.five_hour !== null) inactiveSession = { window, row, percentField: "percent" };
+        continue;
+      }
       if (window === "5h" && body.five_hour === null && flag !== true) continue;
       selected.set(window, { window, row, percentField: "percent" });
       continue;
@@ -148,5 +140,6 @@ export function anthropicUsageBuckets(body: Record<string, unknown>): {
       const bucket = source.get(window);
       return bucket ? [bucket] : [];
     });
-  return { buckets: ordered(selected), displayBuckets: ordered(displayOnly), familyEnumeration, hasPlanWindow: represented.size > 0 };
+  return { buckets: ordered(selected), displayBuckets: ordered(displayOnly), familyEnumeration, hasPlanWindow: represented.size > 0,
+    ...(inactiveSession ? { inactiveSession } : {}) };
 }

@@ -43,7 +43,8 @@
  * 3. REPLAY VALIDATES. Every journal record is checked field by field before it moves a
  *    counter. A corrupt record in the MIDDLE of the file would silently undercount, so it
  *    fails accounting closed instead; only an unparseable FINAL line -- a torn tail write --
- *    is dropped quietly.
+ *    is dropped quietly. A newer build's record is skipped only when it is marked
+ *    `"ignorable": true` and its kind is not one that moves a counter.
  * 4. BOUNDED RETENTION. Cleanup runs automatically, writes durable tombstones so replay
  *    cannot resurrect what it removed, and compacts the journal to a checkpoint. When
  *    nothing can be evicted safely, admission is refused rather than made room for by
@@ -53,20 +54,32 @@
  *    that are re-applied to an EXISTING file rather than trusted from its creation.
  */
 
-import { appendFileSync, chmodSync, closeSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { randomBytes } from "node:crypto";
-import { dirname, join } from "node:path";
-// Definition-site import, not the ../config barrel -- same reasoning as
-// src/quota/reset-seen-store.ts: the barrel pulls ~154 modules into a hot path.
-import { getConfigDir } from "../config/paths";
-// Type-only, so it is erased before this module has a runtime import graph at all. The
-// config SHAPE is what this file needs; the config loader is what the note above keeps out.
+// Import the configuration shape without pulling the config loader into this hot path.
 import type { OcxSpendConfig, OcxSpendScopeConfig } from "../types/config";
 import { resolvePoolAliases } from "./spend-pool-continuity";
 import { hashSpendAlias, validatePoolAliasOwners } from "./spend-pool-alias-validation";
-import { assertNotRealHomeUnderTest } from "./test-home-guard";
-// Windows chmod does not remove inherited ACEs; this is the repository's icacls path.
-import { hardenSecretPath } from "./windows-secret-acl";
+import {
+  assertSafeLedgerFile,
+  createOwnedFileSpendJournal,
+  isIgnorableSpendJournalRecord,
+  ledgerEntryExists,
+  loadOrCreateSpendLedgerSalt,
+  parseSpendJournalRecord,
+  type JournalRecord,
+  type ReservationStatus,
+  type ScopeRef,
+  type SpendJournal,
+  type SpendScope,
+} from "./spend-reservation-journal";
+export type { SpendScope } from "./spend-reservation-journal";
+export type { SpendJournal, SpendJournalFaultStep, SpendLedgerFileRole, SpendLedgerFileRefusal } from "./spend-reservation-journal";
+export {
+  SpendLedgerFileRefusedError,
+  createOwnedFileSpendJournal,
+  loadOrCreateSpendLedgerSalt,
+  parseSpendJournalRecord,
+  setSpendJournalFaultForTests,
+} from "./spend-reservation-journal";
 import { assertSpendLedgerOwnerHeld, assertStorageOwned, bindSpendLedgerOwnerHome, mintSpendLedgerStorage, onSpendLedgerOwnerReleased, resetSpendLedgerOwnerBindingForTest, SpendLedgerOwnerError, spendLedgerOwnerSnapshot, spendLedgerStoragePath, type SpendLedgerStorage } from "./spend-ledger-owner";
 
 // The singleton belongs to the state directory it was built for. Releasing ownership hands that
@@ -75,15 +88,7 @@ import { assertSpendLedgerOwnerHeld, assertStorageOwned, bindSpendLedgerOwnerHom
 onSpendLedgerOwnerReleased(() => { sharedLedger = undefined; });
 
 export const SPEND_LEDGER_JOURNAL_FILENAME = "spend-ledger.jsonl";
-/**
- * Per-install alias salt, beside the journal. Losing it is exactly as bad as losing the
- * journal -- both reset accounting, both live in the same 0700 directory -- so it is not a
- * new weakness, and keeping it out of the journal stops a copied or attached journal from
- * being reversible by dictionary attack on guessable pool and identity ids.
- */
 export const SPEND_LEDGER_SALT_FILENAME = "spend-ledger.salt";
-
-export type SpendScope = "root" | "identity" | "pool";
 
 export interface SpendScopeLimit {
   /**
@@ -107,21 +112,9 @@ export interface SpendReservationPolicy {
    * an exhausted scope would hand it a fresh allowance on next use.
    */
   readonly retentionMs: number;
-  /**
-   * Hard ceiling on tracked scopes. Retention alone bounds nothing: a caller minting a fresh
-   * root id per request fills the map long before the window elapses. At the ceiling the
-   * ledger evicts the oldest scope that is safe to forget -- idle, under its limit, past
-   * retention -- and if there is none it REFUSES the new scope. Refusing is the only answer
-   * left: the alternative is evicting an exhausted scope, which hands it a fresh allowance.
-   */
   readonly maxTrackedScopes?: number;
   /** Hard ceiling on remembered send ids, with the same evict-or-refuse rule. */
   readonly maxTrackedSends?: number;
-  /**
-   * Journal records after which the file is compacted into a single checkpoint. Without
-   * this the file grows forever even while the in-memory maps stay bounded, and replay
-   * resurrects every entry cleanup removed.
-   */
   readonly compactAfterRecords?: number;
 }
 
@@ -129,11 +122,6 @@ const DEFAULT_MAX_TRACKED_SCOPES = 4_096;
 const DEFAULT_MAX_TRACKED_SENDS = 16_384;
 const DEFAULT_COMPACT_AFTER_RECORDS = 8_192;
 
-/**
- * Unconfigured default: every limit undefined, so token accounting runs in observe-only
- * mode and the count caps remain the only enforcement. Real numbers belong behind
- * explicit operator configuration.
- */
 export const DEFAULT_SPEND_RESERVATION_POLICY: SpendReservationPolicy = {
   root: {},
   identity: {},
@@ -164,23 +152,7 @@ export interface SpendReservationRequest {
   /** Enforceable output ceiling -- max_output_tokens or the model's documented cap. */
   readonly outputCeilingTokens: number;
   readonly at?: number;
-  /**
-   * This send has ALREADY left for upstream and is being recorded rather than admitted.
-   *
-   * Some transports report their physical sends after the fact -- the passthrough ladder
-   * reports through `onSendsConsumed`, and an adapter's inner retries are counted when they
-   * finish. For those, a ceiling cannot refuse anything: the tokens are spent. Refusing to
-   * BOOK them is the worse answer, and it is not hypothetical -- it is a fixpoint. The send
-   * that would cross the ceiling gets dropped from the total, the total stays just under the
-   * limit forever, the scope never reads as exhausted, and the ceiling never fires again for
-   * any request. So a recorded send skips the limit check and takes the scope over its
-   * ceiling, which is what makes the NEXT request refusable.
-   *
-   * It skips the durability refusal for the same reason: a journal that could not be written
-   * is a reason to report degradation, never a reason to forget spend that really happened.
-   * Identity, capacity and journal-integrity denials still apply -- those say the ledger
-   * cannot account for the send at all, which no flag here can change.
-   */
+  /** For those, a ceiling cannot refuse anything: the tokens are spent. */
   readonly alreadySent?: boolean;
 }
 
@@ -206,7 +178,6 @@ export type SpendDenial =
   | { readonly reason: "reserve-not-durable"; readonly sendId: string }
   /** Replay rejected records mid-file, so no scope total can be proven complete. */
   | { readonly reason: "journal-corrupt"; readonly corruptRecords: number }
-  /** Tracking is full and nothing may be forgotten safely. */
   | { readonly reason: "tracking-capacity-exhausted"; readonly scope?: SpendScope };
 
 export type SpendReservationDecision =
@@ -230,19 +201,6 @@ interface ScopeState {
   lastSeenAt: number;
 }
 
-/**
- * `open` means admitted but not yet handed to a transport: it may still be abandoned for
- * free. `dispatched` means bytes left for upstream, so from there a missing usage frame is
- * unresolved SPEND rather than a release -- it may have been billed. Only a dispatched send
- * can become `lost`; only an undispatched one can become `abandoned`.
- */
-type ReservationStatus = "open" | "dispatched" | "settled" | "lost" | "abandoned";
-
-interface ScopeRef {
-  readonly scope: SpendScope;
-  readonly alias: string;
-}
-
 interface Reservation {
   readonly targets: readonly ScopeRef[];
   readonly tokens: number;
@@ -250,365 +208,6 @@ interface Reservation {
   readonly at: number;
   /** When the status last changed; drives eviction of resolved entries. */
   resolvedAt: number;
-}
-
-/**
- * Journal shape. Every id on disk is a salted alias, never a root header value, credential
- * id or pool name. `forget` and `drop` are the tombstones that make bounded cleanup
- * durable -- without them replay rebuilds exactly what cleanup removed -- and `checkpoint`
- * is a whole-state snapshot that lets the file be compacted instead of growing forever.
- */
-type JournalRecord =
-  | { v: 1; kind: "reserve"; send: string; targets: ScopeRef[]; tokens: number; at: number }
-  | { v: 1; kind: "dispatch"; send: string; at: number }
-  | { v: 1; kind: "settle"; send: string; tokens: number; at: number }
-  | { v: 1; kind: "lost"; send: string; at: number }
-  | { v: 1; kind: "abandon"; send: string; at: number }
-  | { v: 1; kind: "forget"; send: string; at: number }
-  | { v: 1; kind: "drop"; scope: SpendScope; alias: string; at: number }
-  | {
-      v: 1;
-      kind: "checkpoint";
-      at: number;
-      scopes: { scope: SpendScope; alias: string; settled: number; unresolved: number; seenAt: number }[];
-      sends: { send: string; status: ReservationStatus; targets: ScopeRef[]; tokens: number; at: number; resolvedAt: number }[];
-    };
-
-const isCountable = (value: unknown): value is number =>
-  typeof value === "number" && Number.isFinite(value) && value >= 0;
-
-const isAlias = (value: unknown): value is string =>
-  typeof value === "string" && value.length > 0 && value.length <= 256;
-
-const isScopeName = (value: unknown): value is SpendScope =>
-  value === "root" || value === "identity" || value === "pool";
-
-const isStatus = (value: unknown): value is ReservationStatus =>
-  value === "open" || value === "dispatched" || value === "settled"
-  || value === "lost" || value === "abandoned";
-
-const parseTargets = (value: unknown): ScopeRef[] | undefined => {
-  if (!Array.isArray(value) || value.length > 3) return undefined;
-  const targets: ScopeRef[] = [];
-  for (const entry of value) {
-    if (typeof entry !== "object" || entry === null) return undefined;
-    const { scope, alias } = entry as { scope?: unknown; alias?: unknown };
-    if (!isScopeName(scope) || !isAlias(alias)) return undefined;
-    targets.push({ scope, alias });
-  }
-  return targets;
-};
-
-/**
- * Validate one journal line into a record, or reject it.
- *
- * Exported because this is the boundary where a hostile or damaged file meets the accounting:
- * `JSON.parse(line) as JournalRecord` type-asserts a lie, and a bare `null` line or a
- * `{"v":1,"kind":"reserve"}` with no fields crashed the rebuild rather than being rejected.
- * Every field is checked, including that numbers are finite and non-negative.
- */
-export function parseSpendJournalRecord(line: string): JournalRecord | undefined {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(line);
-  } catch {
-    return undefined;
-  }
-  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return undefined;
-  const record = raw as Record<string, unknown>;
-  if (record.v !== 1) return undefined;
-  if (!isCountable(record.at)) return undefined;
-  const at = record.at;
-  switch (record.kind) {
-    case "reserve": {
-      const targets = parseTargets(record.targets);
-      if (!isAlias(record.send) || targets === undefined || !isCountable(record.tokens)) return undefined;
-      return { v: 1, kind: "reserve", send: record.send, targets, tokens: record.tokens, at };
-    }
-    case "settle":
-      if (!isAlias(record.send) || !isCountable(record.tokens)) return undefined;
-      return { v: 1, kind: "settle", send: record.send, tokens: record.tokens, at };
-    case "dispatch":
-      if (!isAlias(record.send)) return undefined;
-      return { v: 1, kind: "dispatch", send: record.send, at };
-    case "lost":
-      if (!isAlias(record.send)) return undefined;
-      return { v: 1, kind: "lost", send: record.send, at };
-    case "abandon":
-      if (!isAlias(record.send)) return undefined;
-      return { v: 1, kind: "abandon", send: record.send, at };
-    case "forget":
-      if (!isAlias(record.send)) return undefined;
-      return { v: 1, kind: "forget", send: record.send, at };
-    case "drop":
-      if (!isScopeName(record.scope) || !isAlias(record.alias)) return undefined;
-      return { v: 1, kind: "drop", scope: record.scope, alias: record.alias, at };
-    case "checkpoint": {
-      if (!Array.isArray(record.scopes) || !Array.isArray(record.sends)) return undefined;
-      const scopes: { scope: SpendScope; alias: string; settled: number; unresolved: number; seenAt: number }[] = [];
-      for (const entry of record.scopes) {
-        if (typeof entry !== "object" || entry === null) return undefined;
-        const e = entry as Record<string, unknown>;
-        if (!isScopeName(e.scope) || !isAlias(e.alias)) return undefined;
-        if (!isCountable(e.settled) || !isCountable(e.unresolved) || !isCountable(e.seenAt)) return undefined;
-        scopes.push({ scope: e.scope, alias: e.alias, settled: e.settled, unresolved: e.unresolved, seenAt: e.seenAt });
-      }
-      const sends: { send: string; status: ReservationStatus; targets: ScopeRef[]; tokens: number; at: number; resolvedAt: number }[] = [];
-      for (const entry of record.sends) {
-        if (typeof entry !== "object" || entry === null) return undefined;
-        const e = entry as Record<string, unknown>;
-        const targets = parseTargets(e.targets);
-        if (!isAlias(e.send) || !isStatus(e.status) || targets === undefined) return undefined;
-        if (!isCountable(e.tokens) || !isCountable(e.at) || !isCountable(e.resolvedAt)) return undefined;
-        sends.push({ send: e.send, status: e.status, targets, tokens: e.tokens, at: e.at, resolvedAt: e.resolvedAt });
-      }
-      return { v: 1, kind: "checkpoint", at, scopes, sends };
-    }
-    default:
-      return undefined;
-  }
-}
-
-/**
- * Append-mostly persistence. `read` returns raw lines so replay can tell a torn TAIL write
- * from corruption earlier in the file; only the former is safe to drop quietly. `append`
- * THROWS when the record did not reach storage -- that signal is what lets admission refuse
- * rather than admit a request a restart would forget. `rewrite` is optional: a store that
- * cannot replace its contents atomically simply never compacts.
- */
-export interface SpendJournal {
-  read(): string[];
-  append(line: string): void;
-  rewrite?(lines: string[]): void;
-}
-
-/**
- * Re-apply owner-only permissions to a file that already exists.
- *
- * `mode` in a write option is honoured only when the file is CREATED, so a journal that was
- * created loose -- by an older build, a restored backup, or a lax umask -- would keep its
- * mode forever. Best-effort by design: a non-owner cannot chmod, and failing every append
- * over it would be worse than the loose mode it is fixing.
- *
- * `force` marks the points where the WINDOWS ACL can actually be wrong: creation, compaction,
- * and each process's replay. Windows chmod cannot drop inherited ACEs, so icacls is the real
- * boundary there, and its memo keys on the file's ctime -- which every append changes. Running
- * it per reservation would therefore spawn a process per send while protecting nothing an
- * append can alter. On POSIX the mode is checked on every write and repaired the moment it
- * drifts, which costs one stat.
- */
-function hardenLedgerFile(path: string, options: { readonly force?: boolean } = {}): void {
-  if (process.platform === "win32") {
-    if (options.force) hardenSecretPath(path, { required: false });
-    return;
-  }
-  try {
-    if ((statSync(path).mode & 0o777) === 0o600) return;
-    chmodSync(path, 0o600);
-  } catch { /* best-effort: a non-owner cannot chmod */ }
-}
-
-/**
- * Fault injection for the journal's own filesystem steps. Internal test contract, not config.
- *
- * The compaction cleanup only runs when a step after the exclusive create fails, and there is no
- * portable way to make a validate, harden or rename fail on demand. Without a seam the cleanup
- * would ship asserted by reading alone, which is how a failure path stays broken.
- */
-export type SpendJournalFaultStep = "stat" | "create" | "write" | "validate" | "harden" | "rename";
-
-let journalFaultForTests: ((step: SpendJournalFaultStep, temp: string) => void) | undefined;
-
-export function setSpendJournalFaultForTests(
-  fault: ((step: SpendJournalFaultStep, temp: string) => void) | undefined,
-): void {
-  journalFaultForTests = fault;
-}
-
-/**
- * Does a directory entry exist here, whatever it points at?
- *
- * `existsSync` follows the link, so a symlink whose target is absent reads as "no file" and an
- * append then creates that target somewhere else entirely. The entry itself is what decides
- * whether the safety check runs.
- */
-function ledgerEntryExists(path: string): boolean {
-  try {
-    journalFaultForTests?.("stat", path);
-    lstatSync(path);
-    return true;
-  } catch (error) {
-    // Only a genuinely absent entry is absent. Treating every failure as "no file" meant a
-    // permission denial or an I/O error skipped assertSafeLedgerFile entirely and let the
-    // append proceed against whatever is actually there, which is the case that check exists
-    // for. An entry we cannot inspect is a refusal, not an empty slot.
-    //
-    // Raised as the module's typed error rather than the raw fs error: the path and errno of a
-    // state file are not something a client should be handed.
-    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT") return false;
-    throw new SpendLedgerOwnerError(
-      "SPEND_LEDGER_OWNER_UNAVAILABLE",
-      "Spend-ledger storage could not be inspected safely.",
-      { cause: error },
-    );
-  }
-}
-
-/** Which ledger file a refusal is about. A role, never a path: the path names the user's home. */
-export type SpendLedgerFileRole = "journal" | "journal-compaction" | "salt";
-
-/** The one condition that refused the file, so a report can say which guard fired. */
-export type SpendLedgerFileRefusal =
-  | "not-regular-file"
-  | "symbolic-link"
-  | "extra-hard-link"
-  | "foreign-owner"
-  | "invalid-salt";
-
-/**
- * A ledger file failed a safety condition.
- *
- * The guard is unchanged; this only says which file role and which condition refused it. Issue
- * #6314 sat for days on "could not be opened safely" because the same sentence covered five
- * conditions and two files, and the one that fired (a second hard link to the journal, most
- * likely held briefly by a cloud-sync daemon) could only be found with an instrumented build.
- * Role and condition are fixed vocabulary, so the message carries no path, salt, alias or
- * request content.
- */
-export class SpendLedgerFileRefusedError extends SpendLedgerOwnerError {
-  constructor(readonly role: SpendLedgerFileRole, readonly refusal: SpendLedgerFileRefusal) {
-    super(
-      "SPEND_LEDGER_OWNER_UNAVAILABLE",
-      `Spend-ledger storage could not be opened safely (${role}: ${refusal}).`
-        + (refusal === "extra-hard-link"
-          ? " Another directory entry links to this file; if the opencodex state directory is inside an iCloud Drive or other synced folder, move it out."
-          : ""),
-    );
-    this.name = "SpendLedgerFileRefusedError";
-  }
-}
-
-function ledgerFileRefusal(path: string): SpendLedgerFileRefusal | undefined {
-  const stat = lstatSync(path);
-  if (stat.isSymbolicLink()) return "symbolic-link";
-  if (!stat.isFile()) return "not-regular-file";
-  if (stat.nlink !== 1) return "extra-hard-link";
-  if (process.platform !== "win32" && stat.uid !== process.getuid!()) return "foreign-owner";
-  return undefined;
-}
-
-function assertSafeLedgerFile(path: string, role: SpendLedgerFileRole): void {
-  const refusal = ledgerFileRefusal(path);
-  if (refusal !== undefined) throw new SpendLedgerFileRefusedError(role, refusal);
-}
-
-/**
- * The production journal. Its location comes from the owned state directory and every touch
- * proves that ownership, so there is no entrypoint here that writes a caller-chosen path.
- */
-export function createOwnedFileSpendJournal(storage: SpendLedgerStorage): SpendJournal {
-  assertStorageOwned(storage);
-  const path = spendLedgerStoragePath(storage);
-  const ensureDir = (): string => {
-    const dir = dirname(path);
-    // The guard runs before any mutation so a rejected write leaves nothing behind.
-    assertNotRealHomeUnderTest(dir);
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    return dir;
-  };
-  return {
-    read(): string[] {
-      assertStorageOwned(storage);
-      if (!ledgerEntryExists(path)) return [];
-      assertSafeLedgerFile(path, "journal");
-      // Replay is once per process and is the moment a journal inherited from an older build
-      // or a restored backup first passes through here.
-      hardenLedgerFile(path, { force: true });
-      return readFileSync(path, "utf8").split("\n").filter((line) => line.length > 0);
-    },
-    append(line: string): void {
-      assertStorageOwned(storage);
-      ensureDir();
-      const created = !ledgerEntryExists(path);
-      if (!created) assertSafeLedgerFile(path, "journal");
-      appendFileSync(path, line + "\n", { encoding: "utf8", mode: 0o600 });
-      assertSafeLedgerFile(path, "journal");
-      hardenLedgerFile(path, { force: created });
-    },
-    rewrite(lines: string[]): void {
-      assertStorageOwned(storage);
-      ensureDir();
-      // Same directory, so the rename is atomic on the same filesystem: a crash mid-compaction
-      // leaves either the old journal or the new one, never a half-written ledger.
-      if (ledgerEntryExists(path)) assertSafeLedgerFile(path, "journal");
-      const temp = `${path}.compact-${process.pid}-${randomBytes(6).toString("hex")}`;
-      // The creation is INSIDE the cleanup, not before it. The name carries random bytes, so a
-      // failure anywhere after the entry exists used to leave a uniquely named file and the next
-      // attempt made another: repeated failures accumulated instead of overwriting one fixed
-      // name. Only an entry this call created is removed, so a name that turned out to belong to
-      // something else is left alone, and the original journal and the primary error survive.
-      let fd: number | undefined;
-      let created = false;
-      let renamed = false;
-      try {
-        // Exclusive create FIRST, so "this entry is ours" is a fact rather than a guess about
-        // which error a combined write threw. EEXIST leaves created false and the name is left
-        // alone; every failure after this point is cleaned because the entry is provably ours,
-        // including a write that stopped partway through.
-        journalFaultForTests?.("create", temp);
-        fd = openSync(temp, "wx", 0o600);
-        created = true;
-        journalFaultForTests?.("write", temp);
-        writeFileSync(fd, lines.map((line) => line + "\n").join(""), { encoding: "utf8" });
-        closeSync(fd);
-        fd = undefined;
-        journalFaultForTests?.("validate", temp);
-        assertSafeLedgerFile(temp, "journal-compaction");
-        journalFaultForTests?.("harden", temp);
-        hardenLedgerFile(temp, { force: true });
-        journalFaultForTests?.("rename", temp);
-        renameSync(temp, path);
-        renamed = true;
-      } finally {
-        if (fd !== undefined) {
-          try { closeSync(fd); } catch { /* the compaction failure is the one to report */ }
-        }
-        if (created && !renamed) {
-          try { unlinkSync(temp); } catch { /* same */ }
-        }
-      }
-      assertSafeLedgerFile(path, "journal");
-      hardenLedgerFile(path, { force: true });
-    },
-  };
-}
-
-/**
- * Load the per-install alias salt, minting it on first use.
- *
- * The salt must be STABLE across restarts or replay cannot match a live request to its own
- * recorded spend, which would hand every scope a fresh allowance -- so it is a file, not a
- * per-process value.
- */
-export function loadOrCreateSpendLedgerSalt(storage: SpendLedgerStorage): string {
-  assertStorageOwned(storage);
-  const path = spendLedgerStoragePath(storage);
-  if (ledgerEntryExists(path)) {
-    assertSafeLedgerFile(path, "salt");
-    hardenLedgerFile(path, { force: true });
-    const existing = readFileSync(path, "utf8").trim();
-    if (/^[0-9a-f]{32,}$/.test(existing)) return existing;
-    throw new SpendLedgerFileRefusedError("salt", "invalid-salt");
-  }
-  const dir = dirname(path);
-  assertStorageOwned(storage);
-  assertNotRealHomeUnderTest(dir);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const salt = randomBytes(32).toString("hex");
-  writeFileSync(path, salt + "\n", { encoding: "utf8", mode: 0o600, flag: "wx" });
-  assertSafeLedgerFile(path, "salt");
-  hardenLedgerFile(path, { force: true });
-  return salt;
 }
 
 export interface ScopeSpendSnapshot {
@@ -628,7 +227,6 @@ export interface SpendSeed { readonly sendId: string }
 export type SpendSeedDecision = { reserved: true; seed: SpendSeed } | { reserved: false; denial: SpendDenial };
 
 export interface SpendReservationLedger {
-  /** Tracker owners isolate cleanup barriers; omitted owners retain the installation barrier. */
   reserveSeed(request: SpendReservationRequest, owner?: object): SpendSeedDecision;
   reserveReportedFromSeed(seed: SpendSeed, request: { sendId: string; inputTokens: number; outputCeilingTokens: number }): boolean;
   forgetResolved(sendIds: readonly string[], owner?: object): boolean;
@@ -640,7 +238,6 @@ export interface SpendReservationLedger {
   reserve(request: SpendReservationRequest): SpendReservationDecision;
   /** Pre-dispatch guard, including transports which report their sends after dispatch. */
   checkPoolContinuity(): SpendDenial | undefined;
-  /** Whether any positive pool balance is still unbound and therefore charged to each candidate pool. */
   hasUnboundPositivePoolHistory(): boolean;
   /**
    * The send left for upstream. Until this is called the reservation may be abandoned for
@@ -655,11 +252,6 @@ export interface SpendReservationLedger {
    * dispatched: from there only settle or markLost is honest.
    */
   abandon(sendId: string): boolean;
-  /**
-   * Settle with real usage. Returns false when the send is unknown or already resolved --
-   * double settlement is as wrong as none, so a repeat call changes nothing.
-   * Seeded terminal debt applies immediately; failed writes queue before durable forgetting.
-   */
   settle(sendId: string, usage: SpendUsage): boolean;
   /**
    * Usage never arrived. The reservation moves to unresolved spend -- it may have been
@@ -674,21 +266,9 @@ export interface SpendReservationLedger {
    * automatically on every reservation, so nothing depends on a caller remembering this.
    */
   prune(now?: number): void;
-  /** Whether this send id is already known, and therefore refused. */
   knows(sendId: string): boolean;
-  /**
-   * Replace the live policy.
-   *
-   * Every figure already accounted survives: raising, lowering or clearing a ceiling changes
-   * what is REFUSED from here on and never what was spent. Rebuilding the ledger instead
-   * would replay the journal into a second set of maps while the first still holds this
-   * process's open reservations, and the two would then disagree about what is in flight.
-   */
+  /** Replace the live policy. */
   reconfigure(next: SpendReservationPolicy): void;
-  /**
-   * The policy in force. A live read, not a copy: a caller that formats a refusal has to name
-   * the ceiling this ledger would enforce on the NEXT request, not the one it was built with.
-   */
   readonly policy: SpendReservationPolicy;
   /** Journal writes that failed; a nonzero count means durability is degraded. */
   readonly persistFailures: number;
@@ -710,17 +290,7 @@ export function createSpendReservationLedger(options: {
   readonly journal?: SpendJournal;
   readonly policy?: SpendReservationPolicy;
   readonly now?: () => number;
-  /**
-   * Per-install alias salt. Production passes the file-backed value from
-   * `loadOrCreateSpendLedgerSalt`; an empty default is for in-memory journals, which have
-   * no file anyone could correlate.
-   */
   readonly salt?: string;
-  /**
-   * Shared production ledgers prove their exact ownership before reading or changing
-   * accounting. Identity, not just the directory name: a handle kept across a release and a
-   * reacquire describes a journal another writer may have changed in between.
-   */
   readonly assertOwnedAccounting?: () => void;
 } = {}): SpendReservationLedger {
   // Mutable because the ceilings are operator configuration, and configuration is reloadable.
@@ -831,10 +401,6 @@ export function createSpendReservationLedger(options: {
     return refs;
   };
 
-  /**
-   * Returns whether the record reached storage. With no journal there is nothing to fail,
-   * and the caller's durability question is vacuously satisfied.
-   */
   const append = (record: JournalRecord): boolean => {
     if (!journal) return true;
     try {
@@ -966,6 +532,7 @@ export function createSpendReservationLedger(options: {
       const line = lines[index] as string;
       const record = parseSpendJournalRecord(line);
       if (!record) {
+        if (isIgnorableSpendJournalRecord(line)) continue;
         // A malformed final JSON line can be an incomplete tail write. Rejected records
         // elsewhere cannot be skipped: later complete writes may have authorized spend.
         // Only malformed JSON can be a torn tail. A complete unknown/invalid final
@@ -986,18 +553,9 @@ export function createSpendReservationLedger(options: {
         case "checkpoint": applyCheckpoint(record); break;
       }
     }
-    // A reservation that survived replay has no owner left. The process that made it is gone,
-    // so nothing in this one can ever settle it, and leaving it live means the send stays
-    // pending forever against a scope that can never resolve it. Deleting the entry is not the
-    // alternative either: that would hand the same send id a second reservation.
-    //
-    // Both live states resolve to UNRESOLVED, including an undispatched one. The tempting
-    // distinction -- open never reached the wire, so give its tokens back -- assumes the
-    // journal is complete up to the crash, and the torn-tail handling above says it is not: a
-    // send can dispatch and die before its dispatch record lands. Abandoning that reservation
-    // returns tokens for a send that may have been billed, and worse, it RESETS a ceiling that
-    // had already fired. An exhausted scope staying exhausted across a restart is the whole
-    // reason this store is on disk.
+    // A reservation that survived replay has no owner left. The process that made it is gone, so
+    // nothing in this one can ever settle it, and leaving it live means the send stays pending
+    // forever against a scope that can never resolve it.
     const reconciledAt = now();
     const enforcedReplay = spendCeilingsConfigured(policy);
     for (const [send, reservation] of reservations) {
@@ -1012,17 +570,8 @@ export function createSpendReservationLedger(options: {
     }
   }
 
-  /**
-   * Bounded cleanup. It runs before every admission, so nothing depends on a caller
-   * remembering `prune()` -- the first draft exported one and no production path called it.
-   * Every removal writes a tombstone: without one, replay rebuilds precisely what cleanup
-   * removed and the file keeps growing while the maps look bounded.
-   *
-   * `force` is the at-capacity pass. It ignores the retention window but never the safety
-   * rule: an ACTIVE or EXHAUSTED scope is not a candidate at any pressure, because dropping
-   * one hands it a fresh allowance under the same id. When that leaves nothing to remove,
-   * the caller refuses admission rather than making room by forgetting a spent scope.
-   */
+  // When that leaves nothing to remove, the caller refuses admission rather than making room by
+  // forgetting a spent scope.
   const evictScopes = (at: number, force: boolean): number => {
     const cutoff = at - policy.retentionMs;
     const activeKeys = new Set<string>();
@@ -1125,11 +674,6 @@ export function createSpendReservationLedger(options: {
     return removed;
   };
 
-  /**
-   * Replace the journal with a single checkpoint once it has grown past its record budget.
-   * Bounded maps are not enough on their own: the file behind them is what replay reads, and
-   * an uncompacted file grows forever on unique root and send ids.
-   */
   const checkpointRecord = (at: number): Extract<JournalRecord, { kind: "checkpoint" }> => ({
       v: 1,
       kind: "checkpoint",
@@ -1156,7 +700,6 @@ export function createSpendReservationLedger(options: {
 
   const compact = (at: number): void => {
     const rewrite = journal?.rewrite;
-    // Restore shipped compaction semantics; corruption refusal persists until clean replay.
     if (!journal || !rewrite || pendingRecords.length > 0 || recordsOnDisk < compactAfterRecords()) return;
     try {
       rewrite.call(journal, [JSON.stringify(checkpointRecord(at))]);
@@ -1456,8 +999,6 @@ export function createSpendReservationLedger(options: {
     },
 
     snapshot(scope: SpendScope, scopeId: string): ScopeSpendSnapshot | undefined {
-      // Reading accounting from a handle whose ownership has ended is as wrong as writing it:
-      // the figures describe a journal this process no longer owns.
       assertOwnedAccounting?.();
       const alias = scope === "pool" ? poolAliasFor(scopeId) : aliasFor(scope, scopeId);
       const state = stateFor(scope, alias);
@@ -1523,7 +1064,6 @@ let sharedLedger: SpendReservationLedger | undefined;
  */
 let sharedPolicy: SpendReservationPolicy = DEFAULT_SPEND_RESERVATION_POLICY;
 
-/** Whether any scope carries a ceiling -- that is, whether anything at all can be refused. */
 export function spendCeilingsConfigured(policy: SpendReservationPolicy = sharedPolicy): boolean {
   return policy.root.maxTokens !== undefined
     || policy.identity.maxTokens !== undefined
@@ -1540,15 +1080,7 @@ const spendScopeLimitFromConfig = (scope: OcxSpendScopeConfig | undefined): Spen
     ? { maxTokens: Math.trunc(scope.maxTokens) }
     : {};
 
-/**
- * The ledger policy an operator's `spend` section asks for.
- *
- * An absent section, an empty one, and one whose every ceiling is absent all produce the
- * unconfigured default: observe-only accounting that refuses nothing. That equivalence is the
- * load-bearing part. This ledger is on and journaling by default, so shipping a default
- * ceiling would start refusing real traffic on the first upgrade that ran this code, against
- * a number nobody chose. There is deliberately no default figure here at all.
- */
+/** The ledger policy an operator's `spend` section asks for. */
 export function spendPolicyFromConfig(spend: OcxSpendConfig | undefined, poolAliases?: unknown, canonicalProviderIds?: readonly string[]): SpendReservationPolicy {
   const retentionDays = spend?.retentionDays;
   return {
@@ -1563,14 +1095,7 @@ export function spendPolicyFromConfig(spend: OcxSpendConfig | undefined, poolAli
   };
 }
 
-/**
- * Apply an operator policy to the process-wide ledger.
- *
- * Startup calls this with the loaded config, and a reload may call it again: the ledger keeps
- * every figure it has already accounted, so changing a ceiling changes what is refused from
- * here on and never what was spent. It does not CREATE the ledger -- an install that
- * configures no ceiling must not open a journal merely because the server started.
- */
+/** Apply an operator policy to the process-wide ledger. */
 export function configureSharedSpendLedger(policy: SpendReservationPolicy): void {
   // Recording a policy value touches no journal, so it needs no ownership. Changing a ledger
   // that already exists does, because that ledger is a live view of an owned directory.
@@ -1637,13 +1162,6 @@ export function spendLedgerDiagnosticsSnapshot(): {
   };
 }
 
-/**
- * Test seam for discarding the singleton outright.
- *
- * Production discards it too, but only with the ownership it belongs to, which is what
- * `onSpendLedgerOwnerReleased` does. Neither path resets a spent budget: the journal is the
- * durable record and the next construction replays it.
- */
 export function resetSharedSpendLedgerForTest(): void {
   sharedLedger = undefined;
   sharedPolicy = DEFAULT_SPEND_RESERVATION_POLICY;

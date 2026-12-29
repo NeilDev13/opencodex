@@ -3,13 +3,6 @@ import { IntegrationApiError, type IntegrationRefusalEnvelope } from "./integrat
 import { NativeApiError, type NativeRefusalEnvelope } from "./native-api";
 import type { AsideProfileOutcome } from "./aside-profile-contract";
 
-/**
- * Envelopes the server sends that are NOT writer refusals.
- *
- * `integration_mutation_busy` is the common one: it carries no `reason`, so it
- * never becomes a refusal, and without this map the user saw the server's raw
- * English `error` string in every locale.
- */
 const CODE_KEYS: Record<string, TKey> = {
   integration_mutation_busy: "integrations.error.busy",
   integration_journal_newest_protected: "integrations.rollback.deleteNewest",
@@ -18,16 +11,7 @@ const CODE_KEYS: Record<string, TKey> = {
   invalid_aside_profile_response: "integrations.aside.loadError",
 };
 
-/**
- * One place that turns a refusal into the sentence a user can act on.
- *
- * Every surface used to format its own, and each one dropped a different
- * field: the bulk flow lost `snapshotPath`, and nothing anywhere disclosed
- * `residual`. `residual` is the most important of the three — it means
- * compensation itself failed, so the file may be sitting in an intermediate
- * state and the user is the only one who can finish the recovery.
- */
-export function refusalOf(error: unknown): IntegrationRefusalEnvelope | null {
+function refusalOf(error: unknown): IntegrationRefusalEnvelope | null {
   return error instanceof IntegrationApiError ? error.refusal : null;
 }
 
@@ -43,20 +27,19 @@ function reasonKey(reason: string | undefined): TKey {
   return "integrations.error.generic";
 }
 
-/**
- * Reasons whose localized copy REPLACES the server's message rather than
- * accompanying it.
- *
- * The writer always sends a non-empty English `message`, so anything that
- * merely falls back to a dictionary key never evaluates it. For most refusals
- * that is right — the message names the user's own file and we cannot say it
- * better. `non_loopback` is the exception: it is a fixed policy explanation
- * with no per-file detail, so a Korean or Japanese user was reading English
- * prose written for a server log.
- */
+/** Shared by previews and write-time refusals, which may arrive after a valid preview. */
+export function copilotRefusalKey(reason: string | undefined): TKey | undefined {
+  switch (reason) {
+    case "copilot_linked_sessions": return "integrations.plan.refusal.copilotLinkedSessions";
+    case "copilot_active_models": return "integrations.plan.refusal.copilotActiveModels";
+    case "copilot_unsafe_settings": return "integrations.plan.refusal.copilotUnsafeSettings";
+    default: return undefined;
+  }
+}
+
 const LOCALIZED_REASONS: ReadonlySet<string> = new Set(["non_loopback"]);
 
-export type Translate = (key: TKey, vars?: Record<string, string>) => string;
+type Translate = (key: TKey, vars?: Record<string, string>) => string;
 
 function describeNativeRefusal(
   t: Translate,
@@ -73,6 +56,7 @@ function describeNativeRefusal(
   }
   if (refusal.reason === "not_installed") return t("integrations.native.error.notInstalled");
   if (refusal.reason === "config_busy") return t("integrations.native.error.configBusy");
+  if (refusal.reason === "metadata_unreadable" && refusal.clientId === "claude") return t("integrations.native.error.claudeUnsafeMetadata");
   if (refusal.reason === "metadata_unreadable") return t("integrations.native.error.desktopUnsafeMetadata", { path: configPath ?? "" });
   if (refusal.reason === "cleanup_incomplete") {
     return t("integrations.native.error.desktopCleanupIncomplete", { paths: (refusal.residualPaths ?? []).join(", ") });
@@ -116,9 +100,11 @@ export function describeAsideProfileOutcome(t: Translate, row: AsideProfileOutco
 export function describeIntegrationRefusalParts(t: Translate, refusal: {
   reason?: string; message?: string; clientId: string; snapshotPath?: string; residual?: boolean;
 }): string {
-  const message = LOCALIZED_REASONS.has(refusal.reason ?? "")
-    ? t(reasonKey(refusal.reason), { client: refusal.clientId })
-    : refusal.message || t(reasonKey(refusal.reason));
+  const copilotKey = copilotRefusalKey(refusal.reason);
+  const message = copilotKey ? t(copilotKey)
+    : LOCALIZED_REASONS.has(refusal.reason ?? "")
+      ? t(reasonKey(refusal.reason), { client: refusal.clientId })
+      : refusal.message || t(reasonKey(refusal.reason));
   if (refusal.snapshotPath) {
     // A dead end the user cannot finish by hand is worse than no rollback at
     // all, so the path rides along whenever the server sent one.

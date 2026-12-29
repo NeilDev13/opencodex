@@ -106,7 +106,7 @@ test("account refresh strips terminal controls from custom window labels", async
   expect(await cmdAccount(["refresh", "openrouter"], depsFor({ reports: [report] }))).toBe(0);
   const output = logs.join("\n");
   expect(output).toContain("window");
-  expect(output).toContain("12%");
+  expect(output).toContain("88% left");
   expect(output).not.toContain(escape);
 });
 
@@ -153,8 +153,8 @@ test("nonempty older-server replies are unverified and fail explicit and fan-out
   for (const target of [["openrouter"], []]) {
     logs.length = 0; errors.length = 0;
     expect(await cmdAccount(["list", ...target, "--quota", "--json"], depsFor(body([{ id: "old" }])))).toBe(1);
-    expect(logs).toEqual([]);
-    expect(errors.join("\n")).toContain("unverified");
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, status: null, error: expect.stringContaining("unverified") });
+    expect(errors).toEqual([]);
   }
 });
 
@@ -175,8 +175,8 @@ test("malformed consumed envelopes and quota fields fail without printing arbitr
   for (const reply of malformed) for (const target of [["openrouter"], []]) {
     logs.length = 0; errors.length = 0;
     expect(await cmdAccount(["list", ...target, "--quota", "--json"], depsFor(reply))).toBe(1);
-    expect(logs).toEqual([]);
-    expect(errors.join("\n")).toContain("Malformed");
+    expect(JSON.parse(logs[0]!)).toMatchObject({ ok: false, status: null, error: expect.stringContaining("Malformed") });
+    expect(logs.join("")).not.toContain("PRIVATE-CANARY");
     expect(errors.join("\n")).not.toContain("PRIVATE-CANARY");
   }
   for (const value of [NaN, Infinity, -Infinity]) {
@@ -193,9 +193,11 @@ test("human quota distinguishes unsupported, unmeasured, unavailable, passive an
     row({ quotaMode: "passive" }), row({ quotaMode: "passive", quota: { updatedAt: 0, weeklyPercent: 0 } }),
     row({ quota: { updatedAt: 0, monthlyPercent: 0, kiroCreditsUsed: 0, kiroCreditsLimit: 100,
       customWindows: [{ label: "budget\nline", percent: 0 }], creditsUsd: { used: 0, limit: 10, remaining: 10, percent: 0 } } }),
+    row({ quota: { updatedAt: 0, creditsUsd: { used: 0, limit: 0, remaining: 0, percent: 0, unlimited: true } } }),
   ]), "openrouter").rows;
   const text = formatAccountTable(rows, true);
-  for (const expected of ["unsupported", "probe: not measured", "probe: unavailable (timeout)", "passive: not measured", "passive: wk 0%", "mo 0%", "USD 0/10 used; 10 remaining (0%)", "credits 0/100"]) expect(text).toContain(expected);
+  for (const expected of ["unsupported", "probe: not measured", "probe: unavailable (timeout)", "passive: not measured", "passive: wk 100% left", "mo 100% left", "USD 10/10 left (100% left)", "USD unlimited", "credits 100/100 left"]) expect(text).toContain(expected);
+  expect(text).not.toContain("0/unlimited");
   expect(text.split("\n")).toHaveLength(rows.length + 1);
   expect(formatAccountTable(rows)).not.toContain("QUOTA");
 });
@@ -230,13 +232,18 @@ test("actual handler and synthetic probe preserve opt-in cache/refresh and curre
     for (const expected of [2, 2, 4]) {
       expect(await cmdAccount(["list", "openrouter", "--quota", ...(expected === 4 ? ["--refresh"] : []), "--json"], deps)).toBe(0);
       expect(probes).toBe(expected);
-      const accounts = JSON.parse(logs.pop()!).accounts;
+      const result = JSON.parse(logs.pop()!);
+      expect(result.pools).toEqual([{ provider: "openrouter", kind: "api-key", circuitState: "closed",
+        accountCircuitStates: { first: "closed", second: "closed" } }]);
+      const accounts = result.accounts;
       expect(accounts.map((r: { quota: { weeklyPercent: number } }) => r.quota.weeklyPercent)).toEqual([0, 60]);
     }
     expect(JSON.stringify(fixture)).toBe(original);
     race = "remove";
     expect(await cmdAccount(["list", "openrouter", "--quota", "--refresh", "--json"], deps)).toBe(0);
-    expect(JSON.parse(logs.pop()!).accounts.map((r: { id: string }) => r.id)).toEqual(["first"]);
+    const remaining = JSON.parse(logs.pop()!);
+    expect(remaining.accounts.map((r: { id: string }) => r.id)).toEqual(["first"]);
+    expect(remaining.pools[0].accountCircuitStates).toEqual({ first: "closed" });
     race = "replace";
     expect(await cmdAccount(["list", "openrouter", "--quota", "--refresh", "--json"], deps)).toBe(0);
     const output = logs.pop()!;
@@ -328,7 +335,7 @@ test("#8397 probe rows report when the balance was read, and read_failed when th
     expect(failed.quotaReadAt).toBeGreaterThanOrEqual(before);
     expect(await cmdAccount(["list", "openrouter", "--quota"], deps)).toBe(0);
     const text = logs.join("\n");
-    expect(text).toContain("probe: mo 0%; read just now");
+    expect(text).toContain("probe: mo 100% left; read just now");
     expect(text).toContain("probe: unavailable; balance UNKNOWN (read failed); read just now");
   } finally { quotaSpy.mockRestore(); }
 });
@@ -349,14 +356,13 @@ test("#8397 human text gives the reason and the age of the last read; unknown re
   expect(rows[4]!.quotaUnknownReason).toBeUndefined();
   const lines = formatAccountTable(rows, true).split("\n");
   expect(lines[1]).toContain("unsupported: balance UNKNOWN (no balance source)");
-  expect(lines[2]).toContain("probe: mo 12%; read 3 min ago");
+  expect(lines[2]).toContain("probe: mo 88% left; read 3 min ago");
   expect(lines[3]).toContain("probe: unavailable (timeout); balance UNKNOWN (read failed); read 2 h ago");
   expect(lines[4]).toContain("passive: balance UNKNOWN (not observed yet)");
   expect(lines[5]).toContain("unsupported: balance UNKNOWN (no balance source)");
   expect(lines[6]).toContain("probe: unavailable; balance UNKNOWN (not read)");
   expect(lines[7]).toContain("probe: balance UNKNOWN (provider reported none); read 1 min ago");
   for (const line of [lines[1], lines[3], lines[4], lines[5], lines[6], lines[7]]) expect(line).not.toMatch(/\b0%|USD 0/);
-  // Display-only: a malformed read time is dropped, not fatal to the listing.
   expect(Object.hasOwn(projectApiKeyQuotaRows(body([row({ quotaReadAt: "yesterday" })]), "openrouter").rows[0]!, "quotaReadAt")).toBe(false);
 });
 

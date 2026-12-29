@@ -1,6 +1,10 @@
 import { assistantReplayContent } from "../../responses/assistant-replay";
 import { isTruncatedStopReason } from "../../responses/truncated-stop-reason";
 import { sumCreditReadings } from "../../usage/credit-billing";
+import { releaseTranslatedEvent, retainTranslatedEventBatch, type TranslatorBudget } from "../../lib/translator-budget";
+import type { InboundWire } from "../../providers/registry";
+import { namespacedToolName } from "../../types";
+import { sumProviderCosts, withIncompleteCharges } from "../../usage/provider-cost";
 import type {
   AdapterEvent,
   OcxAssistantMessage,
@@ -22,6 +26,64 @@ const MAX_RETAINED_CONTENT_CHARS = 64 * 1_024;
 export const TERMINAL_GUARD_NUDGE =
   "你刚才只描述了计划，没有执行任何工具。不要再次解释计划，现在立即调用必要工具执行用户任务。" +
   "只有工具返回后才总结；如果确实无法执行，请明确说明阻塞原因。";
+
+// The usual plan nudge would wrongly ask for work the browser already did.
+const BROWSER_ANSWER_NUDGE =
+  "The browser completion marker was delivered as commentary. Continue from the results already obtained. " +
+  "If finished or blocked, give the user your answer now. Do not repeat the marker or redo completed work.";
+const BROWSER_COMPLETION = /^\s*::browser-complete\{title="(?:[^"\\\r\n]|\\["\\])+"\}/;
+
+function hasCurrentBrowserResult(parsed: OcxParsedRequest): boolean {
+  for (let i = parsed.context.messages.length - 1; i >= 0; i--) {
+    const message = parsed.context.messages[i];
+    if (message.role === "user") break;
+    if (message.role === "toolResult"
+      && namespacedToolName(message.toolNamespace, message.toolName) === "mcp__cua_repl__js") return true;
+  }
+  return false;
+}
+
+/** Codex consumes this directive as a standalone commentary item. The Responses
+ * bridges infer that phase at assistant_boundary, so even fragmented prefixes can
+ * stream immediately. A provider can put the answer in the very same delta. */
+class BrowserCompletion {
+  private prefix: string | undefined = "";
+  matched = false;
+  hasAnswer = false;
+
+  *forward(event: Extract<AdapterEvent, { type: "text_delta" }>, budget?: TranslatorBudget): Generator<AdapterEvent> {
+    if (event.anthropicThinkingSignature) { yield event; return; }
+    let cut = 0;
+    if (this.prefix !== undefined) {
+      const prev = this.prefix.length;
+      this.prefix += event.text.slice(0, MAX_ANNOUNCEMENT_CHARS - prev);
+      const marker = BROWSER_COMPLETION.exec(this.prefix);
+      if (!marker) {
+        this.hasAnswer ||= /\S/.test(event.text);
+        if (this.prefix.length === MAX_ANNOUNCEMENT_CHARS || /^\s*[^:\s]/.test(this.prefix)) this.prefix = undefined;
+        yield event;
+        return;
+      }
+      this.matched = true;
+      cut = marker[0].length - prev;
+      this.prefix = undefined;
+    } else if (!this.matched || this.hasAnswer) {
+      this.hasAnswer ||= /\S/.test(event.text);
+      yield event;
+      return;
+    }
+    const answer = event.text.slice(cut).trimStart();
+    this.hasAnswer = answer.length > 0;
+    const output: AdapterEvent[] = [];
+    if (cut) output.push({ type: "text_delta", text: event.text.slice(0, cut) }, { type: "assistant_boundary" });
+    if (answer) output.push({ type: "text_delta", text: answer });
+    if (budget) {
+      releaseTranslatedEvent(event, budget);
+      retainTranslatedEventBatch(output, budget);
+    }
+    yield* output;
+  }
+}
 
 export type TerminalGuardDecision = "pass" | "continue" | "ambiguous";
 
@@ -84,11 +146,6 @@ function recentTurnHasToolActivity(parsed: OcxParsedRequest): boolean {
   return false;
 }
 
-/**
- * Reports whether the current turn already executed tools: a tool call or tool result after the
- * latest user message. A text-only plan announcement after the last tool activity means the turn
- * stalled there, so it does not count, matching `recentTurnHasToolActivity`.
- */
 function toolActivitySinceLatestUser(parsed: OcxParsedRequest): boolean {
   for (let i = parsed.context.messages.length - 1; i >= 0; i -= 1) {
     const message = parsed.context.messages[i];
@@ -158,15 +215,12 @@ function assistantMessageFromEvents(events: readonly AdapterEvent[], timestamp: 
   return { role: "assistant", content, timestamp };
 }
 
-export function buildContinuationRequest(parsed: OcxParsedRequest, events: readonly AdapterEvent[]): OcxParsedRequest {
+export function buildContinuationRequest(parsed: OcxParsedRequest, events: readonly AdapterEvent[], nudge = TERMINAL_GUARD_NUDGE): OcxParsedRequest {
   const messages = [...parsed.context.messages];
-  // One clock read for the whole rebuild. Two Date.now() calls could straddle a millisecond
-  // boundary, which made the retained-heartbeat contract test fail intermittently in CI on a
-  // 1ms skew between the assistant message and the nudge that follows it.
   const timestamp = Date.now();
   const assistant = assistantMessageFromEvents(events, timestamp);
   if (assistant) messages.push(assistant);
-  messages.push({ role: "developer", content: TERMINAL_GUARD_NUDGE, timestamp });
+  messages.push({ role: "developer", content: nudge, timestamp });
   return { ...parsed, context: { ...parsed.context, messages } };
 }
 
@@ -174,16 +228,12 @@ export interface GuardedEventStreamOptions {
   parsed: OcxParsedRequest;
   firstEvents: AsyncIterable<AdapterEvent>;
   continuation: (parsed: OcxParsedRequest) => AsyncIterable<AdapterEvent> | Promise<AsyncIterable<AdapterEvent>>;
+  continuationSends?: () => number;
   adapterName?: string;
+  inboundWire?: InboundWire;
+  /** Buffered translations own event leases even when one text block becomes two. */
+  bufferedBudget?: TranslatorBudget;
   maxAutoContinuations?: number;
-  /**
-   * Receives the usage of the legs the guard re-asked, so the caller can meter them. When it is
-   * set, a successful terminal carries only the final leg's usage: clients size their context
-   * window from it, and every leg re-sends the whole conversation, so a sum reads as a context
-   * about twice its real size (#8877). A truncated `done` (rendered incomplete), an
-   * `incomplete` or `error` terminal, and a final leg without usage carry the sum of every leg
-   * and hand nothing to this callback. Without it, the terminal always carries the sum.
-   */
   onHiddenUsage?: (usage: OcxUsage) => void;
 }
 
@@ -197,12 +247,10 @@ export function isTerminalGuardPassthroughOnly(event: AdapterEvent): boolean {
   return event.type === "heartbeat" || event.type === "tool_call_delta";
 }
 
-/** Merge two reported usages (canonical Responses convention). Shared with the advisor guard. */
 export function mergeUsage(first: OcxUsage | undefined, second: OcxUsage | undefined, firstIsAttempt = false): OcxUsage | undefined {
   if (!first || !second) {
     const usage = first ?? second;
-    const providerCredits = firstIsAttempt ? sumCreditReadings([first?.providerCredits, second?.providerCredits]) : usage?.providerCredits;
-    return usage && { ...usage, ...(providerCredits !== undefined ? { providerCredits } : {}) };
+    return firstIsAttempt ? withIncompleteCharges(usage) : usage;
   }
   const sumOptional = (key: keyof OcxUsage): number | undefined => {
     const left = first[key];
@@ -217,6 +265,7 @@ export function mergeUsage(first: OcxUsage | undefined, second: OcxUsage | undef
   const cacheCreation1hInputTokens = sumOptional("cacheCreation1hInputTokens");
   const reasoningOutputTokens = sumOptional("reasoningOutputTokens");
   const providerCredits = sumCreditReadings([first.providerCredits, second.providerCredits]);
+  const providerCost = sumProviderCosts([first.providerCost, second.providerCost]);
   const inputTokens = first.inputTokens + second.inputTokens;
   const outputTokens = first.outputTokens + second.outputTokens;
   return {
@@ -229,30 +278,28 @@ export function mergeUsage(first: OcxUsage | undefined, second: OcxUsage | undef
     ...(cacheCreation1hInputTokens !== undefined ? { cacheCreation1hInputTokens } : {}),
     ...(reasoningOutputTokens !== undefined ? { reasoningOutputTokens } : {}),
     ...(providerCredits !== undefined ? { providerCredits } : {}),
+    ...(providerCost ? { providerCost } : {}),
     ...(first.estimated || second.estimated ? { estimated: true } : {}),
   };
 }
 
-/**
- * Forward adapter events and re-ask only short, suspicious no-tool completions.
- * Retention is bounded per turn; tools or overflow disable analysis without truncating output.
- * Reported usage from completed legs survives a continuation-factory failure. Unreported
- * usage stays absent, and source-iteration failures propagate to the caller's transport handler.
- *
- * @param options Initial stream, parsed history, and continuation callback. The caller owns
- * provider opt-in; the continuation limit defaults to one and is clamped to at most two.
- * @yields Unchanged content events, internal assistant boundaries, and terminal events with
- * accumulated reported usage when available (only the final leg's on a successful terminal when
- * `onHiddenUsage` takes the earlier legs). Returning the iterator closes its active source.
- */
+// Forward adapter events and re-ask only short, suspicious no-tool completions. Retention is bounded
+// per turn; tools or overflow disable analysis without truncating output.
 export async function* guardTerminalEventStream(options: GuardedEventStreamOptions): AsyncGenerator<AdapterEvent> {
   const maxContinuations = Math.max(0, Math.min(2, Math.floor(options.maxAutoContinuations ?? 1)));
   let parsed = options.parsed;
   let continuations = 0;
+  let sendsBeforeLeg = 0;
   let accumulatedUsage: OcxUsage | undefined;
   let source: AsyncIterable<AdapterEvent> = options.firstEvents;
+  const browserTurn = options.adapterName === "anthropic" && (options.inboundWire ?? "responses") === "responses"
+    && maxContinuations > 0 && hasCurrentBrowserResult(parsed);
+  let awaitingBrowserAnswer = false;
+  const continuationSent = (): boolean => continuations > 0
+    && (options.continuationSends === undefined || options.continuationSends() > sendsBeforeLeg);
 
   while (true) {
+    let browser = browserTurn ? new BrowserCompletion() : undefined;
     const seen: AdapterEvent[] = [];
     let retainedContentChars = 0;
     let retainedText = "";
@@ -269,17 +316,28 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
       }
       if (event.type === "done") {
         terminalSeen = true;
-        const analysis = analysisEnabled
+        const recoverBrowser: boolean = browser !== undefined && event.stopReason === "end_turn"
+          && (browser.matched || awaitingBrowserAnswer) && !browser.hasAnswer;
+        // Never re-ask twice or rebuild from partial history after a retention overflow.
+        if (recoverBrowser && (awaitingBrowserAnswer || !analysisEnabled)) {
+          yield { type: "error", status: 502, code: "terminal_continuation_failed",
+            message: "Provider ended the browser turn without an answer", errorType: "server_error",
+            usage: mergeUsage(accumulatedUsage, event.usage, continuationSent()) };
+          return;
+        }
+        const analysis = analysisEnabled && !browser?.matched && !awaitingBrowserAnswer
           ? analyzeTerminalTurn(parsed, seen)
           : { decision: "pass" as const };
         const normalStop = event.stopReason !== "max_tokens" && event.stopReason !== "content_filter";
-        if (normalStop && analysis.decision === "continue" && continuations < maxContinuations) {
-          accumulatedUsage = mergeUsage(accumulatedUsage, event.usage, continuations > 0);
+        if (normalStop && (recoverBrowser || analysis.decision === "continue") && continuations < maxContinuations) {
+          accumulatedUsage = mergeUsage(accumulatedUsage, event.usage, continuationSent());
           continuations += 1;
-          parsed = buildContinuationRequest(parsed, seen);
+          awaitingBrowserAnswer = recoverBrowser;
+          parsed = buildContinuationRequest(parsed, seen, recoverBrowser ? BROWSER_ANSWER_NUDGE : TERMINAL_GUARD_NUDGE);
           seen.length = 0;
           retainedText = "";
-          yield { type: "assistant_boundary" };
+          if (!recoverBrowser) yield { type: "assistant_boundary" };
+          sendsBeforeLeg = options.continuationSends?.() ?? 0;
           try {
             source = await options.continuation(parsed);
           } catch (error) {
@@ -295,7 +353,7 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
         if (normalStop && analysis.decision === "continue" && options.adapterName === "openai-chat") {
           yield { type: "error", status: 502, code: "terminal_continuation_failed",
             message: "Provider announced work again without calling a tool", errorType: "server_error",
-            usage: mergeUsage(accumulatedUsage, event.usage, continuations > 0) };
+            usage: mergeUsage(accumulatedUsage, event.usage, continuationSent()) };
           return;
         }
         if (options.onHiddenUsage && accumulatedUsage && event.usage && !isTruncatedStopReason(event.stopReason)) {
@@ -303,16 +361,17 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
           yield event;
           return;
         }
-        const usage = mergeUsage(accumulatedUsage, event.usage, continuations > 0);
+        const usage = mergeUsage(accumulatedUsage, event.usage, continuationSent());
         yield usage ? { ...event, usage } : event;
         return;
       }
       if (event.type === "incomplete" || event.type === "error") {
         terminalSeen = true;
-        const usage = mergeUsage(accumulatedUsage, event.usage, continuations > 0);
+        const usage = mergeUsage(accumulatedUsage, event.usage, continuationSent());
         yield usage ? { ...event, usage } : event;
         return;
       }
+      if (event.type === "tool_call_start" || event.type === "web_search_call_begin") browser = undefined;
       if (analysisEnabled) {
         if (event.type === "tool_call_start") {
           // A real tool call permanently rules out a no-tool continuation for this turn.
@@ -330,14 +389,16 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
               : event.type === "thinking_signature"
                 ? event.signature
                 : event.data;
+          const retainedLength = content.length + (event.type === "text_delta" && browser
+            ? event.anthropicThinkingSignature?.length ?? 0 : 0);
           if (
             seen.length >= MAX_RETAINED_EVENTS
-            || content.length > MAX_RETAINED_CONTENT_CHARS - retainedContentChars
+            || retainedLength > MAX_RETAINED_CONTENT_CHARS - retainedContentChars
           ) {
             analysisEnabled = false;
           } else {
-            retainedContentChars += content.length;
-            if (event.type === "text_delta") retainedText += content;
+            retainedContentChars += retainedLength;
+            if (event.type === "text_delta" && !(browser && event.anthropicThinkingSignature)) retainedText += content;
             // Match analyzeTerminalTurn's trimmed-text semantics, including split padding.
             if (retainedText.trim().length > MAX_ANNOUNCEMENT_CHARS) {
               analysisEnabled = false;
@@ -352,7 +413,8 @@ export async function* guardTerminalEventStream(options: GuardedEventStreamOptio
           retainedText = "";
         }
       }
-      yield event;
+      if (browser && event.type === "text_delta") yield* browser.forward(event, options.bufferedBudget);
+      else yield event;
     }
     if (!terminalSeen) return;
   }

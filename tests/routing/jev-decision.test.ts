@@ -29,6 +29,54 @@ const candidates: JevCandidate[] = [
 ];
 
 describe("JEV bounded decision state", () => {
+  const header = "Message Type: NEW_TASK\nTask name: /root/worker\nSender: /root\nPayload:\n";
+  const parent = { role: "user", content: "Parent request" };
+  const task = { type: "agent_message", content: header + "Run the checks." };
+
+  test("samples the latest delegated assignment before clipping and ignores replies", () => {
+    const assignment = "a ".repeat(200) + "<environment_context>private</environment_context>" + " b".repeat(200);
+    const input = [
+      parent, task,
+      { type: "agent_message", content: [
+        { type: "input_text", text: header.replace("NEW_TASK", "FOLLOWUP_TASK") },
+        { type: "input_text", text: assignment },
+      ] },
+      { type: "configuration_update" },
+    ];
+    expect(buildJevState({ input })).toEqual(buildJevState({ input: assignment }));
+    const assistant = { role: "assistant", content: "The first check failed." };
+    expect(buildJevState({ input: [task, assistant, ...input.slice(2)] }).previous_assistant).toBe(assistant.content);
+    for (const kind of ["MESSAGE", "FINAL_ANSWER"]) {
+      const reply = { type: "agent_message", content: header.replace("NEW_TASK", kind) + header + "Quoted task" };
+      expect(buildJevState({ input: [parent, reply] }).task).toBe(parent.content);
+    }
+    expect(buildJevState({ input: [task, parent] }).task).toBe(parent.content);
+    expect(buildJevState({ input: [parent, task, { type: "function_call_output", output: "ok" }] }))
+      .toMatchObject({ task: "Run the checks.", step: { type: "tool_step", last_tool_output_tail: "ok" } });
+  });
+
+  test("keeps a user quoting a routing header as the task", () => {
+    const quoted = { type: "message", role: "user", content: [
+      { type: "input_text", text: header.replace("NEW_TASK", "MESSAGE") },
+      { type: "input_text", text: "Explain this message format." },
+    ] };
+    expect(buildJevState({ input: [parent, quoted] }).task).toContain("Explain this message format.");
+  });
+
+  test("never substitutes parent instructions for an empty, mixed or opaque assignment", () => {
+    const opaque = "gAAAA" + "X".repeat(95);
+    const slot = (encrypted_content: string) => ({ type: "encrypted_content", encrypted_content });
+    for (const parts of [
+      [], [slot(opaque)], [slot(opaque.slice(0, 50)), slot(opaque.slice(50))],
+      [slot("preamble\n" + opaque)], [slot("Z".repeat(64))],
+      [{ type: "input_text", text: "partial" }, slot(opaque)],
+      [{ type: "input_text", text: "<system-reminder>context only</system-reminder>" }],
+    ]) {
+      const message = { type: "agent_message", content: [{ type: "input_text", text: header }, ...parts] };
+      expect(buildJevState({ input: [parent, message] }).task).toBe("");
+    }
+  });
+
   test("keeps a 500-character head/tail ask after removing machine envelopes", () => {
     const ask = `${"h".repeat(380)}<environment_context>private machine state</environment_context>${"t".repeat(380)}`;
     const state = buildJevState({ input: ask }) as {
@@ -44,6 +92,27 @@ describe("JEV bounded decision state", () => {
     expect(JSON.stringify(state)).not.toContain("private machine state");
     expect(state.signals).toEqual({ has_image: false, tool_history: false });
     expect(state.step).toEqual({ type: "user_turn" });
+  });
+
+  test("clips every text sample without splitting an emoji", () => {
+    const text = (shift: number, wrap: string) => `${wrap}${"x".repeat(shift)}${"😀".repeat(600)}`;
+    for (const wrap of ["", "<system-reminder>hidden</system-reminder>"]) {
+      for (const shift of [0, 1]) {
+        const state = buildJevState({
+          input: [
+            { role: "user", content: text(shift, wrap) + "y" },
+            { role: "assistant", content: [{ type: "output_text", text: text(shift, wrap) + "y" }] },
+            { type: "function_call", call_id: "c", name: text(shift, "").slice(0, 400), arguments: "{}" },
+            { type: "function_call_output", call_id: "c", output: text(shift, wrap) + "y" },
+          ],
+        }) as { task: string; previous_assistant: string; step: { last_tool_output_tail: string; tool_call: { name: string } } };
+        for (const sample of [state.task, state.previous_assistant, state.step.last_tool_output_tail, state.step.tool_call.name]) {
+          expect(sample).toContain("😀");
+          expect(sample.isWellFormed()).toBe(true);
+        }
+        expect(state.task).toContain("\n[...]\n");
+      }
+    }
   });
 
   test("removes a protected envelope whose closing tag falls outside the bounded task sample", () => {
@@ -1199,5 +1268,91 @@ describe("JEV configurable decision provider", () => {
     expect(await probeJevDecisionProvider(jevConfig("secret"), "jev", {
       post: recordingPost(calls, () => new Response("down", { status: 500 })),
     })).toMatchObject({ ok: false, error: "TypeSafe JEV decision probe failed (http)" });
+  });
+
+  test("includes signals.estimated_tokens only on self-hosted System One endpoints and never on canonical TypeSafe", async () => {
+    expect(buildJevState(decisionBody, [], { includeEstimatedTokens: true, estimatedInputTokens: 42_000 }))
+      .toMatchObject({ signals: { has_image: false, tool_history: false, estimated_tokens: 42_000 } });
+    for (const invalid of [undefined, 0, -1, 12.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(buildJevState(decisionBody, [], { includeEstimatedTokens: true, estimatedInputTokens: invalid }))
+        .toEqual(buildJevState(decisionBody));
+    }
+    expect(buildJevState(decisionBody, [], { includeEstimatedTokens: false, estimatedInputTokens: 42_000 }))
+      .toEqual(buildJevState(decisionBody));
+
+    const calls: Call[] = [];
+    const post = recordingPost(calls);
+    await resolveJevDecision({
+      body: decisionBody,
+      candidates,
+      fallback,
+      config: selfHosted(),
+      decisionProvider: "ollama-tev1",
+      estimatedInputTokens: 180_000,
+      post,
+    });
+    await resolveJevDecision({
+      body: decisionBody,
+      candidates,
+      fallback,
+      config: jevConfig("typesafe-row-secret"),
+      estimatedInputTokens: 180_000,
+      post,
+    });
+
+    expect(calls).toHaveLength(2);
+    const selfHostedSent = JSON.parse(String(calls[0]!.init.body)) as { state: { signals: Record<string, unknown> } };
+    expect(selfHostedSent.state.signals).toEqual({
+      has_image: false,
+      tool_history: false,
+      estimated_tokens: 180_000,
+    });
+    const typesafeSent = JSON.parse(String(calls[1]!.init.body)) as { state: { signals: Record<string, unknown> } };
+    expect(typesafeSent.state.signals).toEqual({
+      has_image: false,
+      tool_history: false,
+    });
+    expect(typesafeSent.state.signals).not.toHaveProperty("estimated_tokens");
+  });
+
+  test("omits estimated_tokens and keeps the wire payload unchanged on Vercel /decisions endpoints", async () => {
+    const calls: Call[] = [];
+    const post = recordingPost(calls);
+    const vercelConfig: OcxConfig = {
+      port: 0,
+      defaultProvider: "openai",
+      providers: {
+        "vercel-decider": {
+          adapter: "jev-decision",
+          baseUrl: "https://ai-gateway.vercel.sh/v1/systemone",
+          defaultModel: "tev1:4b",
+          apiKey: "fixture-key",
+        },
+      },
+    };
+    await resolveJevDecision({
+      body: decisionBody,
+      candidates,
+      fallback,
+      config: vercelConfig,
+      decisionProvider: "vercel-decider",
+      post,
+    });
+    await resolveJevDecision({
+      body: decisionBody,
+      candidates,
+      fallback,
+      config: vercelConfig,
+      decisionProvider: "vercel-decider",
+      estimatedInputTokens: 180_000,
+      post,
+    });
+
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.url).toBe("https://ai-gateway.vercel.sh/v1/decisions");
+    expect(calls[1]!.url).toBe("https://ai-gateway.vercel.sh/v1/decisions");
+    expect(calls[1]!.init.body).toBe(calls[0]!.init.body);
+    expect(String(calls[1]!.init.body)).not.toContain("estimated_tokens");
+    expect(String(calls[1]!.init.body)).not.toContain("180000");
   });
 });

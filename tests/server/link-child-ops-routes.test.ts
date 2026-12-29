@@ -10,10 +10,12 @@ import type { OcxConfig } from "../../src/types";
 import type { LinkRecord, LinkStore } from "../../src/link/store";
 import type { LinkSupervisor } from "../../src/link/supervisor";
 import type { SshRunResult, SshRunner } from "../../src/link/ssh-runner";
+import { readChildPolicy, updateChildPolicy } from "../../src/link/child-policy";
 import { emptyChildObservations, patchChildObservation, readChildObservations } from "../../src/link/child-observations";
 import { resetSharedChildOpsEngineForTests, sharedChildOpsEngine } from "../../src/link/child-ops-engine";
 import { catalogEtag } from "../../src/server/catalog-download";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { packageVersion } from "../../src/lib/package-version";
 
 const HUB = "lnk_0123456789abcdef";
 const CLIENT = "lnk_fedcba9876543210";
@@ -144,7 +146,6 @@ describe("link child operations routes", () => {
     for (const body of [{ op: "observe", linkIds: [HUB], extra: 1 }, { op: "observe", linkIds: many }, { op: "restart", linkIds: [HUB] },
       { op: "observe", linkIds: ["lnk_bad"] }, { op: "observe", linkIds: [] }, { op: "observe", linkIds: [HUB, HUB] }, { op: "observe" }, "observe",
       { op: "observe", linkIds: [HUB], restart: "app-server" }, { op: "sync", linkIds: [HUB], restart: "bogus" },
-      // No body can claim an automatic trigger: trigger is an unknown key.
       { op: "update", linkIds: [HUB], trigger: "auto" },
       // A2 / M8: any request that carries a restart names its links.
       { op: "restart-codex", linkIds: "all" }, { op: "sync", restart: "app-server", linkIds: "all" }, { op: "update", restart: "codex", linkIds: "all" }]) {
@@ -163,7 +164,9 @@ describe("link child operations routes", () => {
     expect(job).toMatchObject({ op: "sync", trigger: "manual", restart: "none" });
     const done = await pollDone(h, job.jobId) as unknown as { items: Array<Record<string, unknown>> };
     expect(done.items[0]).toMatchObject({ linkId: HUB, state: "succeeded", reason: null, sync: { state: "synced", reason: null } });
-    expect(h.sshCalls.map(call => call.includes("'--expect-link' '" + HUB + "' '--json'"))).toEqual([true]);
+    // The pinned sync, then (no install facts cached yet) one read-only plan probe that records them.
+    expect(h.sshCalls[0]).toContain("'--expect-link' '" + HUB + "' '--json'");
+    expect(h.sshCalls.slice(1).map(call => call.includes("'--plan'"))).toEqual([true]);
     expect(readChildObservations().children[HUB]?.lastOperation).toMatchObject({ op: "sync", state: "succeeded" });
     const restart = await h.call("/api/link/children/operations", "POST", { op: "restart-codex", linkIds: [HUB] });
     const restartJob = ((await restart!.json()) as { job: { jobId: string; restart: string } }).job;
@@ -270,7 +273,8 @@ describe("link child operations routes", () => {
   test("a Windows observation cached as orchestrated before #9172 reads as a local update; POSIX keeps its route", async () => {
     const h = harness({ full: true, links: [link(HUB, { remotePlatform: "windows" }), link(CLIENT)] });
     const file = emptyChildObservations();
-    const cached = { source: "plan" as const, installedVersion: "2.95.0", installKind: "npm" as const, updateRoute: "orchestrated" as const, updateReason: null };
+    const cached = { source: "plan" as const, installedVersion: "2.95.0", installKind: "npm" as const, updateRoute: "orchestrated" as const, updateReason: null,
+      homeVersion: packageVersion("0.0.0") };
     patchChildObservation(file, HUB, cached, new Date(1_762_000_000_000));
     patchChildObservation(file, CLIENT, cached, new Date(1_762_000_000_000));
     writeFileSync(join(temp, "ocx", "link", "child-observations.json"), JSON.stringify(file));
@@ -278,11 +282,33 @@ describe("link child operations routes", () => {
     expect(body.links.find(row => row.id === HUB)!.child.update).toMatchObject({ route: "owner-action", reason: "windows-apply" });
     expect(body.links.find(row => row.id === CLIENT)!.child.update).toMatchObject({ route: "orchestrated", reason: null });
   });
+  test("a Windows row says manual while the policy is auto-when-idle; other rows and other modes say nothing (#9981)", async () => {
+    const LEGACY = "lnk_00000000000000aa";
+    const h = harness({ full: true, links: [link(HUB, { remotePlatform: "windows" }), link(CLIENT), link(LEGACY, { remotePlatform: undefined })] });
+    const file = emptyChildObservations();
+    // LEGACY has no platform in its link record, so the last check names it.
+    patchChildObservation(file, LEGACY, { source: "plan", installedVersion: "2.95.0", installKind: "npm", updateRoute: "orchestrated", updateReason: null,
+      homeVersion: packageVersion("0.0.0"), platform: "windows" }, new Date(1_762_000_000_000));
+    writeFileSync(join(temp, "ocx", "link", "child-observations.json"), JSON.stringify(file));
+    const modes = async () => {
+      const body = await (await h.call("/api/link/status?children=1"))!.json() as { links: Array<{ id: string; child: { update: { mode?: string } } }> };
+      return Object.fromEntries(body.links.map(row => [row.id, "mode" in row.child.update ? row.child.update.mode : "absent"]));
+    };
+    expect(await modes()).toEqual({ [HUB]: "manual", [CLIENT]: "absent", [LEGACY]: "manual" });
+    updateChildPolicy({ updates: "notify" });
+    expect(await modes()).toEqual({ [HUB]: "absent", [CLIENT]: "absent", [LEGACY]: "absent" });
+    // The stored value is never rewritten for a Windows Child.
+    updateChildPolicy({ updates: "auto-when-idle" });
+    await modes();
+    expect(readChildPolicy().policy.updates).toBe("auto-when-idle");
+  });
+
   test("without a recorded link platform the observation's platform decides, and an unknown one asks for a fresh check (#9172)", async () => {
     const LEGACY = "lnk_00000000000000aa";
     const h = harness({ full: true, links: [link(HUB, { remotePlatform: undefined }), link(CLIENT, { remotePlatform: undefined }), link(LEGACY, { remotePlatform: undefined })] });
     const file = emptyChildObservations();
-    const cached = { source: "plan" as const, installedVersion: "2.95.0", installKind: "npm" as const, updateRoute: "orchestrated" as const, updateReason: null };
+    const cached = { source: "plan" as const, installedVersion: "2.95.0", installKind: "npm" as const, updateRoute: "orchestrated" as const, updateReason: null,
+      homeVersion: packageVersion("0.0.0") };
     patchChildObservation(file, HUB, { ...cached, platform: "windows" }, new Date(1_762_000_000_000));
     patchChildObservation(file, CLIENT, { ...cached, platform: "posix" }, new Date(1_762_000_000_000));
     patchChildObservation(file, LEGACY, cached, new Date(1_762_000_000_000));
@@ -377,7 +403,6 @@ describe("link removal reserves the link (Codex P2, final L1, security L2)", () 
     expect(removed?.status).toBe(200);
     expect(h.events).toEqual(["revoke", "store"]);
     expect(h.store.links.map(record => record.id)).toEqual([CLIENT]);
-    // Only the removal's own disconnect reached the Child: the refused jobs sent nothing.
     expect(h.sshCalls).toHaveLength(1);
   });
 

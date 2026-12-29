@@ -14,8 +14,7 @@ type PacedFetch = typeof globalThis.fetch & {
   unpacedFetch?: typeof globalThis.fetch;
 };
 
-/** One ordinal sequence per adapter fetchResponse call, across all of its inference retries.
- * Consumption starts at the guarded executor receipt. */
+/** One ordinal sequence per adapter fetchResponse call, across all of its inference retries. */
 export function createAdapterPhysicalSend(ctx: AdapterFetchContext = {}, fallback = globalThis.fetch) {
   const executor = (ctx.executor ?? fallback) as PacedFetch;
   let ordinal = 0;
@@ -27,7 +26,7 @@ export function createAdapterPhysicalSend(ctx: AdapterFetchContext = {}, fallbac
     beforePacing?: () => void | Promise<void>;
     /** Runs only after pacing admission. */
     beforeDispatch?: () => void | Promise<void>;
-    dispatch: (executor: typeof globalThis.fetch) => Promise<Response>;
+    dispatch: (executor: typeof globalThis.fetch, wasDispatched: () => boolean) => Promise<Response>;
   }): Promise<Response> => {
     if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
     const decision = ctx.sendBudget?.reserveDispatch({
@@ -58,7 +57,7 @@ export function createAdapterPhysicalSend(ctx: AdapterFetchContext = {}, fallbac
       if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
       await options.beforeDispatch?.();
       if (ctx.abortSignal?.aborted) throw abortError(ctx.abortSignal);
-      return await sendTrackingRequestSlot(slot, () => options.dispatch(physicalExecutor));
+      return await sendTrackingRequestSlot(slot, () => options.dispatch(physicalExecutor, () => dispatched));
     } finally {
       releaseProviderRequestSlot(slot);
       permit?.release();

@@ -233,7 +233,7 @@ secret in argv; there is no flag for it and adding one would defeat the design.
 | `ocx connect revoke --admin-token-stdin` | Kill this client's key at the hub — works only while connected |
 | `ocx disconnect [--keep-catalog]` | Restore local state and clear the connection |
 | `ocx gui` | Open the dashboard |
-| `ocx gui pair --origin <browser-origin>` | Issue a pairing grant for a remote browser |
+| `ocx gui pair --origin <browser-origin>` | Issue a pairing grant for a hub browser, or for a loopback browser of a standalone proxy |
 | `ocx hub invite [--json]` | Hub-side: mint a code and print the whole `ocx connect` line for one more machine |
 
 Connect flags: `--clients codex,claude` (which client configs to point at the hub),
@@ -243,8 +243,11 @@ connection when no management port can be opened), `--no-sync` (connect without 
 the catalog), and `--catalog-timeout <seconds>` (1–120 seconds of catalog-transfer
 inactivity before failing; arriving bytes reset the deadline).
 
-`ocx gui pair` refuses an origin that is not in `hub.managementPublicOrigin` or
-`corsAllowOrigins`. Grants are single-use, expire in five minutes, are origin-bound,
+On a hub, `ocx gui pair` refuses an origin that is not in `hub.managementPublicOrigin` or
+`corsAllowOrigins`. On a standalone proxy it accepts only the configured loopback origin or, with a
+`0.0.0.0` or `::` bind, `http://127.0.0.1`, `http://localhost` or `http://[::1]` on the configured port.
+That wildcard pairing works only over a loopback connection (use an SSH tunnel) and lasts five minutes.
+It exists so a human can spend usage resets; an agent must not run it to do that. Grants are single-use, expire in five minutes, are origin-bound,
 stored as digests, and rate-capped at 8/min. They are secrets: do not persist one.
 
 ## Inviting a machine (`ocx hub invite`)
@@ -366,6 +369,12 @@ Three more verbs run on Home-initiated Children over the same pinned SSH trust a
 - `ocx link update --link-id <id> --yes` (or `--all --yes`) updates the Child's OpenCodex to the Home's
   version through the Child's own updater, one Child at a time, then resyncs. It needs a Child at
   2.97.0 or later; older Children report `owner-action` `legacy-ocx` and receive no update command.
+  A macOS Child owned by OpenCodex Desktop has route `desktop-request` only when its own read-only
+  `ocx update --desktop --check --json --version <home>` says its account can replace the app and the
+  published release equals the Home's version; the update then runs that command without `--check`,
+  succeeds only when the restarted OpenCodex answers with the Home's version, and the item carries
+  `desktop` (`outcome`, `artifactSha256`, `runtimeVersion`). Otherwise it stays `owner-action` with
+  the reason (for example `desktop-app-owned`, `desktop-elevation-required`, `desktop-runtime-stale`).
 
 `--yes` confirms that running work on the Child ends: a restart ends the Codex turns there, and an update
 restarts the Child's OpenCodex and ends the turns relayed for it. Never pass `--yes` or run
@@ -400,6 +409,8 @@ default, `notify`, `off`) and `idleAfterMs` (`--idle-after-minutes <1-60>`, defa
 Child policy needs the operator's request; reading it does not. A `warning: "policy-file-invalid"`
 means fan-out and updates are off; a save keeps unnamed settings off, so re-enabling needs `--catalog-fanout auto` and an `--updates` mode. The fan-out fixes the Child's
 catalog file; a Codex app-server already running there keeps its old list until restarted. This release stores `updates` but starts no automatic update yet.
+A Windows Child is updated by hand only: a stored `auto-when-idle` counts as manual there, and its row says `update.mode: "manual"`
+if the Home knows the platform. It does not, for example, for a link that the Child started.
 
 ## Key rotation is a two-step commit
 

@@ -1,10 +1,3 @@
-/**
- * An explicit provider HTTP(S) proxy stays authoritative over the process NO_PROXY.
- *
- * Bun's fetch connects directly to a destination the process NO_PROXY exempts, even when the
- * request names a proxy. These cases use a real transport (two loopback listeners) because a
- * mocked fetch only sees the option, not the route the request actually takes.
- */
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
 import {
   configuredOutboundFetch,
@@ -145,7 +138,7 @@ test("addresses compare canonically and CIDR blocks cover both families", () => 
   }
 });
 
-test("every entry form Bun 1.4.4 treats as a bypass is a bypass here", () => {
+test("every entry form Bun 1.5.0 treats as a bypass is a bypass here", () => {
   const url = new URL("http://api.example.com/x");
   // Each of these made Bun connect directly to api.example.com despite an explicit proxy.
   for (const entry of ["example.com", ".example.com", "*.example.com", "api.example.com", "api.example.com:80", "EXAMPLE.COM",

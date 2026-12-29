@@ -1,16 +1,4 @@
-/**
- * Kiro usage limits — the account-scoped quota read behind the Kiro pool.
- *
- * Kiro's generation traffic goes to `runtime.<region>.kiro.dev`, but the usage numbers
- * live behind a different subdomain and a different AWS JSON-RPC operation:
- * `AmazonCodeWhispererService.GetUsageLimits` on `management.<region>.kiro.dev`. The
- * operation is undocumented, so every field here is best-effort: a shape we do not
- * recognise resolves to `null` ("unknown"), never to a fabricated zero.
- *
- * This module also owns the small amount of state that quota percentages cannot express —
- * whether an account is actually out of allowance, and when its window rolls over — because
- * the pool needs those two answers to decide how long to cool a 429'd account.
- */
+/** Kiro usage limits — the account-scoped quota read behind the Kiro pool. */
 import { getValidAccessSnapshotForAccount } from "../oauth";
 import { resolveKiroRequestProfile } from "../oauth/kiro";
 import { credentialGeneration, getAccountSet } from "../oauth/store";
@@ -31,19 +19,11 @@ import {
 
 const AMZ_USAGE_TARGET = "AmazonCodeWhispererService.GetUsageLimits";
 
-/**
- * Regions are interpolated into a hostname, and two of the three candidates below are read
- * out of credential files this process did not write. An allowlist keeps a crafted region
- * from redirecting the request somewhere else entirely.
- */
+// Regions are interpolated into a hostname, and two of the three candidates below are read out of
+// credential files this process did not write.
 const REGION_PATTERN = /^[a-z0-9-]{1,32}$/;
 
-/**
- * Which usage bucket represents the plan allowance, in preference order.
- *
- * Selecting by position instead would mean an upstream reordering silently reweights the
- * pool against an unrelated resource, so an unrecognised list resolves to unknown.
- */
+/** Which usage bucket represents the plan allowance, in preference order. */
 const RESOURCE_PRIORITY = ["AGENTIC_REQUEST", "CREDIT"] as const;
 
 export interface KiroUsageContext {
@@ -72,23 +52,15 @@ interface KiroUsageStateEntry {
   identity: string;
 }
 
-/**
- * Exhaustion state, keyed exactly like the per-account quota cache in `quota.ts`.
- *
- * It is written only inside that cache's commit guard and cleared through the same
- * logout/reconcile paths, so a removed account cannot leave a verdict behind for whatever
- * account replaces it.
- */
+/** Exhaustion state, keyed exactly like the per-account quota cache in `quota.ts`. */
 const usageState = new Map<string, KiroUsageStateEntry>();
 
 function safeRegion(value: string | undefined): string | undefined {
   return value && REGION_PATTERN.test(value) ? value : undefined;
 }
 
-/**
- * The profile ARN wins because an enterprise profile can live in a different region from
- * the SSO session that minted the token.
- */
+// The profile ARN wins because an enterprise profile can live in a different region from the SSO session
+// that minted the token.
 function usageRegion(ctx: KiroUsageContext): string {
   // The Builder ID service profile is Amazon's fixed us-east-1 ARN, not the account's own, so it
   // must not pin the region, as kiro-constants.ts requires for the runtime path.
@@ -107,7 +79,6 @@ export function kiroManagementHost(ctx: KiroUsageContext): string {
   return kiroUsageManagementUrl(usageRegion(ctx));
 }
 
-/** Credit balances are fractional; the integer fields round 695.17 down to 695. */
 function preciseNumber(row: Record<string, unknown>, precise: string, whole: string): number | undefined {
   return toFiniteNumber(row[precise]) ?? toFiniteNumber(row[whole]);
 }
@@ -122,6 +93,26 @@ function selectBreakdown(list: unknown): Record<string, unknown> | null {
   return null;
 }
 
+/** Bonus pools granted on top of the plan, e.g. `FIRST_UPGRADE_TRIAL` credits. */
+function activeBonusCredits(list: unknown, now: number): { used: number; limit: number; expiresAt?: number } | null {
+  if (!Array.isArray(list)) return null;
+  let used = 0;
+  let limit = 0;
+  let expiresAt: number | undefined;
+  for (const row of list.map(asRecord)) {
+    if (!row || String(row.status ?? "").trim().toUpperCase() !== "ACTIVE") continue;
+    const expiry = normalizeResetAt(row.expiresAt);
+    if (expiry !== undefined && expiry <= now) continue;
+    const rowUsed = preciseNumber(row, "currentUsageWithPrecision", "currentUsage");
+    const rowLimit = preciseNumber(row, "usageLimitWithPrecision", "usageLimit");
+    if (rowUsed === undefined || rowUsed < 0 || rowLimit === undefined || rowLimit <= 0) continue;
+    used += Math.min(rowUsed, rowLimit);
+    limit += rowLimit;
+    if (expiry !== undefined) expiresAt = Math.min(expiresAt ?? expiry, expiry);
+  }
+  return limit > 0 ? { used, limit, ...(expiresAt !== undefined ? { expiresAt } : {}) } : null;
+}
+
 function parseKiroUsage(body: unknown): KiroUsageSnapshot | null {
   const payload = asRecord(body);
   if (!payload) return null;
@@ -133,31 +124,58 @@ function parseKiroUsage(body: unknown): KiroUsageSnapshot | null {
   if (used === undefined || !Number.isFinite(used) || used < 0
     || limit === undefined || !Number.isFinite(limit) || limit <= 0) return null;
 
-  const percent = normalizePercent((used / limit) * 100);
-  if (percent === undefined) return null;
-
-  const nextResetAt = normalizeResetAt(payload.nextDateReset);
+  const now = Date.now();
+  const bonus = activeBonusCredits(breakdown.bonuses, now);
   const customWindows: ProviderQuotaWindow[] = [];
 
-  // A trial allowance is a separate pool: folding it into the plan window would understate
-  // what the account can actually spend.
+  // A trial allowance is a separate pool the account can draw on while it is active.
   const trial = asRecord(breakdown.freeTrialInfo);
+  let activeTrial: { used: number; limit: number } | null = null;
   if (trial) {
     const trialUsed = preciseNumber(trial, "currentUsageWithPrecision", "currentUsage");
     const trialLimit = preciseNumber(trial, "usageLimitWithPrecision", "usageLimit");
-    if (trialUsed !== undefined && trialLimit !== undefined && trialLimit > 0) {
+    if (trialUsed !== undefined && trialUsed >= 0 && trialLimit !== undefined && trialLimit > 0) {
       const trialPercent = normalizePercent((trialUsed / trialLimit) * 100);
-      if (trialPercent !== undefined) customWindows.push({ label: "Free trial", percent: trialPercent });
+      // Like the bonus window below: a spent trial at 100% would park a plan that still has credits.
+      if (trialPercent !== undefined && trialPercent < 100) customWindows.push({ label: "Free trial", percent: trialPercent });
+      const status = String(trial.freeTrialStatus ?? "ACTIVE").trim().toUpperCase();
+      const expiry = normalizeResetAt(trial.freeTrialExpiry);
+      if (status === "ACTIVE" && (expiry === undefined || expiry > now))
+        activeTrial = { used: Math.min(trialUsed, trialLimit), limit: trialLimit };
     }
+  }
+
+  // Routing reads one percentage, so it must describe everything the account can still spend:
+  // a spent plan with bonus or trial credits left is not 100% used.
+  const extras = [bonus, activeTrial].filter((pool): pool is { used: number; limit: number } => pool !== null);
+  const spendable = limit + extras.reduce((sum, pool) => sum + pool.limit, 0);
+  const spent = Math.min(used, limit) + extras.reduce((sum, pool) => sum + pool.used, 0);
+  const pooled = extras.length ? (spent / spendable) * 100 : (used / limit) * 100;
+  const percent = normalizePercent(extras.length && spent < spendable ? Math.min(pooled, 99.99) : pooled);
+  if (percent === undefined) return null;
+
+  const nextResetAt = normalizeResetAt(payload.nextDateReset);
+  // Shown only while it can still be spent. A bonus is additive to the plan, but every custom
+  // window is an independent limit to quota routing, so a spent bonus at 100% would park an
+  // account whose plan still has credits.
+  if (bonus && bonus.used < bonus.limit) {
+    const bonusPercent = normalizePercent(Math.min((bonus.used / bonus.limit) * 100, 99.99));
+    if (bonusPercent !== undefined) customWindows.push({ label: "Bonus credits", percent: bonusPercent,
+      ...(bonus.expiresAt !== undefined ? { resetAt: bonus.expiresAt } : {}) });
   }
 
   const quota: ProviderQuota = {
     monthlyPercent: percent,
+    kiroCreditPools: {
+      total: { used: extras.length ? spent : used, limit: spendable },
+      ...(bonus ? { bonus: { used: bonus.used, limit: bonus.limit } } : {}),
+      ...(activeTrial ? { trial: { used: activeTrial.used, limit: activeTrial.limit } } : {}),
+    },
     kiroCreditsUsed: used,
     kiroCreditsLimit: limit,
     ...(nextResetAt !== undefined ? { monthlyResetAt: nextResetAt } : {}),
     ...(customWindows.length > 0 ? { customWindows } : {}),
-    updatedAt: Date.now(),
+    updatedAt: now,
   };
 
   // Enterprise accounts with overage enabled keep serving past the included limit, so
@@ -167,19 +185,14 @@ function parseKiroUsage(body: unknown): KiroUsageSnapshot | null {
 
   return {
     quota,
-    exhausted: used >= limit && overageStatus === "DISABLED",
+    // Spent means every pool the account may draw from is spent: plan, active bonuses and an
+    // active free trial. Overage keeps the account serving past all of them.
+    exhausted: used >= limit && extras.every(pool => pool.used >= pool.limit) && overageStatus === "DISABLED",
     ...(nextResetAt !== undefined ? { nextResetAt } : {}),
   };
 }
 
-/**
- * Read one account's usage. Resolves `null` for any transport, status, or schema failure —
- * the caller renders that as "unavailable" and keeps whatever it knew before.
- *
- * `userInfo` in the response carries an email and a user id. Both are read past and
- * discarded here: nothing identifying an operator's person reaches the cache, the API, or
- * a log line.
- */
+/** Read one account's usage. */
 export async function fetchKiroUsageSnapshot(ctx: KiroUsageContext): Promise<KiroUsageSnapshot | null> {
   if (!ctx.profileArn) return null;
   const region = usageRegion(ctx);
@@ -216,19 +229,11 @@ export async function fetchKiroUsageSnapshot(ctx: KiroUsageContext): Promise<Kir
   }
 }
 
-/**
- * Assemble the probe context from ONE account-scoped snapshot.
- *
- * Reading the bearer and the routing metadata from a single snapshot is what keeps account
- * A's token from being sent with account B's profile ARN — the same pairing class of defect
- * #2841 fixed for Copilot origins.
- */
+/** Assemble the probe context from ONE account-scoped snapshot. */
 export async function kiroUsageContextForAccount(accountId: string): Promise<KiroUsageContext> {
   const snapshot = await getValidAccessSnapshotForAccount("kiro", accountId);
-  // Builder ID accounts never get an account-scoped ARN, and GetUsageLimits rejects a missing one
-  // with 400 "Invalid profileArn". Ask the same resolver the runtime path uses, so the usage probe
-  // sends exactly the ARN a generation request would. An account object is always passed, so the
-  // accountless env/local-import fallbacks never apply to a pooled account.
+  // Builder ID accounts never get an account-scoped ARN, and GetUsageLimits rejects a missing one with
+  // 400 "Invalid profileArn".
   const profile = resolveKiroRequestProfile({
     profileArn: snapshot.kiro?.profileArn,
     authType: snapshot.kiro?.authType,
@@ -275,12 +280,7 @@ export function hydrateKiroUsageVerdict(key: string, verdict: KiroPersistedVerdi
     identity: verdict.identity, ...(verdict.resetAt !== undefined ? { nextResetAt: verdict.resetAt } : {}) });
 }
 
-/**
- * Is this account known to be out of allowance right now?
- *
- * Returns `null` (unknown) rather than a stale `true`: an expired reading, or one whose
- * reset time has already passed, must degrade to "try it again", never to "keep it parked".
- */
+/** Is this account known to be out of allowance right now? */
 export function getKiroAccountExhaustion(
   key: string,
   account: ProviderAccount,

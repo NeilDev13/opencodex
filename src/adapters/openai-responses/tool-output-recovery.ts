@@ -10,15 +10,7 @@ const MAX_RESPONSES_CALL_ID_LENGTH = 64;
 const REPAIRED_CALL_ID_PREFIX = "call_ocx_";
 const REPAIRED_CALL_ID_DIGEST_LENGTH = MAX_RESPONSES_CALL_ID_LENGTH - REPAIRED_CALL_ID_PREFIX.length;
 
-/**
- * The ChatGPT Responses backend rejects input `call_id` values longer than 64 characters. Codex
- * sidechat/fork replay can namespace call ids from routed providers past that limit. Forward mode
- * already sends explicit replay input without `previous_response_id`, so it is safe to replace each
- * oversized id and every matching call/output occurrence with one deterministic request-local alias.
- * Raw API-key continuations are intentionally excluded because an output-only continuation may
- * reference a call stored upstream under the original id. Proxy-expanded API-key replays are
- * explicit and stateless here, so they are safe to repair too.
- */
+/** The ChatGPT Responses backend rejects input `call_id` values longer than 64 characters. */
 export function repairOversizedReplayCallIds(body: unknown): unknown {
   if (!isPlainObject(body) || !Array.isArray(body.input)) return body;
 
@@ -122,28 +114,37 @@ function orphanedToolOutputContent(output: unknown, callId = ""): Record<string,
   return content;
 }
 
+/** Text of a hosted `shell_call_output`: `{stdout, stderr, outcome}` chunks, text parts, or a string. */
+function hostedShellOutputText(output: unknown): string {
+  if (typeof output === "string") return output;
+  if (!Array.isArray(output)) return "";
+  const pieces: string[] = [];
+  for (const chunk of output) {
+    if (!isPlainObject(chunk)) continue;
+    for (const field of [chunk.stdout, chunk.stderr, chunk.text]) {
+      if (typeof field === "string" && field.length > 0) pieces.push(field);
+    }
+    const outcome = chunk.outcome;
+    if (isPlainObject(outcome) && outcome.type === "timeout") pieces.push("[timeout]");
+    else if (isPlainObject(outcome) && outcome.type === "exit" && typeof outcome.exit_code === "number") pieces.push(`[exit ${outcome.exit_code}]`);
+  }
+  return pieces.join("\n");
+}
+
 /** True when a Responses tool output item is present but carries no usable content. */
 function isToolOutputEmpty(output: unknown): boolean {
   if (typeof output === "string") return output.trim() === "";
   if (Array.isArray(output)) {
-    // Mirror the Chat wire rule through the shared contract: only a pure
-    // text/refusal part array whose joined content trims empty is annotated.
-    // input_image, encrypted_content, input_file and any other non-text part is
-    // real output and must never be replaced.
+    // Mirror the Chat wire rule through the shared contract: only a pure text/refusal part array whose
+    // joined content trims empty is annotated. input_image, encrypted_content, input_file and any other
+    // non-text part is real output and must never be replaced.
     return isWhitespaceOnlyTextPartArray(output);
   }
-  // A missing or null `output` is not a present-but-empty result: it is an
-  // incomplete payload. Leave it untouched so the upstream contract fails
-  // closed, and the orphan repair can surface it honestly instead of claiming
-  // the tool ran with no output.
+  // A missing or null `output` is not a present-but-empty result: it is an incomplete payload.
   return false;
 }
 
-/**
- * Rewrite present-but-empty tool outputs to an explicit annotation. Synthetic
- * missing-result placeholders are non-empty and pass through untouched. No-op unless
- * the provider opts in (`annotateEmptyToolOutputs`).
- */
+/** Rewrite present-but-empty tool outputs to an explicit annotation. */
 export function annotateEmptyResponsesToolOutputs(body: unknown, enabled: boolean): unknown {
   if (!enabled || !isPlainObject(body) || !Array.isArray(body.input)) return body;
   let changed = false;
@@ -156,12 +157,7 @@ export function annotateEmptyResponsesToolOutputs(body: unknown, enabled: boolea
   return changed ? { ...body, input } : body;
 }
 
-/**
- * Preserve the text of structurally invalid tool-output items before they reach a strict
- * Responses parser. Stateful destinations may legitimately receive an output whose matching
- * call lives behind `previous_response_id`, so ordinary orphan repair cannot run universally.
- * A missing or empty `call_id`, however, cannot identify stored state on any destination.
- */
+/** Preserve the text of structurally invalid tool-output items before they reach a strict Responses parser. */
 export function repairUnidentifiedToolOutputItems(body: unknown): unknown {
   if (!isPlainObject(body) || !Array.isArray(body.input)) return body;
   let changed = false;
@@ -171,11 +167,7 @@ export function repairUnidentifiedToolOutputItems(body: unknown): unknown {
       || (typeof item.call_id === "string" && item.call_id.length > 0)) {
       return item;
     }
-    // #6764: an external task envelope is user input, not an orphaned result. Recognize it
-    // before the generic repair so the summarizer and the destination see a plain user turn.
-    // Any nonempty string call_id stays a tool result, as on the parsed path: the request schema
-    // accepts a whitespace call_id as a function_call_output and strips the envelope fields
-    // (src/responses/schema.ts), so both paths must agree that it is not task input.
+    // #6764: an external task envelope is user input, not an orphaned result.
     const taskInput = externalTaskInputResponsesContent(item);
     if (taskInput) {
       changed = true;
@@ -192,53 +184,10 @@ export function repairUnidentifiedToolOutputItems(body: unknown): unknown {
   return changed ? { ...body, input } : body;
 }
 
-/**
- * Repair a forward-mode input array whose continuation context was lost. When the replay
- * expansion misses (proxy restart, unrecorded prior turn), previous_response_id is stripped
- * (the ChatGPT backend rejects it), so the delta may carry items that reference now-absent
- * prior items and 400 upstream:
- * - `function_call`/`local_shell_call`/`custom_tool_call` without their paired output item
- *   ("No tool output found for tool call <call_id>"). A stateless upstream cannot resolve
- *   the pair from its own storage, so a placeholder output is synthesized to keep the
- *   turn continuable without pretending the result was real. Synthetic outputs are
- *   emitted after the complete parallel call batch, in call order alongside any real
- *   outputs, so the adjacency normalizer can still recognize the batch as one
- *   reasoning-bearing assistant turn (#1477). Gated on
- *   `synthesizeMissingCallOutputs` (stateless AND non-forward wires); forward replay keeps
- *   fail-closed behavior.
- * - `function_call_output`/`custom_tool_call_output` without their paired call item, when
- *   `repairOrphanOutputs` is enabled
- *   ("No tool call found for function call output with call_id ..."). Converted to user
- *   messages so the result text survives. `function_call_output` also pairs with
- *   `local_shell_call` (codex-rs emits shell outputs as function_call_output).
- * - `reasoning` items ("Item 'rs_*' ... was provided without its required following item").
- *   Dropped, but only when `dropReasoning` (unexpanded miss): on a replay hit the prior
- *   reasoning chain is intact and must be preserved.
- * Runs on every forward request; with intact pairs it returns the original reference.
- */
-/**
- * Repair a replayed `web_search_call` action that is missing either key.
- *
- * `webSearchAction()` in the bridge now emits both keys, but that only helps items
- * created after the fix. A conversation that already recorded
- * `{type:"search", query:"..."}` or `{type:"search", queries:[...]}` replays that stored
- * item on every subsequent turn. DeepSeek's native Responses parser requires `queries`
- * (#930) and Console Go's validator requires `query` (#3071), so upgrading alone leaves
- * those threads permanently 400ing in one direction or the other. The repair runs both
- * ways.
- *
- * Input items carry a loose schema, so a stored `queries` is not necessarily an array of
- * strings. A partly- or wholly-malformed array is left alone rather than used as a source
- * for the singular field: writing `query: 123` would satisfy the presence check and still
- * fail the validator this repair exists to satisfy, and deriving `query` from
- * `["a", 42]` would satisfy Console Go while leaving DeepSeek to reject the same replay.
- * An empty `queries: []` canonicalizes to the shape the bridge emits for an empty search,
- * keeping an existing `query` when the item has one.
- *
- * Runs on every Responses request, on both `input` items and the `action` nested inside
- * them. Returns the original reference when nothing needs repair, so the common path
- * allocates nothing.
- */
+// Repair a forward-mode input array whose continuation context was lost. Gated on
+// `synthesizeMissingCallOutputs` (stateless AND non-forward wires); forward replay keeps fail-closed
+// behavior.
+/** Repair a replayed `web_search_call` action that is missing either key. */
 export function backfillWebSearchQueries(body: unknown): unknown {
   if (!isPlainObject(body) || !Array.isArray(body.input)) return body;
   let changed = false;
@@ -260,11 +209,9 @@ export function backfillWebSearchQueries(body: unknown): unknown {
       rep.queries = [query];
       itemChanged = true;
     } else if (!hasQuery && queries !== undefined) {
-      // A plural array is only a usable source for the singular field when EVERY member
-      // is a string: deriving `query` from a partly-malformed array would satisfy Console
-      // Go while leaving DeepSeek to reject the same replay. Wholly malformed arrays are
-      // left untouched — coercing or dropping members would invent semantics the stored
-      // item never had.
+      // A plural array is only a usable source for the singular field when EVERY member is a string:
+      // deriving `query` from a partly-malformed array would satisfy Console Go while leaving DeepSeek to
+      // reject the same replay.
       if (queries.every(entry => typeof entry === "string")) {
         rep.query = queries[0];            // multi-query item recorded before the fix
         itemChanged = true;
@@ -280,33 +227,10 @@ export function backfillWebSearchQueries(body: unknown): unknown {
 }
 
 /**
- * Give a bridged destination back its own search call and result (issue #4587).
- *
- * When `providers.<name>.webSearchBridge` is armed, the proxy intercepts the destination's
- * `function_call` named `web_search`, runs the search, and shows the CALLER a hosted
- * `web_search_call` cell. The caller stores that cell and replays it on every later turn, so the
- * destination receives an item type it never produced, carrying a query and sources but no result.
- * It typically responds by searching again.
- *
- * This restores the exchange the destination actually had: the cell becomes the destination's own
- * `function_call`, immediately followed by the `function_call_output` the bridge produced for
- * it, in the cell's original position. It runs before the first leg of the next turn is
- * dispatched, which is the only place it can run — by the time the bridge wraps a turn, that
- * turn's first leg is already on the wire.
- *
- * Three things it deliberately does not do:
- *   - It never re-runs a search. A missing memo entry means the result is gone, and paying for a
- *     second search would answer the model with a different search than its history claims.
- *   - It never invents result text. A miss leaves the item exactly as the caller sent it, which is
- *     the behaviour every unbridged conversation already has.
- *   - It never restores a call id the body already carries. If the history somehow holds that
- *     `function_call` too, emitting a second one would be a duplicate the upstream must reject.
- *
- * Entries are scoped to the caller principal, conversation and exact serving identity, so a
- * history replayed by another caller or against a different provider, model, destination or
- * credential cannot resurrect a call that pairing never made. Callers pass `undefined` for any
- * provider without the bridge armed and for a caller with no principal, and the common path then
- * returns the original reference.
+ * Give a bridged destination back its own search call and result. Entries are scoped to the caller
+ * principal, conversation and exact serving identity, so a history replayed by another caller or
+ * against a different provider, model, destination or credential cannot resurrect a call that pairing
+ * never made.
  */
 export function restoreBridgedWebSearchCalls(body: unknown, destinationScope: string | undefined): unknown {
   if (destinationScope === undefined) return body;
@@ -376,12 +300,49 @@ export function repairOrphanedInputItems(
   const customCallIds = new Set<string>();
   const functionOutputIds = new Set<string>();
   const customOutputIds = new Set<string>();
+  const mixedOwners = new Map<string, { batch: number; kinds: number; ambiguous: boolean }>();
+  let batch = 0;
+  let sawOutput = false;
   for (const item of input) {
-    if (!isPlainObject(item) || typeof item.call_id !== "string") continue;
-    if (item.type === "function_call" || item.type === "local_shell_call") functionCallIds.add(item.call_id);
-    else if (item.type === "custom_tool_call") customCallIds.add(item.call_id);
-    else if (item.type === "function_call_output") functionOutputIds.add(item.call_id);
-    else if (item.type === "custom_tool_call_output") customOutputIds.add(item.call_id);
+    if (!isPlainObject(item) || typeof item.call_id !== "string") {
+      batch += 1;
+      sawOutput = false;
+      continue;
+    }
+    const id = item.call_id;
+    let kind = 0;
+    let output = false;
+    if (item.type === "function_call" || item.type === "local_shell_call") {
+      functionCallIds.add(id);
+      kind = 1;
+    } else if (item.type === "shell_call") {
+      functionCallIds.add(id);
+      kind = 2;
+    } else if (item.type === "custom_tool_call") {
+      customCallIds.add(id);
+    } else if (item.type === "function_call_output" || item.type === "local_shell_call_output") {
+      functionOutputIds.add(id);
+      kind = 4;
+      output = true;
+    } else if (item.type === "shell_call_output") {
+      functionOutputIds.add(id);
+      kind = 8;
+      output = true;
+    } else if (item.type === "custom_tool_call_output") {
+      customOutputIds.add(id);
+      output = true;
+    } else {
+      batch += 1;
+      sawOutput = false;
+      continue;
+    }
+    if (!output && sawOutput) batch += 1;
+    sawOutput = output;
+    if (kind === 0) continue;
+    const prior = mixedOwners.get(id);
+    if (!prior) mixedOwners.set(id, { batch, kinds: kind, ambiguous: false });
+    else if (prior.batch !== batch || (prior.kinds & kind) !== 0) prior.ambiguous = true;
+    else prior.kinds |= kind;
   }
 
   let changed = false;
@@ -396,6 +357,25 @@ export function repairOrphanedInputItems(
   for (const item of input) {
     if (!isPlainObject(item)) { flushPendingSyntheticOutputs(); repaired.push(item); continue; }
     if (dropReasoning && item.type === "reasoning") { changed = true; continue; }
+    // A hosted shell result, or an explicit local shell result, whose call is absent is the same
+    // orphan as a function output. Keep its text as a labeled user message. Leaving the local
+    // shell item in place also makes adjacency normalization refuse every other pair.
+    if ((item.type === "shell_call_output" || item.type === "local_shell_call_output") && repairOrphanOutputs) {
+      const callId = typeof item.call_id === "string" ? item.call_id : "";
+      if (callId.length > 0 && !functionCallIds.has(callId)) {
+        flushPendingSyntheticOutputs();
+        changed = true;
+        const text = hostedShellOutputText(item.output);
+        const msg: Record<string, unknown> = {
+          type: "message",
+          role: "user",
+          content: [{ type: "input_text", text: `[tool output for ${callId}]${text ? `\n${text}` : ""}` }],
+        };
+        copyItemProvenance(item, msg);
+        repaired.push(msg);
+        continue;
+      }
+    }
     const isFnOutput = item.type === "function_call_output";
     const isCustomOutput = item.type === "custom_tool_call_output";
     if (isFnOutput || isCustomOutput) {
@@ -428,7 +408,7 @@ export function repairOrphanedInputItems(
         continue;
       }
     }
-    const isFnCall = item.type === "function_call" || item.type === "local_shell_call";
+    const isFnCall = item.type === "function_call" || item.type === "local_shell_call" || item.type === "shell_call";
     const isCustomCall = item.type === "custom_tool_call";
     if (isFnCall || isCustomCall) {
       repaired.push(item);
@@ -454,15 +434,24 @@ export function repairOrphanedInputItems(
   }
   flushPendingSyntheticOutputs();
 
+  // Only a complete, unambiguous mix inside one original batch establishes
+  // typed result ownership; a later turn cannot retroactively supply a pair.
+  const hasCompleteMixedPairs = (id: string): boolean => {
+    const owner = mixedOwners.get(id);
+    return owner !== undefined && !owner.ambiguous && owner.kinds === (1 | 2 | 4 | 8);
+  };
+
   const callKeyOf = (item: unknown): string | null => {
     if (!isPlainObject(item) || typeof item.call_id !== "string") return null;
-    if (item.type === "function_call" || item.type === "local_shell_call") return `function:${item.call_id}`;
+    if (item.type === "shell_call" && hasCompleteMixedPairs(item.call_id)) return `hosted-shell:${item.call_id}`;
+    if (item.type === "function_call" || item.type === "local_shell_call" || item.type === "shell_call") return `function:${item.call_id}`;
     if (item.type === "custom_tool_call") return `custom:${item.call_id}`;
     return null;
   };
   const outputKeyOf = (item: unknown): string | null => {
     if (!isPlainObject(item) || typeof item.call_id !== "string") return null;
-    if (item.type === "function_call_output") return `function:${item.call_id}`;
+    if (item.type === "shell_call_output" && hasCompleteMixedPairs(item.call_id)) return `hosted-shell:${item.call_id}`;
+    if (item.type === "function_call_output" || item.type === "shell_call_output" || item.type === "local_shell_call_output") return `function:${item.call_id}`;
     if (item.type === "custom_tool_call_output") return `custom:${item.call_id}`;
     return null;
   };
@@ -523,17 +512,7 @@ export function repairOrphanedInputItems(
   return changed ? { ...body, input: reorderBatchOutputs(repaired) } : body;
 }
 
-/**
- * Make unambiguous Responses tool batches contiguous for upstream parsers that require it.
- *
- * [Decision Log]
- * - 목적과 의도: Keep Codex hook-injected developer context without splitting a parallel tool-call turn away from its reasoning or making a strict upstream reject matching results.
- * - 기존 구현 및 제약 조건: The orphan repair verifies only pair presence, while the original pair-by-pair reorder turned `reasoning, call A, call B, output A, output B` into two assistant turns and made DeepSeek reject call B for missing reasoning (#1477).
- * - 검토한 주요 대안: Disable parallel calls (DeepSeek always enables them); duplicate reasoning per call; reorder each pair; or normalize the complete unambiguous call batch.
- * - 선택한 방식: Treat calls emitted before the first matched result as one batch, emit all calls followed by their matched outputs, and preserve intervening non-tool items immediately after the batch.
- * - 다른 대안 대신 이 방식을 선택한 이유: Batch normalization matches the Responses parallel-call shape without fabricating reasoning, while the provider gate and unique-pair requirement keep the blast radius narrow.
- * - 장점, 단점 및 영향: DeepSeek keeps one reasoning-bearing assistant turn for parallel calls and still accepts hook-interleaved single calls; tolerant providers stay byte/order equivalent, and duplicate, missing, or backwards call/result pairs are not guessed.
- */
+/** Make unambiguous Responses tool batches contiguous for upstream parsers that require it. */
 export function normalizeResponsesToolResultAdjacency(body: unknown): unknown {
   return normalizeAdjacentToolBatches(mergeRepeatedResponsesToolOutputs(body));
 }
@@ -545,23 +524,7 @@ function toolOutputParts(output: ToolOutputContent): unknown[] {
   return output.length > 0 ? [{ type: "input_text", text: output }] : [];
 }
 
-/**
- * Join every output recorded for one Responses tool call into that call's first output.
- *
- * Codex code mode records several `custom_tool_call_output` items for one `exec` call: the yield
- * marker (`Script running with cell ID N`), then each `notify()`/late cell output, sometimes after a
- * later `wait` call. Tolerant upstreams accept that history. Strict OpenAI-compatible destinations
- * reject it — DeepSeek answers `Duplicate tool output for call_id`, and OpenGateway's Responses API
- * answers `Messages with role 'tool' must be a response to a preceding message with 'tool_calls'`
- * — so every later turn of the thread fails, and the adjacency pass below refuses the whole body
- * because the pair is not unique.
- *
- * Only an unambiguous shape is merged: exactly one matching call, and every output after it.
- * Outputs are joined once in arrival order at the first output's position (the same rule the
- * ollama-native mapper uses since #6576), so no content is dropped and no call is fabricated.
- * String outputs stay strings when every piece is a string; otherwise all pieces become content
- * parts. Reused call ids, outputs without a call, and outputs before their call stay untouched.
- */
+/** Join every output recorded for one Responses tool call into that call's first output. */
 export function mergeRepeatedResponsesToolOutputs(body: unknown): unknown {
   if (!isPlainObject(body) || !Array.isArray(body.input)) return body;
   const input = body.input;
@@ -625,6 +588,15 @@ function normalizeAdjacentToolBatches(body: unknown): unknown {
     else map.set(key, [index]);
   };
 
+  // A placeholder for a dangling shell_call is a function_call_output, but the call stays a shell_call.
+  const shellIds = new Set<string>();
+  const functionIds = new Set<string>();
+  for (const item of input) {
+    if (!isPlainObject(item) || typeof item.call_id !== "string" || item.call_id.length === 0) continue;
+    if (item.type === "shell_call") shellIds.add(item.call_id);
+    else if (item.type === "function_call" || item.type === "local_shell_call") functionIds.add(item.call_id);
+  }
+  const shellOnly = new Set([...shellIds].filter(id => !functionIds.has(id)));
   for (let index = 0; index < input.length; index += 1) {
     const item = input[index];
     if (!isPlainObject(item) || typeof item.call_id !== "string" || item.call_id.length === 0) continue;
@@ -632,7 +604,8 @@ function normalizeAdjacentToolBatches(body: unknown): unknown {
       appendIndex(calls, `function:${item.call_id}`, index);
     } else if (item.type === "custom_tool_call") {
       appendIndex(calls, `custom:${item.call_id}`, index);
-    } else if (item.type === "function_call_output") {
+    } else if (item.type === "function_call_output" || item.type === "local_shell_call_output") {
+      if (shellOnly.has(item.call_id)) continue;
       appendIndex(outputs, `function:${item.call_id}`, index);
     } else if (item.type === "custom_tool_call_output") {
       appendIndex(outputs, `custom:${item.call_id}`, index);

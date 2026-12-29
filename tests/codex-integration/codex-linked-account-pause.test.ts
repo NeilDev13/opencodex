@@ -32,7 +32,7 @@ function seedPoolAccount(config: OcxConfig, account: { id: string; email: string
   config.codexAccounts!.push({ id: account.id, email: account.email, isMain: false });
   saveCodexAccountCredential(account.id, {
     accessToken: `access-${account.id}`, refreshToken: `refresh-${account.id}`,
-    expiresAt: Date.now() + 300_000, chatgptAccountId: account.chatgptAccountId ?? `acct-${account.id}`,
+    expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: account.chatgptAccountId ?? `acct-${account.id}`,
   });
 }
 
@@ -232,7 +232,7 @@ test("manual pause matches the selected workspace instead of the first organizat
   expect(new Set(config.pausedCodexAccountIds)).toEqual(new Set([MAIN_CODEX_ACCOUNT_ID, "selected-login"]));
 });
 
-for (const mainState of ["missing-home", "api-key-only", "api-key-null-tokens"] as const) {
+for (const mainState of ["missing-home", "api-key-only", "api-key-null-tokens", "api-key-codex-cli-mode"] as const) {
   test(`manual pause and resume group Pool-only identities with ${mainState}`, async () => {
     const config = makeConfig();
     if (mainState === "missing-home") {
@@ -241,6 +241,7 @@ for (const mainState of ["missing-home", "api-key-only", "api-key-null-tokens"] 
       writeFileSync(join(TEST_CODEX_HOME, "auth.json"), JSON.stringify({
         OPENAI_API_KEY: "test-only-api-key",
         ...(mainState === "api-key-null-tokens" ? { auth_mode: "api_key", tokens: null } : {}),
+        ...(mainState === "api-key-codex-cli-mode" ? { auth_mode: "apikey", tokens: null } : {}),
       }));
     }
     seedPoolAccount(config, { id: "pool-only", email: "same@example.test", chatgptAccountId: "pool-scope" });
@@ -283,7 +284,6 @@ for (const mainState of ["oversized", "directory", "invalid-home", "api-key-malf
       writeFileSync(homePath, "not-a-directory");
       process.env.CODEX_HOME = homePath;
     } else if (mainState === "oversized") {
-      // Valid ChatGPT JSON would succeed with the old unbounded reader.
       writeFileSync(authPath, JSON.stringify({
         tokens: { access_token: "opaque-main", account_id: "main-scope" },
         padding: " ".repeat(MAX_AUTH_BYTES),

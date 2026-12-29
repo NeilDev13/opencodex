@@ -14,6 +14,26 @@ const rateLimited = (retryDelay: string, reason = "RATE_LIMIT_EXCEEDED", message
 let waits: ReturnType<typeof spyOn> | undefined;
 afterEach(() => { waits?.mockRestore(); waits = undefined; });
 
+for (const retryable of [false, true]) test.each(["none", "body", "header"])(
+  `Google reset refusal honors %s veto (retryable=${retryable})`, async veto => {
+    retry.setReplayRefusalRetryable(retryable);
+    try {
+      let sends = 0;
+      const res = await fetchAntigravityWithRetry(request, { executor: (async () => {
+        sends++;
+        return Response.json({ error: { code: retry.UPSTREAM_RESET_REPLAY_REFUSED_CODE,
+          ...(veto === "body" ? { retryable: false } : {}) } }, {
+          status: 503, headers: veto === "header" ? { "x-should-retry": "false" } : {},
+        });
+      }) as typeof fetch });
+      const allowRetry = retryable && veto === "none";
+      expect({ sends, status: res.status, retry: res.headers.get("x-should-retry") })
+        .toEqual({ sends: 1, status: allowRetry ? 502 : 429, retry: String(allowRetry) });
+      expect((await res.json()).error.code).toBe(retry.UPSTREAM_RESET_REPLAY_REFUSED_CODE);
+    } finally { retry.setReplayRefusalRetryable(false); }
+  },
+);
+
 describe("Google 429 retry delays from the body", () => {
   test("a body-only RetryInfo.retryDelay is the floor for the next send", async () => {
     const slept: number[] = [];
@@ -77,7 +97,6 @@ describe("AI Studio keeps a body-stated retry wait on the raw 429 it returns", (
     expect(upstream.sends()).toBe(1);
     expect(res.status).toBe(429);
     expect(res.headers.get("retry-after")).toBe("3723");
-    // The raw body is untouched: AI Studio keeps the default server error surface.
     expect((await res.json()).error.status).toBe("RESOURCE_EXHAUSTED");
   });
 

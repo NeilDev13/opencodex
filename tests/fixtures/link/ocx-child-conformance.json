@@ -233,6 +233,17 @@
       "expectedAuthHeader": "bearer"
     },
     {
+      "id": "post_data_22",
+      "method": "POST",
+      "path": "/v1/memories/trace_summarize",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "relay_data",
+      "expectedAuthHeader": "bearer"
+    },
+    {
       "id": "get_catalog",
       "method": "GET",
       "path": "/v1/catalog",
@@ -299,6 +310,94 @@
       "expectedAuthHeader": "bearer"
     },
     {
+      "id": "get_artifact_encoded_query",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art-42",
+      "query": "?cursor=%2f%5c",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "relay_data",
+      "expectedAuthHeader": "bearer"
+    },
+    {
+      "id": "reject_artifact_trailing_slash",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art-42/",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_artifact_empty_segment",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts//art-42",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_artifact_encoded_slash_lower",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art%2f42",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_artifact_encoded_slash_upper",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art%2F42",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_artifact_encoded_backslash_lower",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art%5c42",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_artifact_encoded_backslash_upper",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art%5C42",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_artifact_malformed_percent",
+      "method": "GET",
+      "path": "/v1/opencodex/artifacts/art%2",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
       "id": "get_usage_apikey",
       "method": "GET",
       "path": "/v1/usage",
@@ -357,6 +456,83 @@
       "id": "reject_mgmt_forbidden_refresh_query",
       "method": "GET",
       "path": "/v1/link-management/api/provider-quotas",
+      "query": "?refresh=1",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "get_mgmt_pool_windows",
+      "method": "GET",
+      "path": "/v1/link-management/api/codex-auth/quota/pool-windows",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "relay_management",
+      "expectedAuthHeader": "bearer"
+    },
+    {
+      "id": "head_mgmt_pool_windows",
+      "method": "HEAD",
+      "path": "/v1/link-management/api/codex-auth/quota/pool-windows",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "relay_management",
+      "expectedAuthHeader": "bearer"
+    },
+    {
+      "id": "reject_mgmt_pool_windows_mutation",
+      "method": "PUT",
+      "path": "/v1/link-management/api/codex-auth/quota/pool-windows",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_mgmt_pool_windows_refresh_query",
+      "method": "GET",
+      "path": "/v1/link-management/api/codex-auth/quota/pool-windows",
+      "query": "?refresh=1",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "reject_mgmt_pool_windows_upgrade",
+      "method": "GET",
+      "path": "/v1/link-management/api/codex-auth/quota/pool-windows",
+      "query": "",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": "h2c",
+      "expectedAction": "reject_404",
+      "expectedAuthHeader": "none"
+    },
+    {
+      "id": "get_mgmt_unified_quotas_provider",
+      "method": "GET",
+      "path": "/v1/link-management/api/unified-quotas",
+      "query": "?provider=openai",
+      "hostHeader": "127.0.0.1:10100",
+      "originHeader": null,
+      "upgradeHeader": null,
+      "expectedAction": "relay_management",
+      "expectedAuthHeader": "bearer"
+    },
+    {
+      "id": "reject_mgmt_unified_quotas_refresh_query",
+      "method": "GET",
+      "path": "/v1/link-management/api/unified-quotas",
       "query": "?refresh=1",
       "hostHeader": "127.0.0.1:10100",
       "originHeader": null,
@@ -1096,6 +1272,44 @@
       "expectedDetachOutcome": "surgical_restore",
       "expectedFinalToml": "openai_base_url = \"https://custom.gateway.example/v1\"\n[features]\n# keep\n",
       "expectedFinalCatalog": null
+    }
+  ],
+  "replayRefusalCases": [
+    {
+      "id": "post_not_sent",
+      "method": "POST",
+      "failure": "not_sent",
+      "expectedStatus": 503,
+      "expectedRetryAfter": "1",
+      "expectedShouldRetry": null,
+      "expectedBody": null
+    },
+    {
+      "id": "post_transport_lost",
+      "method": "POST",
+      "failure": "transport_lost",
+      "expectedStatus": 429,
+      "expectedRetryAfter": null,
+      "expectedShouldRetry": "false",
+      "expectedBody": "{\"error\":{\"type\":\"upstream_error\",\"code\":\"upstream_reset_replay_refused\",\"message\":\"The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.\"}}"
+    },
+    {
+      "id": "post_response_refused",
+      "method": "POST",
+      "failure": "response_refused",
+      "expectedStatus": 429,
+      "expectedRetryAfter": null,
+      "expectedShouldRetry": "false",
+      "expectedBody": "{\"error\":{\"type\":\"upstream_error\",\"code\":\"upstream_response_refused\",\"message\":\"The upstream exchange did not complete reliably. The request may already have been processed; automatic replay was stopped.\"}}"
+    },
+    {
+      "id": "get_transport_lost",
+      "method": "GET",
+      "failure": "transport_lost",
+      "expectedStatus": 503,
+      "expectedRetryAfter": "1",
+      "expectedShouldRetry": null,
+      "expectedBody": null
     }
   ]
 }

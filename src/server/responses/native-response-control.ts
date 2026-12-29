@@ -15,7 +15,11 @@ export interface NativeResponseControl {
   configureToolAuthorization?: (active: boolean, names: ReadonlySet<string>, bareNames: ReadonlySet<string>, namelessCallTypes: ReadonlySet<string>, providerExecuted: ReadonlySet<ProviderExecutedCallType>) => void;
   readonly attached: boolean;
   readonly ended: boolean;
-  attach(send: (frame: Record<string, unknown>) => void, fail: (error: Error) => void): () => void;
+  attach(
+    send: (frame: Record<string, unknown>) => void,
+    fail: (error: Error) => void,
+    prepareContinuation?: (frame: Record<string, unknown>) => () => void,
+  ): () => void;
   observe(frame: Record<string, unknown>): boolean;
   steer(frame: Record<string, unknown>): void;
   inject?(frame: Record<string, unknown>): void;
@@ -55,7 +59,6 @@ export function nativeResponseControlMode(frame: Record<string, unknown>, flags:
   return nativeSteeringUnavailableReason(frame, flags.codexNativeSteering) === undefined ? "steering" : undefined;
 }
 
-/** Explain documented execution-mode exclusions without claiming model entitlement. */
 export function nativeSteeringUnavailableReason(frame: Record<string, unknown>, enabled?: boolean): string | undefined {
   if (enabled !== true) return "Native steering is disabled; enable codexNativeSteering and WebSockets for a supported route.";
   if (isInjectionRequest(frame)) return "Multi-agent execution does not support single-agent response.steer; use a later client request.";

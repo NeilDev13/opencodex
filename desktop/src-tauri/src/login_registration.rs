@@ -586,16 +586,15 @@ mod command {
             // writers may hold the test spawn lock longer than this test's timing budget.
             const CHILD: &str = "OCX_LOGIN_COMMAND_DEADLINE_CHILD";
             if std::env::var_os(CHILD).is_none() {
-                let output = crate::process_spawn::with_spawn(|| {
+                let output = crate::process_spawn::output(
                     Command::new(std::env::current_exe().unwrap())
                         .args([
                             "--exact",
                             "login_registration::command::tests::a_command_past_its_deadline_holds_the_only_slot_until_it_ends",
                             "--nocapture",
                         ])
-                        .env(CHILD, "1")
-                        .output()
-                })
+                        .env(CHILD, "1"),
+                )
                 .unwrap();
                 assert!(
                     output.status.success(),
@@ -784,7 +783,8 @@ mod tests {
         }
 
         fn known(&self, path: &Path) -> Option<String> {
-            let path = path.to_str()?.to_string();
+            // The fixture models macOS paths, but Path::join uses the test host's separator.
+            let path = path.to_str()?.replace(std::path::MAIN_SEPARATOR, "/");
             (self.files.contains(&path) || self.links.contains_key(&path)).then_some(path)
         }
     }

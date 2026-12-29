@@ -2,6 +2,7 @@ import { configureSocks5Fetch, socks5ProxyFromEnv } from "../lib/proxy-env";
 import { redactUrlForLog } from "../lib/redact";
 import { join } from "node:path";
 import { DEFAULT_SUBAGENT_MODELS, SUBAGENT_MODELS_VERSION } from "./subagent-models";
+import { HELPER_MODEL_DEFAULTS_VERSION, PROVIDER_DEFAULT_MODELS_VERSION } from "./default-model-versions";
 import { MULTI_AGENT_SURFACE_ADVISORY_VERSION } from "./multi-agent-surface";
 import { DEFAULT_APP_OWNED_MEMORY_BUDGET_BYTES } from "../lib/app-owned-memory";
 import { describeProxyForLog, readWindowsSystemProxy, type WindowsProxyRegistryReader } from "../lib/windows-system-proxy";
@@ -58,6 +59,8 @@ export function getDefaultConfig(): OcxConfig {
     defaultProvider: "openai",
     subagentModels: [...DEFAULT_SUBAGENT_MODELS],
     subagentModelsVersion: SUBAGENT_MODELS_VERSION,
+    providerDefaultModelsVersion: PROVIDER_DEFAULT_MODELS_VERSION,
+    helperModelDefaultsVersion: HELPER_MODEL_DEFAULTS_VERSION,
     // v1 is the shipped surface while a v2 native-to-routed task is undeliverable
     // ciphertext. Written explicitly rather than left absent, because an absent key
     // means base everywhere else. A fresh install starts already acknowledged: there is
@@ -170,16 +173,8 @@ function configuredNoProxyEntries(config: OcxConfig): string[] {
   return entries.map(entry => entry.trim()).filter(Boolean);
 }
 
-/**
- * Mirror `config.proxy` into HTTP(S)_PROXY env vars. Bun fetch consumes them natively; transports
- * such as the ChatGPT upstream WebSocket select the same environment explicitly. User-set HTTP(S)_PROXY
- * variables win; config fills missing scheme proxies, which take precedence over ALL_PROXY for WS.
- * localhost/127.0.0.1 are appended to NO_PROXY so the CLI's own health checks and
- * running-proxy API calls stay direct. Call once per process entry that makes outbound provider
- * requests (server start, catalog sync). `announce` prints the one-line startup banner naming
- * the outbound proxy actually in effect; only server start passes it, because on catalog sync
- * that line is noise. The URL is redacted because a proxy URL can carry credentials.
- */
+// Mirror `config.proxy` into HTTP(S)_PROXY env vars. Bun fetch consumes them natively; transports
+// such as the ChatGPT upstream WebSocket select the same environment explicitly.
 export function applyProxyEnv(config: OcxConfig, announce = false): void {
   applyProxyEnvWith(config);
   if (!announce) return;

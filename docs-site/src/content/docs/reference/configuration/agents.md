@@ -19,19 +19,17 @@ for configuration and snapshot lifetime details.
 
 ### Astra roster upgrade
 
-On the first start after upgrading, existing `subagentModels` lists receive
-`gpt-6-astra` first. The first four unique non-Astra choices are retained and the
-old fifth choice is dropped. If `gpt-5.5` is retained, it moves to the end.
-The previous default list therefore becomes Astra, Sol, Terra, Luna, 5.5.
-An unset legacy list receives the current defaults; an explicit empty legacy list becomes
-`["gpt-6.2-astra"]` after all migrations. Existing Astra entries are not duplicated.
+The version 1 step (stored `subagentModelsVersion < 1`) prepends `gpt-6-astra` to an existing
+`subagentModels` list, keeping the first four unique non-Astra choices (moving `gpt-5.5` to the end)
+and replacing an explicit empty legacy list with `["gpt-6-astra"]`, which later steps advance to
+`["gpt-6.3-astra"]`. An unset legacy list receives the current defaults; existing Astra entries are
+not duplicated.
 
-The current default is `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna`. On the first
-start after upgrading, a stored list is cleaned of retired rows: `gpt-5.6-sol` and
-`gpt-5.6-luna` become `gpt-6-sol` and `gpt-6-luna` in the same position, and every
-other `gpt-5.5` or `gpt-5.6` model is removed. Ids with a `/` (routed
-`provider/model` or account-qualified choices) are left as written. A list that
-held only retired rows receives the current default; an empty list stays empty.
+The current default is `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna`. The version 2 step (`< 2`)
+cleans retired rows: `gpt-5.6-sol` and `gpt-5.6-luna` become `gpt-6-sol` and `gpt-6-luna` in place,
+and every other `gpt-5.5` or `gpt-5.6` model is removed. Ids with a `/` (routed `provider/model` or
+account-qualified choices) are left as written. A list that held only retired rows receives the
+current default; an already-migrated empty list (`subagentModelsVersion >= 1`) stays empty.
 
 GPT-6.1 Sol replaced GPT-6 Sol as the default on September 30, 2026. On the first start
 after that upgrade, a bare `gpt-6-sol` in a stored list becomes `gpt-6.1-sol` in the same
@@ -39,10 +37,11 @@ position (without a duplicate if 6.1 Sol is already listed). GPT-6 Sol stays ava
 back afterwards and it stays.
 
 The version 4 upgrade replaces bare `gpt-6-astra` and `gpt-6.1-sol` with `gpt-6.2-astra`
-and `gpt-6.2-sol` in place and removes duplicates. Qualified model IDs retain their spelling.
-You can select the earlier models again after the upgrade.
+and `gpt-6.2-sol` in place and removes duplicates. The version 5 upgrade advances bare
+`gpt-6.2-astra` to `gpt-6.3-astra` in place and removes duplicates. Qualified model IDs retain
+their spelling. You can select the earlier models again after the upgrade.
 
-The internal `subagentModelsVersion` marker (currently `4`) makes each step a
+The internal `subagentModelsVersion` marker (currently `5`) makes each step a
 one-time upgrade. Afterwards you can reorder, remove Astra, or save an empty list
 without startup changing your choices again. Disabled models remain disabled. Astra availability
 still depends on upstream support for your account.
@@ -51,24 +50,26 @@ still depends on upstream support for your account.
 | --- | --- | --- | --- |
 | `multiAgentMode?` | `"v1" \| "default" \| "v2" \| "v2-plaintext"` | `"default"` | `v1` stamps every catalog model as v1; `v2` stamps every model as v2. `default` restores upstream pins (Sol/Terra v2, Luna v1) and otherwise follows the native `multi_agent_v2` flag. `v2-plaintext` also enables experimental plaintext task delivery and disables the global override. Catalog pins apply to new sessions; enabled compilation also affects subsequent eligible requests from existing V2 sessions. |
 | `keepNativeChatGptOnV1?` | `boolean` | `false` | When `multiAgentMode` is `"v2"`, disable the global V2 override, stamp ChatGPT-native rows as v1, and keep routed rows on v2. Codex resolves the global override before catalog pins, so both parts are required for a ChatGPT parent to spawn routed children without backend-encrypted tasks ([#92](https://github.com/lidge-jun/opencodex/issues/92)). Ignored in `v1` and `default`. |
-| `subagentModels?` | `string[]` | `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna` | Up to five bare native, account-qualified `<selector>/<native-openai-model>`, or routed `provider/model` ids featured first in the sub-agent picker. The dashboard offers bare native and routed ids as new choices and preserves already-configured exact account-qualified ids when saving, including ids unavailable in the current catalog. To add a new exact account-qualified id, use `ocx agent subagents set` or edit the configuration. After the [one-time Astra upgrade](#astra-roster-upgrade), an explicit empty list is preserved. |
+| `multiAgentModeByModel?` | `Record<string, "v1" \| "v2" \| "v2-plaintext">` | `{}` | Gives single catalog models their own surface, keyed by model id (`gpt-6.2-sol`, `provider/model`). A listed model uses its value for new sessions; every other model follows `multiAgentMode`. `v2-plaintext` puts the model on v2 and compiles its native v2 task messages to plaintext, with the same acknowledgement as the mode. A `v1` entry needs the global V2 override off, because Codex resolves that override before catalog pins: an explicit mode turns it off for you, and `default` refuses the entry while it is on. Set entries with `ocx v2 model-mode`. |
+| `subagentModels?` | `string[]` | `gpt-6.3-astra`, `gpt-6.2-sol`, `gpt-6-luna` | Up to 16 bare native, account-qualified `<selector>/<native-openai-model>`, or routed `provider/model` ids featured first in the sub-agent picker. The dashboard offers bare native and routed ids as new choices and preserves already-configured exact account-qualified ids when saving, including ids unavailable in the current catalog. To add a new exact account-qualified id, use `ocx agent subagents set` or edit the configuration. After the [one-time Astra upgrade](#astra-roster-upgrade), an explicit empty list is preserved. |
 | `injectionModel?` | `string` | — | Preferred native or routed sub-agent model used in proxy-authored v2 delegation guidance. |
 | `injectionEffort?` | `string` | — | Preferred effort (`low` through `ultra`), meaningful only with `injectionModel`. |
 | `injectionPrompt?` | `string` | — | Replaces the built-in v2 guidance body. Supports `{{model}}`, `{{effort}}`, `{{roster}}`, and `{{fallback}}`. A configured `injectionModel` is sufficient to render the custom prompt. |
+| `subagentAnyModel?` | `boolean` | — (off) | Sends every session that can start sub-agents the id of each enabled catalog model, with rules for matching a name such as "Astra 6.3". Independent of `multiAgentGuidanceEnabled`. See [Any model](/guides/sub-agent-surface/#any-model). |
 | `multiAgentGuidanceEnabled?` | `boolean` | `true` | Controls only opencodex-authored v1/v2 developer guidance; it does not change native agent defaults, tools, routing, rosters, or effort caps. |
 | `syncCodexSubagentDefaults?` | `boolean` | `false` | Opt into writing `injectionModel` and optional `injectionEffort` as Codex's native defaults during sync/restart. Requires `injectionModel`. |
 | `subagentModelFallback?` | `string[]` | `[]` | Priority-ordered global fallback models for spawned child turns. |
 | `subagentModelFallbackByModel?` | `Record<string, string[]>` | `{}` | Per-primary-model fallback chains, keyed by the requested primary model id. This is the supported home for per-role fallback metadata; `model_fallback` inside Codex agent TOML makes Codex 0.146+ skip the role (#1190). |
 | `subagentModelFallbackPollMs?` | `number` | `60000` | Availability-probe cache interval. Values below 1000 ms fall back to the default. |
-| `codexRoleTiers?` | `{ fast?, standard?, frontier?: string[] }` | — | Capability tier of named models for [role auto-assign](/guides/integrations/#auto-assign). Listed models take that tier; other models are tiered by measured score in the role's domain when two or more have one, without requiring prices. Equal scores share a tier. Otherwise price tiering excludes unpriced, unlisted models. |
-| `codexRoleCapability?` | `{ artificialAnalysis?: { apiKey?: string } }` | No measured source | Measured-score source for [role auto-assign](/guides/integrations/#auto-assign). Artificial Analysis uses your API key (literal, `${ENV}` or keychain reference) once per day to read its free model list, every domain scored by its Intelligence Index; scores stay out of the response. Missing or unavailable data falls back to configured tiers and prices. A retired `huggingFace` key is ignored. |
+| `codexRoleTiers?` | `{ fast?, standard?, frontier?: string[] }` | — | Capability tier of named models for [role auto-assign](/guides/integrations/#auto-assign). Listed models take that tier; other models are tiered by measured score in the role's domain when two or more have one, without requiring prices. Equal scores share a tier. Otherwise a known model family sets the tier, and price tiers the rest, excluding unpriced ones. Delegation **Suggest** uses the same tiers. |
+| `codexRoleCapability?` | `{ artificialAnalysis?: { apiKey?: string } }` | No measured source | Measured-score source for [role auto-assign](/guides/integrations/#auto-assign). Artificial Analysis uses your API key (literal, `${ENV}` or keychain reference) once per day to read its free model list, every domain scored by its Intelligence Index; scores stay out of the response. Missing or unavailable data falls back to configured tiers, model families and prices. A retired `huggingFace` key is ignored. |
 | `effortCap?` | `string` | — | Hard ceiling for qualifying v2 main turns and marked spawned-child turns. Accepts `low` through `ultra`. |
 | `subagentEffortCap?` | `string` | — | Additional ceiling for spawned-child turns only. When both caps apply, the lower wins. |
 | `plaintextV2AgentMessages?` | `boolean` | — (unset) | Experimental opt-in. Explicit `true` or `multiAgentMode: "v2-plaintext"` asks eligible native ChatGPT v2 parents to emit `spawn_agent`, `send_message`, and `followup_task` message arguments as plaintext. See [Plaintext v2 agent messages](#plaintext-v2-agent-messages). |
 | `agentTaskRecovery?` | `object` | — | Experimental opt-in recovery for backend-encrypted v2 tasks sent to routed providers. Disabled unless `enabled: true`; see [Encrypted v2 task recovery](#encrypted-v2-task-recovery). |
 
 Manage the surface with the dashboard or
-`ocx v2 status|on|off|mode <v1|default|v2|v2-plaintext>|keep-native-v1 <on|off>|threads <n>|mode-hint <text|--clear>`; entering `v2-plaintext` requires `--acknowledge-plaintext-agent-messages`.
+`ocx v2 status|on|off|mode <v1|default|v2|v2-plaintext>|model-mode <model> <v1|v2|v2-plaintext|default>|keep-native-v1 <on|off>|threads <n>|mode-hint <text|--clear>`; entering `v2-plaintext`, as the mode or for one model, requires `--acknowledge-plaintext-agent-messages`.
 Catalog pin changes apply to new sessions; the plaintext compiler follows the current setting for eligible requests, including later requests from existing V2 sessions. `maxConcurrentThreadsPerSession` is a `PUT /api/v2` field, not a
 `config.json` key; `ocx v2 threads <n>` writes `max_concurrent_threads_per_session` under
 `[features.multi_agent_v2]` in Codex's `$CODEX_HOME/config.toml` after v2 is enabled.
@@ -124,7 +125,7 @@ While a Codex CLI update owns the installation, the toggle returns retryable HTT
 
 ## Roster and guidance
 
-The effective v2 roster is the configured, picker-visible, priority-sorted first five models that
+The effective v2 roster is the configured, picker-visible, priority-sorted first 16 models that
 are present in the injected catalog and are not explicitly marked `"disabled"`. An explicit `"v2"`
 pin supports recursive workers; `"v1"`, `null`, and absent pins remain eligible as leaf workers.
 Excluded entries remain in configuration so they can become eligible later.
@@ -135,7 +136,8 @@ Surface detection uses tool shape. A namespaced `spawn_agent` with `send_input`,
 
 V1 guidance is proactive text only at `max` or `ultra`. V2 receives a proxy-authored developer
 message only when a preferred model, eligible roster, or fallback chain exists. Built-in v2 guidance
-has a 700-character budget and drops the roster first if necessary. Guidance is deduplicated across
+has a 700-character budget. A roster that does not fit loses its last models first, and the text
+says how many were left out. Guidance is deduplicated across
 replay prefixes and inserted before a trailing `compaction_trigger`.
 
 Both built-in v2 subagent guidance and custom `injectionPrompt` bodies use
@@ -202,11 +204,13 @@ on a mid-thread model switch.
 ## Plaintext v2 agent messages
 
 `plaintextV2AgentMessages` is unset in a fresh config. Explicit `true` or the separately selected `multiAgentMode: "v2-plaintext"` enables this experimental path. The mode also sets V2 catalog pins while disabling the global override; existing chat history is not rewritten. Enter through the dashboard confirmation or `ocx v2 mode v2-plaintext --live --acknowledge-plaintext-agent-messages`. The mode does not overwrite the independent boolean, so leaving it restores that boolean's prior behavior. The compiler follows the current setting for subsequent eligible canonical ChatGPT requests, including existing V2 sessions. It does not decrypt existing ciphertext or rewrite stored history. Disabling it does not delete copies already retained in history, provider requests, or local response/debug state.
-The caller must use the Responses wire, and the final destination must use the canonical ChatGPT
-Codex forward transport: `adapter: "openai-responses"`, `authMode: "forward"`, and the exact base URL
-`https://chatgpt.com/backend-api/codex`. OpenAI API-key providers, custom OpenAI-compatible
-gateways, routes whose final destination is another provider, and non-Responses callers are never
-rewritten.
+By default the caller must use Responses and the final destination must be the canonical ChatGPT
+Codex forward transport. To test **new** V2 messages generated by a child running on the official
+OpenAI API, also set `OPENCODEX_EXPERIMENTAL_API_V2_PLAINTEXT=1` in the proxy process. The
+existing plaintext setting must also be enabled for the sending model. Only a key-authenticated
+`openai-responses` adapter posting to `https://api.openai.com/v1/responses` is added by this
+switch. Child replies can then be readable by the receiving provider and retained in history.
+Custom gateways remain excluded; neither switch decodes earlier messages.
 
 For an eligible v2 request, opencodex recognizes the catalog by a top-level `collaboration`
 namespace with a direct `spawn_agent` child. The catalog can be in top-level `tools`, or in the
@@ -282,6 +286,16 @@ model output, not a cryptographically verified plaintext, so byte-for-byte fidel
 guaranteed. A scoped cache miss may add an authenticated ChatGPT request, consume account quota, and
 add latency before the routed request. Concurrent requests for the same scoped task share one
 recovery request. Startup prints a warning whenever the feature is enabled.
+
+When a routing profile moves to its next candidate, that candidate receives the readable task, as the
+first one does. opencodex makes at most one recovery for the whole request and remembers its failure.
+The ChatGPT credentials are not passed to any candidate, and a candidate that is skipped or refused by
+the fallback rules does not receive the task.
+
+Two limits apply to a candidate that cannot read the encrypted task itself, which is the usual case for
+a routed provider. If the ChatGPT login expires before the next candidate is tried, that candidate is not
+contacted and the client gets HTTP 400 `unreadable_encrypted_agent_task`. A task that comes only from the
+stored history of an earlier response can be recovered only for the first candidate.
 
 Admission and retention are deliberately narrow:
 

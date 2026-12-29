@@ -1,10 +1,153 @@
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, writeFileSync } from "node:fs";
+import { spawnWithResult } from "../helpers/update-mutation-spawn";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { createTempHome } from "../helpers/temp-home";
 import { automaticUpdateLauncherSupported, packageOnlyUpdateSucceeded, prepareWorkerUpdateHome } from "../../src/update/job-update-home";
 import { join } from "node:path";
-import { readUpdateJob, runGuiUpdateWorker } from "../../src/update/job";
+import { readUpdateJob, runGuiUpdateWorker, updateJobPath } from "../../src/update/job";
+import { dashboardStopFailureMessage, dashboardStopMarker, GUI_UPDATE_FAILURE_NEXT_STEP, takeDashboardStopToken } from "../../src/update/update-failure-guidance.mjs";
+import { planWindowsTrayUpdate } from "../../src/update/tray-update-plan.mjs";
 import type { UpdateServiceHomeAuthority } from "../../src/update/service-home-policy.mjs";
+
+// Without the check under test the worker goes on to stop and replace things. So this asks for no restart, whose
+// default would end every OpenCodex process on the configured port, names a dead port, and records every seam.
+// The finished snapshot shows that only the check stops the worker, and that what follows it is all replaced here.
+test.each([
+  ["npm", "stops nothing while a state restore is unfinished", "in-progress", []],
+  ["bun", "stops nothing while a state restore is unfinished", "in-progress", []],
+  ["npm", "goes on after a finished snapshot", "complete", ["tray", "update"]],
+  ["bun", "goes on after a finished snapshot", "complete", ["tray", "update"]],
+] as const)("a %s dashboard update %s", async (installer, _name, state, expected) => {
+  const box = createTempHome("ocx-update-unfinished-restore-");
+  try {
+    const attempt = join(box.root, "backups", "update-attempt-0001");
+    mkdirSync(attempt, { recursive: true });
+    writeFileSync(join(attempt, "update-snapshot-fence.json"), JSON.stringify({ schema: 1, attemptId: "attempt-0001", state }));
+    writeFileSync(join(box.root, "config.json"), JSON.stringify({ port: 1 }));
+    const reached: string[] = [];
+    const reach = <T>(name: string, value: T) => () => { reached.push(name); return value; };
+    await runGuiUpdateWorker("unfinished-restore", "latest", false, {
+      checkForUpdateFn: () => ({ currentVersion: "1.0.0", latestVersion: "1.0.1", channel: "latest",
+        installer, updateAvailable: true, canUpdate: true, command: "ocx update", releaseNotesUrl: "" }),
+      platform: "win32",
+      integrityFn: () => ({ ok: true, integrity: "sha512-fixture" }),
+      cachePreflightFn: () => ({ ok: true, reason: "" }),
+      serviceHomeAuthorityFn: () => ({ kind: "same" }),
+      launcherSupportsUpdateHomeFn: () => true,
+      trayHandoffFn: reach("tray", planWindowsTrayUpdate({})),
+      trayCommandFn: reach("tray command", { status: 0, signal: null }),
+      runCommandFn: reach("update", { status: 0, signal: null }),
+      spawnMutationFn: spawnWithResult(reach("spawn", { status: 0, signal: null })),
+      restartIo: {
+        serviceInstalledFn: () => false, listListenPidsFn: () => [], readPidFn: () => null,
+        waitForPort: async () => { reached.push("port reclaim"); return false; },
+        killProxyFn: reach("kill", undefined) as never,
+        runService: reach("service", { status: 0 }),
+        stopServiceWrappersFn: reach("service stop", false),
+        restartServiceManagerFn: async () => { reached.push("service manager"); return "refused"; },
+        restartAfterUpdateFn: async () => { reached.push("restart"); return false; },
+      },
+    });
+    expect(reached).toEqual([...expected]);
+    expect(readUpdateJob("unfinished-restore")).toMatchObject(expected.length ? { status: "succeeded", restarted: false }
+      : { status: "failed", restarted: false, error: expect.stringContaining("Update refused") });
+  } finally { box.remove(); }
+});
+
+test.each(["npm", "pnpm"] as const)("a failed %s dashboard update reports the checked Windows stop before package replacement", async installer => {
+  const box = createTempHome("ocx-update-stop-report-");
+  try {
+    let token: string | null = null;
+    await runGuiUpdateWorker("stop-report", "latest", false, {
+      checkForUpdateFn: () => ({ currentVersion: "1.0.0", latestVersion: "1.0.1", channel: "latest",
+        installer, updateAvailable: true, canUpdate: true, command: "ocx update", releaseNotesUrl: "" }),
+      platform: "win32",
+      integrityFn: () => ({ ok: true, integrity: "sha512-fixture" }),
+      cachePreflightFn: () => ({ ok: true, reason: "" }),
+      serviceHomeAuthorityFn: () => ({ kind: "same" }),
+      launcherSupportsUpdateHomeFn: () => true,
+      resolvePnpmOwnerFn: () => ({ ok: true, owner: { commandPath: "/fixture/pnpm", packagePath: "/fixture/package",
+        globalDir: "/fixture/global", globalRoot: "/fixture/root", globalBinDir: "/fixture/bin" } }),
+      resolvePnpmActiveLauncherFn: () => null,
+      trayHandoffFn: () => planWindowsTrayUpdate({}),
+      spawnMutationFn: spawnWithResult((node, args) => {
+        const argv = [node, ...args];
+        token = takeDashboardStopToken(argv, "win32");
+        expect(token).toMatch(/^[0-9a-f]{32}$/);
+        expect(argv.at(-1)).toBe("--update-worker-result");
+        const report = { schema: "ocx-stop/1", ok: false, outcome: "failed", exitCode: 1,
+          serviceStopReason: "unverified-budget", message: "private-child-detail" };
+        const marker = dashboardStopMarker(token, { status: 1, signal: null, stdout: JSON.stringify(report) });
+        return { status: 1, signal: null, stdout: "private-launcher-output\n" + marker + "\n", stderr: "private-vendor-output" };
+      }),
+    });
+    const job = readUpdateJob("stop-report");
+    expect(job?.error).toContain("remaining time");
+    expect(job?.exitCode).toBe(1);
+    const persisted = readFileSync(updateJobPath(), "utf8");
+    expect(persisted).not.toContain(token!);
+    expect(persisted).not.toMatch(/private-(child|launcher|vendor)-/);
+  } finally { box.remove(); }
+});
+
+test.each(["access-denied", "evidence-unreadable", "unbound-wrapper"] as const)(
+  "a %s stop refusal keeps fixed guidance and claims no unchanged package state",
+  async reason => {
+    const box = createTempHome("ocx-update-stop-partial-");
+    try {
+      await runGuiUpdateWorker(`stop-partial-${reason}`, "latest", false, {
+        checkForUpdateFn: () => ({ currentVersion: "1.0.0", latestVersion: "1.0.1", channel: "latest",
+          installer: "npm", updateAvailable: true, canUpdate: true, command: "ocx update", releaseNotesUrl: "" }),
+        platform: "win32",
+        integrityFn: () => ({ ok: true, integrity: "sha512-fixture" }),
+        cachePreflightFn: () => ({ ok: true, reason: "" }),
+        serviceHomeAuthorityFn: () => ({ kind: "same" }),
+        launcherSupportsUpdateHomeFn: () => true,
+        trayHandoffFn: () => planWindowsTrayUpdate({}),
+        spawnMutationFn: spawnWithResult((node, args) => {
+          const argv = [node, ...args];
+          const token = takeDashboardStopToken(argv, "win32");
+          expect(token).toMatch(/^[0-9a-f]{32}$/);
+          const report = { schema: "ocx-stop/1", ok: false, outcome: "failed", exitCode: 1, serviceStopReason: reason };
+          const marker = dashboardStopMarker(token, { status: 1, signal: null, stdout: JSON.stringify(report) });
+          return { status: 1, signal: null, stdout: "C:\\Users\\private\\launcher\n" + marker + "\n", stderr: "private-stderr-detail" };
+        }),
+      });
+      const job = readUpdateJob(`stop-partial-${reason}`);
+      expect(job).toMatchObject({ status: "failed", exitCode: 1, error: dashboardStopFailureMessage(reason) });
+      expect(job?.error).not.toMatch(/nothing\s+(?:was\s+|has\s+been\s+)?(?:changed|replaced)/i);
+      const persisted = readFileSync(updateJobPath(), "utf8");
+      expect(persisted).not.toContain("private");
+      expect(persisted).not.toContain("C:\\\\Users");
+    } finally { box.remove(); }
+  },
+);
+
+test("unknown dashboard update output keeps the generic CLI fallback without leaking raw output", async () => {
+  const box = createTempHome("ocx-update-unknown-output-");
+  try {
+    await runGuiUpdateWorker("unknown-output", "latest", false, {
+      checkForUpdateFn: () => ({ currentVersion: "1.0.0", latestVersion: "1.0.1", channel: "latest",
+        installer: "npm", updateAvailable: true, canUpdate: true, command: "ocx update", releaseNotesUrl: "" }),
+      platform: "win32",
+      integrityFn: () => ({ ok: true, integrity: "sha512-fixture" }),
+      cachePreflightFn: () => ({ ok: true, reason: "" }),
+      serviceHomeAuthorityFn: () => ({ kind: "same" }),
+      launcherSupportsUpdateHomeFn: () => true,
+      trayHandoffFn: () => planWindowsTrayUpdate({}),
+      spawnMutationFn: spawnWithResult((node, args) => {
+        const argv = [node, ...args];
+        expect(takeDashboardStopToken(argv, "win32")).toMatch(/^[0-9a-f]{32}$/);
+        return { status: 1, signal: null, stdout: "C:\\Users\\private\\path vendor output", stderr: "private-stderr-detail" };
+      }),
+    });
+    const job = readUpdateJob("unknown-output");
+    expect(job).toMatchObject({ status: "failed", exitCode: 1, error: `update command failed (1). ${GUI_UPDATE_FAILURE_NEXT_STEP}` });
+    const persisted = readFileSync(updateJobPath(), "utf8");
+    expect(persisted).not.toContain("private");
+    expect(persisted).not.toContain("C:\\\\Users");
+  } finally { box.remove(); }
+});
 
 test("an old delegated launcher is refused before automatic update starts", async () => {
   const box = createTempHome("ocx-update-home-worker-");

@@ -162,7 +162,6 @@ describe("token guardian", () => {
     const mock = mockFetchOk(OK_TOKEN);
     writeConfig({
       tokenGuardian: { enabled: true, tickSeconds: 60, leadSeconds: 60 },
-      // no explicit refreshPolicy → falls back to the built-in "disabled" default for anthropic
       providers: { anthropic: { adapter: "anthropic", baseUrl: "https://api.anthropic.com", authMode: "oauth" } },
     });
     await saveCredential("anthropic", { access: "a", refresh: "r", expires: Date.now() + 5_000 });
@@ -273,7 +272,7 @@ describe("token guardian", () => {
 
     expect(res.refreshed).toEqual([]);
     expect(res.warmed).toContain("codex:acct-warm");
-    expect(mock.body()).toMatchObject({ model: "gpt-5.6-luna", input: WARMUP_INPUT, stream: true, store: false });
+    expect(mock.body()).toMatchObject({ model: "gpt-6-luna", input: WARMUP_INPUT, stream: true, store: false });
     expect(readCodexAccountRecord("acct-warm")?.lastCodexValidationStatus).toBe("ok");
     expect(readCodexAccountRecord("acct-warm")?.lastCodexValidatedAt).toBeGreaterThan(Date.now() - 30_000);
   });

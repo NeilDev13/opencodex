@@ -1,13 +1,3 @@
-/**
- * Production host integration for CL-03 trusted exact-route execution.
- *
- * Issues a host-recognized `TrustedLabRouteExecutor` that routes provider traffic
- * through the CL-03 credential lease, pinned transport, and observation normalization
- * pipeline. Secret material stays outside Lab modules.
- *
- * @internal host integration only
- */
-import { resolveEnvValue } from "../config";
 import { resolveProviderApiKey } from "../providers/key-store";
 import {
   getValidAccessTokenSnapshot,
@@ -27,6 +17,7 @@ import type { LabRouteContext } from "../lab/live/types";
 import { createLabAuthorizedPinnedSender } from "./lab-live-pinned-sender";
 import { createHostIssuedLabRouteExecutor } from "./lab-live-host";
 import type { TrustedLabRouteExecutor } from "../lab/live/types";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 
 const CREDENTIAL_HEADER = /(authorization|api[-_]?key|token|secret|credential|cookie)/i;
 
@@ -99,17 +90,15 @@ export async function buildLabProviderAuthHeaders(
   }
 
   if (provider.headers) {
-    for (const [name, value] of Object.entries(provider.headers)) {
+    for (const [name, value] of Object.entries(resolveProviderHeaders(provider.headers))) {
       if (CREDENTIAL_HEADER.test(name)) continue;
-      const resolved = resolveEnvValue(value);
-      headers[name] = typeof resolved === "string" ? resolved : value;
+      headers[name] = value;
     }
   }
 
   return headers;
 }
 
-/** Create the process-local trusted CL-03 route executor for Lab automation dispatch. */
 export function createProductionLabRouteExecutor(
   deps: ProductionLabRouteExecutorDeps,
 ): TrustedLabRouteExecutor {

@@ -60,6 +60,14 @@ const DISPOSITIONS: Readonly<Record<string, Disposition>> = {
     warmed: true,
     why: "the isolated quarantine fixture loads the StepCode session registry and its runtime imports",
   },
+  "tests/ci-workflows/ci-batch-runner-large-selection.test.ts": {
+    warmed: false,
+    why:
+      "Its children invoke bash/Git Bash running scripts/ci/run-bun-test-batches.sh with a "
+      + "shell stub for bun, so no repository TypeScript/JavaScript module graph loads in the "
+      + "child and an import scan would fail closed. The INTERNAL_DEADLINE_MS spawnSync bound "
+      + "exists to catch the Git Bash 5.2 64 KiB here-string pipe self-deadlock promptly.",
+  },
   "tests/ci-workflows/ci-gui-typecheck-gate.test.ts": {
     warmed: false,
     why:
@@ -92,6 +100,10 @@ const DISPOSITIONS: Readonly<Record<string, Disposition>> = {
   "tests/cli/cli-update-badge.test.ts": {
     warmed: true,
     why: "the badge child loads the same src/cli/index.ts static graph as the other ocx commands",
+  },
+  "tests/clients/client-catalog-adjustment.test.ts": {
+    warmed: true,
+    why: "every sync and disconnect child loads the same src/client/connect graph",
   },
   "tests/clients/client-connect.test.ts": {
     warmed: true,

@@ -17,16 +17,10 @@ import { chatSuccess } from "../helpers/combo-failover-upstream";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { withStubbedProviderFetch } from "../helpers/catalog-provider-fetch";
 
-// These configs contain only synthetic providers; use their fetch stubs on the pinned transport too.
+// These synthetic providers own their fetch executor, so leave production egress overrides unset.
 const handleResponses: typeof dispatchResponses = (request, config, ...args) =>
   dispatchResponses(request, withStubbedProviderFetch(config), ...args);
 
-/**
- * Rejected-rung learning on the request path: a rung the catalog advertises can still be refused
- * upstream because the ladder describes the model, not this account's entitlement (max on
- * muse-spark-1.3-contributor needs an active Muse Code subscription). The pipeline must learn the
- * refusal, replay once at the next published rung, and never replay an unrelated 400.
- */
 
 const originalFetch = globalThis.fetch;
 const originalOpenCodexHome = process.env.OPENCODEX_HOME;
@@ -316,6 +310,22 @@ describe("rejected reasoning rungs", () => {
     expect(logCtx.activeAttempt?.recoveryKinds).toEqual(["reasoning-effort-downgrade"]);
   });
 
+  test("native no-retry refusal learns the unsupported effort without resending", async () => {
+    writeSnapshot(["low", "high", "max"]);
+    const cfg = passthroughConfig();
+    let sends = 0;
+    globalThis.fetch = (async () => {
+      sends++;
+      return new Response(REFUSAL, { status: 400,
+        headers: { "content-type": "application/json", "x-should-retry": "false" } });
+    }) as typeof fetch;
+    const response = await handleResponses(request(true), cfg, { model: "", provider: "" });
+    await response.text();
+    expect(sends).toBe(1);
+    expect(response.status).toBe(400);
+    expect(isReasoningEffortLearnedUnsupported(cfg.providers.first, MODEL, "max")).toBe(true);
+  });
+
   test("replays once on the Responses passthrough path", async () => {
     writeSnapshot(["low", "high", "max"]);
     const outbound: Array<Record<string, unknown>> = [];
@@ -396,8 +406,6 @@ describe("rejected reasoning rungs", () => {
     },
   );
 
-  // The guard used to live inside the generic `recovery:` loop, so every `continue recovery`
-  // handed the turn a fresh downgrade budget and one request could walk the ladder down.
   test("downgrades at most once even when the replay is refused again", async () => {
     writeSnapshot(["low", "medium", "high", "max"]);
     const outbound: Array<Record<string, unknown>> = [];
@@ -1161,13 +1169,6 @@ describe("rejected reasoning rungs", () => {
   );
 });
 
-/**
- * Canonical effort refusals from real upstreams (#8173). Each one names reasoning effort through
- * its structured param, its prose, or both, and quotes the refused rung. The classifier used to
- * read the leading diagnostic adjective ("Unsupported parameter") or the quoted rung
- * ("Unsupported value: 'max'") as a competing field, so every one of these was terminal even
- * with a structured `param: reasoning_effort`.
- */
 const CANONICAL_EFFORT_REFUSALS = [
   [
     "openai unsupported_value for a max rung",

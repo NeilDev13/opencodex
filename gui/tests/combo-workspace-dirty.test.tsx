@@ -1,15 +1,18 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act, StrictMode } from "react";
+import { flushSync } from "react-dom";
 import type { Root } from "react-dom/client";
-import { type ComboItem, draftEquals, providerQuotaStatesFromReports, toPutBody } from "../src/combo-workspace-data";
+import { type ComboItem, draftEquals, parseComboList, providerQuotaStatesFromReports, toPutBody } from "../src/combo-workspace-data";
 import ComboWorkspace from "../src/components/ComboWorkspace";
+import { AddComboModal } from "../src/components/combo-workspace-add-modal";
 import { ComboRoutingEditor } from "../src/components/combo-workspace-fallback";
 import { applySavedTargetOrder, mergeComboDraft } from "../src/components/combo-workspace-merge";
 import { LanguageProvider } from "../src/i18n/provider";
+import { chooseOption, selectTrigger } from "./helpers/custom-select";
 
-const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 
 const combos: ComboItem[] = [
@@ -38,25 +41,11 @@ const combos: ComboItem[] = [
 ];
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(globals.map((key) => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperty(testWindow.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
-    .IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ navigatorLanguage: "en-US" });
+  testWindow = dom.window;
 });
 
-afterEach(() => {
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
-  }
-});
+afterEach(async () => { await dom.teardown(); });
 
 async function flushTimers() {
   await act(async () => {
@@ -77,6 +66,78 @@ function railButton(container: HTMLElement, model: string): HTMLButtonElement {
   return button;
 }
 
+test("target speed rules can be created, reloaded, edited, and cleared", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = dom.trackRoot(createRoot(container));
+  const primary = { provider: "openai", model: "gpt-5", clientKey: "ct-primary" };
+  const fallback = { provider: "api", model: "backup", clientKey: "ct-backup" };
+  const initialDraft = { ...combos[0]!, targets: [primary, fallback] };
+  const providerQuotaStates = {};
+  const providers = [{ name: "openai" }, { name: "api" }];
+  const models = [{ provider: "openai", id: "gpt-5" }, { provider: "openai", id: "replacement" }, { provider: "api", id: "backup" }];
+  const writes: ReturnType<typeof toPutBody>[] = [];
+  const onSave = (item: ComboItem, stored?: ComboItem | null) => {
+    const body = toPutBody(item, { stored });
+    writes.push(body);
+    const [saved] = parseComboList({ combos: [{ ...body.combo, id: item.id }] });
+    return { ok: true, item: saved! };
+  };
+  const policy = () => [...container.querySelectorAll<HTMLButtonElement>('[role="switch"]')]
+    .find(button => button.textContent === "Set speeds per target")!;
+  const tier = (index: number, speed: "fast" | "ultrafast") =>
+    container.querySelectorAll<HTMLInputElement>(`input[type="checkbox"][value="${speed}"]`)[index]!;
+  try {
+    await act(async () => root.render(<LanguageProvider>
+      <AddComboModal existingIds={[]} existingAliases={[]} providerMap={{ openai: {}, api: {} }}
+        providerQuotaStates={providerQuotaStates} providers={providers} models={models}
+        initialDraft={initialDraft} onClose={() => {}} onSubmit={async item => onSave(item, null)} />
+    </LanguageProvider>));
+    expect(policy().getAttribute("aria-checked")).toBe("false");
+    await act(async () => { policy().click(); });
+    await act(async () => { tier(0, "fast").click(); });
+    await act(async () => { tier(0, "ultrafast").click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>("dialog .cwi-modal-actions .btn-primary")!.click(); });
+    expect(writes[0]?.combo.targets).toEqual([
+      { provider: "openai", model: "gpt-5", speedTiers: ["fast", "ultrafast"] },
+      { provider: "api", model: "backup", speedTiers: [] },
+    ]);
+
+    const stored = parseComboList({ combos: [{ ...writes[0]!.combo, id: initialDraft.id }] });
+    await act(async () => root.render(<LanguageProvider>
+      <ComboWorkspace combos={stored} providerQuotaStates={providerQuotaStates} providers={providers}
+        models={models} onRefresh={() => {}} onAdd={() => {}} adding={false}
+        onCloseAdd={() => {}} onCreated={() => {}} onRemove={async () => ({ ok: true })}
+        onSave={async (item, _isCreate, _renameFrom, before) => onSave(item, before)} />
+    </LanguageProvider>));
+    await act(async () => { railButton(container, "combo/alpha").click(); });
+    await flushTimers();
+    expect(policy().getAttribute("aria-checked")).toBe("true");
+    expect(tier(0, "fast").checked).toBe(true);
+    expect(tier(0, "ultrafast").checked).toBe(true);
+    expect(tier(1, "ultrafast").checked).toBe(false);
+
+    await act(async () => { tier(0, "fast").click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
+    expect(writes[1]?.combo.targets.map(target => target.speedTiers)).toEqual([["ultrafast"], []]);
+    // Let the saved baseline sync before the next user interaction.
+    await flushTimers();
+
+    await chooseOption(selectTrigger(container, '[role="combobox"][aria-label="Model"]'), "replacement");
+    expect(tier(0, "ultrafast").checked).toBe(false);
+    await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
+    expect(writes[2]?.combo.targets[0]).toEqual({ provider: "openai", model: "replacement", speedTiers: [] });
+
+    await act(async () => { policy().click(); });
+    await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
+    expect(writes[3]?.combo.targets.every(target => !Object.hasOwn(target, "speedTiers"))).toBe(true);
+  } finally {
+    await act(async () => root.unmount());
+    container.remove();
+  }
+});
+
 test("Strict Mode: edit, revert, and unsaved navigation keep dirty state coherent", async () => {
   const { createRoot } = await import("react-dom/client");
   const container = document.createElement("div");
@@ -84,7 +145,7 @@ test("Strict Mode: edit, revert, and unsaved navigation keep dirty state coheren
   let root!: Root;
 
   await act(async () => {
-    root = createRoot(container);
+    root = dom.trackRoot(createRoot(container));
     root.render(
       <StrictMode>
         <LanguageProvider>
@@ -178,7 +239,7 @@ test("dirty Save disables for exhausted targets and re-enables on quota recovery
   const { createRoot } = await import("react-dom/client");
   const container = document.createElement("div");
   document.body.append(container);
-  const root = createRoot(container);
+  const root = dom.trackRoot(createRoot(container));
 
   const now = Date.now();
   const display = { provider: "openai", updatedAt: now,
@@ -225,7 +286,7 @@ test("dirty Save disables for exhausted targets and re-enables on quota recovery
   container.remove();
 });
 
-test("a save before the editor's reset never restores cleared paid-call settings", async () => {
+test.each(["before reset", "after reset"] as const)("cleared paid-call settings stay cleared when Save is clicked %s", async order => {
   const { createRoot } = await import("react-dom/client");
   const container = document.createElement("div");
   document.body.append(container);
@@ -257,17 +318,28 @@ test("a save before the editor's reset never restores cleared paid-call settings
       />
     </LanguageProvider>,
   );
-  await act(async () => { root = createRoot(container); render([loaded]); });
+  await act(async () => { root = dom.trackRoot(createRoot(container)); render([loaded]); });
   await flushTimers();
   await act(async () => { railButton(container, "combo/window").click(); });
   await flushTimers();
-  // The poll lands and the save follows before the editor's reset timer runs.
-  await act(async () => { render([cleared]); });
-  await act(async () => { container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.click(); });
-
-  expect(bodies).toHaveLength(1);
-  expect(bodies[0]!.combo).not.toHaveProperty("allowMeteredTargets");
-  expect(bodies[0]!.combo.targets).toEqual([{ provider: "openai", model: "gpt-5" }]);
+  const save = container.querySelector<HTMLButtonElement>("#cwi-edit-save")!;
+  if (order === "before reset") {
+    await act(async () => {
+      // Commit the poll and click in the same JS task: the scheduled reset cannot run between them.
+      flushSync(() => render([cleared]));
+      expect(save.disabled).toBe(false);
+      save.click();
+    });
+    expect(bodies).toHaveLength(1);
+    expect(bodies[0]!.combo).not.toHaveProperty("allowMeteredTargets");
+    expect(bodies[0]!.combo.targets).toEqual([{ provider: "openai", model: "gpt-5" }]);
+  } else {
+    await act(async () => { render([cleared]); });
+    await flushTimers();
+    expect(save.disabled).toBe(true);
+    await act(async () => { save.click(); });
+    expect(bodies).toEqual([]);
+  }
 
   await act(async () => { root.unmount(); });
   container.remove();
@@ -279,7 +351,7 @@ test("a switch turned on right after a combo opens survives the editor's first r
   document.body.append(container);
   let root!: Root;
   await act(async () => {
-    root = createRoot(container);
+    root = dom.trackRoot(createRoot(container));
     root.render(
       <LanguageProvider>
         <ComboWorkspace
@@ -333,7 +405,7 @@ test("the route preview asks again when a provider's configuration changes", asy
   const settle = () => act(async () => { await new Promise<void>(resolve => testWindow.setTimeout(resolve, 20)); });
   let root!: Root;
   try {
-    await act(async () => { root = createRoot(container); render(true); });
+    await act(async () => { root = dom.trackRoot(createRoot(container)); render(true); });
     await settle();
     expect(container.querySelector(".cwi-preview")?.textContent).toContain("Provider unavailable");
     enabled = true;
@@ -360,7 +432,7 @@ test("the route preview refreshes when the redirect configuration changes", asyn
     return Response.json({ routes: { "backup/m": { provider: "backup", model: destination, requiresConsent: false } } });
   }) as typeof fetch;
   const draft: ComboItem = { ...combos[0]!, targets: [{ provider: "backup", model: "m", clientKey: "ct-backup" }] };
-  const root = createRoot(container);
+  const root = dom.trackRoot(createRoot(container));
   const render = (routingRevision: string) => root.render(<LanguageProvider>
     <ComboRoutingEditor apiBase="http://api.test" draft={draft} providers={[{ name: "backup" }]}
       models={[]} capabilityModels={[]} providerQuotaStates={{}} disabled={false} onChange={() => {}} routingRevision={routingRevision} />
@@ -404,7 +476,7 @@ test("the route preview says when it shows configured targets because routes are
   const note = () => container.querySelector(".cwi-preview-note")?.textContent;
   let root!: Root;
   try {
-    await act(async () => { root = createRoot(container); render("http://offline.test"); });
+    await act(async () => { root = dom.trackRoot(createRoot(container)); render("http://offline.test"); });
     await settle();
     expect(note()).toContain("Routes have not been checked");
     await act(async () => { failPending(new TypeError("offline")); });
@@ -456,7 +528,7 @@ test("a refreshed editor never restores paid-call settings the CLI cleared", asy
   );
   let root!: Root;
   await act(async () => {
-    root = createRoot(container);
+    root = dom.trackRoot(createRoot(container));
     render([loaded]);
   });
   await flushTimers();
@@ -483,7 +555,7 @@ test("remote changes merge untouched fields and retain conflicting draft edits",
   const container = document.createElement("div");
   document.body.append(container);
   const loaded = { ...combos[0]!, displayName: "original", allowMeteredTargets: true };
-  const root = createRoot(container);
+  const root = dom.trackRoot(createRoot(container));
   const render = (item: ComboItem) => root.render(<LanguageProvider><ComboWorkspace
     combos={[item, combos[1]!]} providerQuotaStates={{ openai: "available" }}
     providers={[{ name: "openai" }]} models={[{ provider: "openai", id: "gpt-5" }]}
@@ -550,6 +622,19 @@ test("divergent target reorders conflict while one-sided reorders merge", () => 
   expect(remoteOnly.merged.targets.map(t => t.model)).toEqual(["a", "c", "b"]);
 });
 
+test("remote speed edits and target removal merge over a local speed-tier reorder", () => {
+  const saved: ComboItem = { ...combos[0]!, targets: [{ ...combos[0]!.targets[0]!, speedTiers: ["fast", "ultrafast"] }] };
+  const reordered: ComboItem = { ...saved, targets: [{ ...saved.targets[0]!, speedTiers: ["ultrafast", "fast"] }] };
+  expect(draftEquals(saved, reordered)).toBe(true);
+
+  const updated: ComboItem = { ...saved, targets: [{ ...saved.targets[0]!, speedTiers: ["fast"] }] };
+  expect(mergeComboDraft(saved, reordered, updated)).toEqual({ merged: updated, conflicts: [] });
+
+  const removed: ComboItem = { ...saved, targets: [] };
+  expect(mergeComboDraft(saved, reordered, removed)).toEqual({ merged: removed, conflicts: [] });
+  expect(reordered.targets[0]!.speedTiers).toEqual(["ultrafast", "fast"]);
+});
+
 test("reconciliation preserves multiple unsaved blank target rows in place", () => {
   const configured = { provider: "openai", model: "a", clientKey: "saved" };
   const blank1 = { provider: "", model: "", clientKey: "new-1" };
@@ -565,7 +650,7 @@ test("order conflict blocks save and saved values resolve the target order", asy
   const { createRoot } = await import("react-dom/client");
   const container = document.createElement("div");
   document.body.append(container);
-  const root = createRoot(container);
+  const root = dom.trackRoot(createRoot(container));
   const [a, b, c] = ["a", "b", "c"].map(model => ({ provider: "openai", model, clientKey: model }));
   const loaded = { ...combos[0]!, targets: [a!, b!, c!] };
   const render = (item: ComboItem) => root.render(<LanguageProvider><ComboWorkspace
@@ -577,7 +662,7 @@ test("order conflict blocks save and saved values resolve the target order", asy
   try {
     await act(async () => { render(loaded); });
     await act(async () => { railButton(container, "combo/alpha").click(); });
-    await act(async () => { container.querySelectorAll<HTMLButtonElement>('[aria-label="Move down"]')[0]!.click(); });
+    await act(async () => { container.querySelectorAll<HTMLButtonElement>('[aria-label^="Move down"]')[0]!.click(); });
     await act(async () => { render({ ...loaded, targets: [a!, c!, b!] }); });
     await flushTimers();
     expect(container.textContent).toContain("Target order");
@@ -621,7 +706,7 @@ test("using the saved order after a conflict keeps a local target edit", async (
   const { createRoot } = await import("react-dom/client");
   const container = document.createElement("div");
   document.body.append(container);
-  const root = createRoot(container);
+  const root = dom.trackRoot(createRoot(container));
   const [a, b, c] = ["a", "b", "c"].map(model => ({ provider: "openai", model, clientKey: model }));
   const loaded = { ...combos[0]!, targets: [a!, b!, c!] };
   const render = (item: ComboItem) => root.render(<LanguageProvider><ComboWorkspace
@@ -635,7 +720,7 @@ test("using the saved order after a conflict keeps a local target edit", async (
   try {
     await act(async () => { render(loaded); });
     await act(async () => { railButton(container, "combo/alpha").click(); });
-    await act(async () => { container.querySelectorAll<HTMLButtonElement>('[aria-label="Move down"]')[0]!.click(); });
+    await act(async () => { container.querySelectorAll<HTMLButtonElement>('[aria-label^="Move down"]')[0]!.click(); });
     await act(async () => { paidSwitches()[2]!.click(); });
     await act(async () => { render({ ...loaded, targets: [a!, c!, b!] }); });
     await flushTimers();
@@ -656,7 +741,7 @@ test("save adopts the server combo when refresh does not arrive", async () => {
   const container = document.createElement("div");
   document.body.append(container);
   const loaded = { ...combos[0]!, allowMeteredTargets: true };
-  const root = createRoot(container);
+  const root = dom.trackRoot(createRoot(container));
   try {
     await act(async () => { root.render(<LanguageProvider><ComboWorkspace
       combos={[loaded]} providerQuotaStates={{ openai: "available" }} providers={[{ name: "openai" }]}
@@ -675,6 +760,99 @@ test("save adopts the server combo when refresh does not arrive", async () => {
     expect(container.querySelector<HTMLButtonElement>("#cwi-edit-save")!.disabled).toBe(true);
   } finally {
     await act(async () => { root.unmount(); });
+    container.remove();
+  }
+});
+
+test("advanced combo controls validate the draft, save all policies and clear stored overrides", async () => {
+  const { createRoot } = await import("react-dom/client");
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = dom.trackRoot(createRoot(container));
+  const providers = [{ name: "openai" }];
+  const models = [{ provider: "openai", id: "gpt-5" }];
+  const writes: ReturnType<typeof toPutBody>[] = [];
+  const click = (selector: string) => act(async () => { container.querySelector<HTMLButtonElement>(selector)!.click(); });
+  const input = (selector: string, value: string) => act(async () => {
+    setInputValue(container.querySelector<HTMLInputElement>(selector)!, value);
+  });
+  const toggle = (index: number) => act(async () => {
+    container.querySelectorAll<HTMLButtonElement>(".cwi-policies [role=switch]")[index]!.click();
+  });
+  try {
+    await act(async () => root.render(<LanguageProvider>
+      <AddComboModal existingIds={[]} existingAliases={[]} providerMap={{ openai: {} }}
+        providerQuotaStates={{}} providers={providers} models={models}
+        initialDraft={combos[0]} onClose={() => {}} onSubmit={async item => {
+          writes.push(toPutBody(item, { stored: null }));
+          return { ok: true };
+        }} />
+    </LanguageProvider>));
+    expect(container.querySelector(".cwi-policies")?.hasAttribute("open")).toBe(false);
+    await click(".cwi-policies summary");
+    expect(container.querySelector("#cwi-new-jev-effort")).toBeNull();
+    expect(selectTrigger(container, "#cwi-new-window").disabled).toBe(true);
+    await chooseOption(selectTrigger(container, "#cwi-new-capability"), "union");
+    await chooseOption(selectTrigger(container, "#cwi-new-window"), "max");
+    await toggle(0);
+    await input("#cwi-new-reprobe", "999");
+    await click(".cwi-modal-actions .btn-primary");
+    expect(writes).toHaveLength(0);
+    expect(container.querySelector("#cwi-new-reprobe-error")?.textContent).toContain("1000");
+    await input("#cwi-new-reprobe", "1500");
+    await toggle(0);
+    await toggle(0);
+    expect(container.querySelector<HTMLInputElement>("#cwi-new-reprobe")?.value).toBe("1500");
+    const strategy = (name: string) => act(async () => {
+      [...container.querySelectorAll<HTMLButtonElement>('[role="radio"]')].find(row => row.textContent === name)!.click();
+    });
+    await strategy("JEV");
+    await chooseOption(selectTrigger(container, "#cwi-new-jev-effort"), "client");
+    await toggle(1);
+    await toggle(2);
+    await input("#cwi-new-moderate", "70");
+    await click(".cwi-modal-actions .btn-primary");
+    expect(writes).toHaveLength(0);
+    expect(container.querySelector("#cwi-new-tiers-error")?.textContent).toContain("higher");
+    await input("#cwi-new-moderate", "45.5");
+    await strategy("Failover");
+    expect(container.querySelector("#cwi-new-moderate")).toBeNull();
+    await strategy("JEV");
+    await click(".cwi-modal-actions .btn-primary");
+    expect(writes[0]?.combo).toMatchObject({
+      capabilityPolicy: "union", contextWindowPolicy: "max", cooldownReprobe: { enabled: true, intervalMs: 1500 },
+      decisionQuotaSignals: true, decisionQuotaTiers: { moderate: 45.5 }, jevSubscriptionFallback: true, jevEffortMode: "client",
+    });
+    const saved = parseComboList({ combos: [{ id: "alpha", ...writes[0]!.combo }] });
+    await act(async () => root.render(<LanguageProvider>
+      <ComboWorkspace combos={saved} providerQuotaStates={{}} providers={providers} models={models}
+        onRefresh={() => {}} onAdd={() => {}} adding={false} onCloseAdd={() => {}} onCreated={() => {}}
+        onRemove={async () => ({ ok: true })} onSave={async (item, _isCreate, _renameFrom, stored) => {
+          writes.push(toPutBody(item, { stored }));
+          return { ok: true };
+        }} />
+    </LanguageProvider>));
+    await act(async () => { railButton(container, "combo/alpha").click(); });
+    await flushTimers();
+    await click(".cwi-policies summary");
+    expect(container.querySelector<HTMLInputElement>("#cwi-edit-moderate")?.value).toBe("45.5");
+    await toggle(0);
+    await toggle(0);
+    expect(container.querySelector<HTMLInputElement>("#cwi-edit-reprobe")?.value).toBe("1500");
+    expect(container.querySelector<HTMLButtonElement>("#cwi-edit-save")?.disabled).toBe(true);
+    await chooseOption(selectTrigger(container, "#cwi-edit-window"), "min");
+    await chooseOption(selectTrigger(container, "#cwi-edit-jev-effort"), "decide");
+    await toggle(0);
+    await toggle(1);
+    await toggle(2);
+    await click(".cwi-policy-tiers button");
+    await click("#cwi-edit-save");
+    expect(writes[1]?.combo).toMatchObject({
+      contextWindowPolicy: "min", cooldownReprobe: { enabled: false }, decisionQuotaSignals: false,
+      decisionQuotaTiers: null, jevSubscriptionFallback: false, jevEffortMode: "decide",
+    });
+  } finally {
+    await act(async () => root.unmount());
     container.remove();
   }
 });

@@ -1,3 +1,5 @@
+import { withSseIdleKeepalive } from "../../lib/sse-idle-keepalive";
+import { hasResponseMediaType } from "../../lib/http-response-semantics";
 import { currentServiceHomes, serviceStatePathsForOpenCodexHome } from "../../service";
 import type { OcxConfig } from "../../types";
 import { isPlaintextV2AgentMessagesEnabled } from "../../config/multi-agent-surface";
@@ -114,7 +116,7 @@ export function withMessagesRequestLogId(response: Response, requestId: string):
   return correlated;
 }
 
-export function withRequestLogId(response: Response, requestId: string): Response {
+export function withRequestLogId(response: Response, requestId: string, responsesKeepalive = false): Response {
   const headers = new Headers(response.headers);
   headers.set(REQUEST_LOG_ID_RESPONSE_HEADER, requestId);
   // A custom `x-` header is not CORS-safelisted, so cross-origin JavaScript gets null from
@@ -136,7 +138,8 @@ export function withRequestLogId(response: Response, requestId: string): Respons
       exposed ? `${exposed}, ${REQUEST_LOG_ID_RESPONSE_HEADER}` : REQUEST_LOG_ID_RESPONSE_HEADER,
     );
   }
-  return new Response(response.body, {
+  return new Response(responsesKeepalive && response.body && hasResponseMediaType(headers, "text/event-stream")
+    ? withSseIdleKeepalive(response.body) : response.body, {
     status: response.status,
     statusText: response.statusText,
     headers,
@@ -211,18 +214,9 @@ export function inspectStartupOwnership(
   }
 }
 
-/*
- * #1046. `startServer` rewrites the Codex models cache during boot, and an
- * app-server that started earlier keeps its own in-memory model list. The stale
- * warning is not emitted here: `handleStart` runs a catalog sync moments later,
- * so warning now would read an mtime that write is about to move, and both sites
- * calling the helper independently would warn twice. This records the fact; the
- * CLI start path owns the single decision.
- *
- * A caller that starts a server without `handleStart` (tests, embedded use)
- * deliberately gets no warning — lifecycle diagnostics belong to whoever owns
- * the lifecycle.
- */
+// The stale warning is not emitted here: `handleStart` runs a catalog sync moments later, so warning
+// now would read an mtime that write is about to move, and both sites calling the helper
+// independently would warn twice.
 let startupCacheInvalidationWrote = false;
 
 /** #1046: did this process's startup cache invalidation actually write? */

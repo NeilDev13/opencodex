@@ -1,23 +1,23 @@
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
 import Usage from "../src/pages/Usage";
-import { matchesFacetWindow } from "../src/components/v2-usage/usage-source";
+import { matchesFacetWindow, type SourceClient } from "../src/components/v2-usage/usage-source";
 import { isUsageReport } from "../src/components/v2-usage/usage-validation";
 import { configureApiTargets, installApiAuthFetch, installApiSessionFromHtml, logoutApiSession, resetApiAuthFetchForTests, SESSION_UNAVAILABLE_EVENT, usageSessionSnapshot } from "../src/api";
 import { standaloneApiTargets } from "../src/api-targets";
 
-const names = ["document", "window", "navigator", "localStorage", "sessionStorage", "ResizeObserver", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let old: Map<string, PropertyDescriptor | undefined>;
+let dom: DomHarness;
 let win: Window;
 let root: Root;
 let host: HTMLElement;
 let calls: { url: string; init?: RequestInit }[];
 const originalFetch = globalThis.fetch;
 let serial = 0;
-const counts = { all: 90, codex: 30, claude_code: 20, claude_desktop: 10, grok: 3, opencode: 4, aside: 5, other: 6, unknown: 12 };
+const counts: Record<SourceClient, number> = { all: 90, codex: 30, orca: 9, claude_code: 20, claude_desktop: 10, grok: 3, opencode: 4, hermes: 4, aside: 5, antigravity: 2, agy: 1, t3code: 7, goat: 8, "openviking-vlm": 0, "openviking-planner": 0, vikingbot: 0, other: 6, unknown: 12 };
 function echo(url: string) {
   const query = new URL(url).searchParams;
   return { client: query.get("client"), device: query.get("device") === "key" ? { kind: "key", id: query.get("apiKeyId") } : { kind: query.get("device") } };
@@ -39,25 +39,23 @@ function markedReport(url: string, marker: string) {
 }
 const response = (body: unknown) => Response.json(body, { headers: { "cache-control": "no-store" } });
 beforeEach(() => {
-  old = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  win = new Window({ url: "http://localhost/" });
-  for (const name of names) Object.defineProperty(globalThis, name, { configurable: true, value: name === "IS_REACT_ACT_ENVIRONMENT" ? true : name === "window" ? win : (win as unknown as Record<string, unknown>)[name] });
+  dom = installDom({ lang: "en", windowGlobals: ["sessionStorage", "ResizeObserver"], saveGlobals: ["fetch"] });
+  win = dom.window;
   resetApiAuthFetchForTests();
-  win.localStorage.setItem("ocx-lang", "en");
   calls = [];
-  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-    const url = String(input); calls.push({ url, init });
-    if (url.includes("source-facets")) return response(facets(url));
-    if (url.includes("/devices")) return response({ devices: [{ apiKeyId: "key-a", alias: "Laptop" }] });
-    return response(report(url));
-  }) as typeof fetch;
+  dom.setFetch((async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input); calls.push({ url, init });
+      if (url.includes("source-facets")) return response(facets(url));
+      if (url.includes("/devices")) return response({ devices: [{ apiKeyId: "key-a", alias: "Laptop" }] });
+      return response(report(url));
+    }) as typeof fetch);
 });
 afterEach(async () => {
-  if (root) await act(async () => root.unmount());
-  globalThis.fetch = originalFetch;
-  resetApiAuthFetchForTests();
-  win.close();
-  for (const name of names) { const descriptor = old.get(name); if (descriptor) Object.defineProperty(globalThis, name, descriptor); else Reflect.deleteProperty(globalThis, name); }
+  try {
+    await dom.unmount(root);
+  } finally {
+    try { globalThis.fetch = originalFetch; resetApiAuthFetchForTests(); } finally { await dom.teardown(); }
+  }
 });
 async function mount(props: { connected?: boolean; apiKeyId?: string; topology?: "home" | "hub" | "link" | "unknown" } = {}, apiBase = `http://picker-${++serial}`) {
   host = document.createElement("div"); document.body.append(host);
@@ -71,7 +69,7 @@ function radio(name: string) { return [...document.querySelectorAll<HTMLButtonEl
 test("monochrome client marks share dark-mode treatment while colored logos remain unchanged", async () => {
   await mount();
   await click(trigger());
-  for (const [name, mono] of [["Grok", true], ["OpenCode", true], ["Aside", true], ["Codex", false], ["Claude Code", false]] as const) {
+  for (const [name, mono] of [["Grok", true], ["OpenCode", true], ["Hermes Agent", true], ["Aside", true], ["Codex", false], ["Claude Code", false]] as const) {
     const icon = radio(name).querySelector("img");
     expect(icon).not.toBeNull();
     expect(icon!.classList.contains("usage-source-mark--mono")).toBe(mono);
@@ -105,6 +103,105 @@ test("selects app and device independently, searches, and restores focus on Esca
   expect(document.activeElement).toBe(trigger());
   expect(trigger().textContent).toContain("Laptop");
   expect(calls.filter(call => call.url.includes("source-facets")).every(call => { const params = new URL(call.url).searchParams; return !params.has("surface") && call.init?.cache === "no-store"; })).toBe(true);
+});
+
+test("filters usage by Hermes Agent", async () => {
+  await mount();
+  await click(trigger());
+  const hermes = radio("Hermes Agent");
+  expect(hermes.textContent).toContain("4");
+  expect(hermes.querySelector("img")?.getAttribute("src")).toBe("/provider-icons/hermes-agent.svg");
+  await click(hermes);
+  expect(radio("Hermes Agent").getAttribute("aria-checked")).toBe("true");
+  expect(calls.some(call => call.url.includes("/api/usage?") && call.url.includes("client=hermes&device=all"))).toBe(true);
+});
+
+test.each([["Orca", "orca", "orca.svg", true, "9"], ["GOAT", "goat", "goat.svg", true, "8"], ["T3 Code", "t3code", "t3code.svg", false, "7"]] as const)("filters usage by %s", async (name, client, icon, mono, count) => {
+  await mount();
+  await click(trigger());
+  const row = radio(name);
+  expect(row.textContent).toContain(count);
+  expect(row.querySelector("img")?.getAttribute("src")).toBe(`/provider-icons/${icon}`);
+  expect(row.querySelector("img")?.classList.contains("usage-source-mark--mono")).toBe(mono);
+  await click(row);
+  expect(radio(name).getAttribute("aria-checked")).toBe("true");
+  expect(calls.some(call => call.url.includes("/api/usage?") && call.url.includes(`client=${client}&device=all`))).toBe(true);
+});
+
+test("keeps existing app counts when an older proxy omits the Orca, GOAT and T3 Code facets", async () => {
+  const defaultFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (!url.includes("source-facets")) return defaultFetch(input, init);
+    const { orca: _orca, goat: _goat, t3code: _t3code, ...apps } = counts;
+    return response({ ...facets(url), apps });
+  }) as typeof fetch;
+  await mount();
+  await click(trigger());
+  expect(radio("Grok").textContent).toContain("3");
+  expect(radio("GOAT").textContent).toContain("—");
+  expect(radio("T3 Code").textContent).toContain("—");
+  expect(document.body.textContent).not.toContain("Counts unavailable or incomplete");
+  // That proxy refuses the label as a filter, so the option cannot be chosen there.
+  expect(radio("Orca").disabled).toBe(true);
+  expect(radio("Orca").textContent).toContain("—");
+  expect(radio("GOAT").disabled).toBe(true);
+  expect(radio("T3 Code").disabled).toBe(true);
+  expect(radio("Grok").disabled).toBe(false);
+  await click(radio("GOAT"));
+  expect(radio("GOAT").getAttribute("aria-checked")).toBe("false");
+  expect(calls.some(call => call.url.includes("client=goat"))).toBe(false);
+  // Arrow keys step over the disabled options instead of stopping on them.
+  const agy = radio("Antigravity CLI (agy)");
+  agy.focus();
+  await act(async () => agy.dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+  expect(document.activeElement?.textContent).toContain("openviking-vlm");
+  expect(radio("openviking-vlm").getAttribute("aria-checked")).toBe("true");
+  const vlm = radio("openviking-vlm");
+  await act(async () => vlm.dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })));
+  expect(document.activeElement?.textContent).toContain("Antigravity CLI (agy)");
+  expect(calls.some(call => call.url.includes("client=goat") || call.url.includes("client=t3code"))).toBe(false);
+});
+
+test("holds the last valid app roster during a refresh until the proxy advertises support", async () => {
+  const defaultFetch = globalThis.fetch;
+  let finishRefresh!: () => void;
+  let scans = 0;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (!url.includes("source-facets")) return defaultFetch(input, init);
+    const { orca: _orca, goat: _goat, t3code: _t3code, ...apps } = counts;
+    if (++scans === 1) return response({ ...facets(url), apps });
+    return new Promise<Response>(resolve => { finishRefresh = () => resolve(response(facets(url))); });
+  }) as typeof fetch;
+  await mount();
+  await click(trigger());
+  expect(radio("Orca").disabled).toBe(true);
+  await act(async () => win.dispatchEvent(new win.Event("focus")));
+  expect(scans).toBe(2);
+  expect(radio("Grok").textContent).toContain("—");
+  for (const name of ["Orca", "GOAT", "T3 Code"]) expect(radio(name).disabled).toBe(true);
+  await click(radio("Orca"));
+  expect(calls.some(call => call.url.includes("client=orca"))).toBe(false);
+  await act(async () => finishRefresh());
+  for (const name of ["Orca", "GOAT", "T3 Code"]) expect(radio(name).disabled).toBe(false);
+  expect(radio("Orca").textContent).toContain("9");
+});
+
+test("keeps existing app counts when an older proxy omits the Hermes facet", async () => {
+  const defaultFetch = globalThis.fetch;
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (!url.includes("source-facets")) return defaultFetch(input, init);
+    const { hermes: _hermes, "openviking-vlm": _vlm, "openviking-planner": _planner, vikingbot: _bot, ...apps } = counts;
+    return response({ ...facets(url), apps });
+  }) as typeof fetch;
+  await mount();
+  await click(trigger());
+  expect(radio("Grok").textContent).toContain("3");
+  expect(radio("Hermes Agent").textContent).toContain("—");
+  expect(radio("VikingBot").textContent).toContain("—");
+  expect(document.body.textContent).not.toContain("Counts unavailable or incomplete");
 });
 
 test("unverified clients explain that traffic may remain unknown", async () => {
@@ -199,7 +296,8 @@ test.each(["facet-headers", "facet-body", "device-headers", "device-body"])("a s
   }) as typeof fetch;
   await mount();
   try {
-    Object.defineProperty(AbortSignal, "timeout", { configurable: true, value: (ms: number) => { requestedDeadline = ms; return ++deadlines === 1 ? timeout.signal : originalTimeout.value(ms); } });
+    // Counts and devices each get a deadline; the first load's pair both expire here.
+    Object.defineProperty(AbortSignal, "timeout", { configurable: true, value: (ms: number) => { requestedDeadline = ms; return ++deadlines <= 2 ? timeout.signal : originalTimeout.value(ms); } });
     await click(trigger());
     expect(requestedDeadline).toBe(60_000);
     jest.useFakeTimers();
@@ -276,6 +374,9 @@ test("radio groups respond to arrow keys and keep independent selections", async
   const codex = radio("Codex");
   codex.focus();
   await act(async () => codex.dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
+  expect(document.activeElement?.textContent).toContain("Orca");
+  expect(radio("Orca").getAttribute("aria-checked")).toBe("true");
+  await act(async () => radio("Orca").dispatchEvent(new win.KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true })));
   expect(document.activeElement?.textContent).toContain("Claude Code");
   expect(radio("Claude Code").getAttribute("aria-checked")).toBe("true");
   expect(radio("All devices").getAttribute("aria-checked")).toBe("true");
@@ -348,6 +449,93 @@ test("no-key uses Mac, device, and connected Home context labels", async () => {
   const hub = [...host.querySelectorAll<HTMLButtonElement>(".usage-scope-control button")].find(button => button.textContent === "Hub-wide")!;
   await click(hub); await click(trigger());
   expect(radio("Home device")).toBeTruthy();
+});
+
+const hubKeys = [
+  { apiKeyId: "salvaged-1", alias: "Build box", linked: false, configured: true },
+  { apiKeyId: "salvaged-2", alias: "Build box", linked: false, configured: true },
+  { apiKeyId: "key-c", alias: "Laptop", linked: true, configured: true },
+  { apiKeyId: "unnamed-key", alias: null, linked: false, configured: true },
+];
+
+test("legacy inventory seeds the roster while facets fail on first load", async () => {
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("source-facets")) return new Response(null, { status: 503 });
+    if (url.includes("/devices")) return response({ devices: [{ apiKeyId: "key-a", alias: "Laptop" }] });
+    return response(report(url));
+  }) as typeof fetch;
+  await mount(); await click(trigger());
+  expect(radio("Laptop")).toBeTruthy();
+  expect(document.body.textContent).toContain("Counts unavailable or incomplete");
+});
+
+test("legacy refresh retains the facet roster when counts fail", async () => {
+  let reads = 0;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("source-facets")) return ++reads === 1 ? response(facets(url)) : new Response(null, { status: 503 });
+    if (url.includes("/devices")) return response({ devices: [{ apiKeyId: "key-a", alias: "Laptop" }] });
+    return response(report(url));
+  }) as typeof fetch;
+  await mount(); await click(trigger());
+  expect(radio("Laptop")).toBeTruthy();
+  await act(async () => window.dispatchEvent(new win.Event("focus")));
+  expect(radio("Laptop")).toBeTruthy();
+  expect(document.body.textContent).toContain("Counts unavailable or incomplete");
+});
+
+test("switching identity hides a stalled roster and ignores its late facets", async () => {
+  let release!: (value: Response) => void;
+  let oldUrl = "";
+  globalThis.fetch = ((input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("source-facets") && url.includes("old-picker")) {
+      oldUrl = url;
+      return new Promise<Response>(resolve => { release = resolve; });
+    }
+    if (url.includes("source-facets")) return new Promise<Response>(() => {});
+    if (url.includes("/devices")) return Promise.resolve(response({ devices: url.includes("old-picker") ? [{ apiKeyId: "key-a", alias: "Laptop" }] : [] }));
+    return Promise.resolve(response(report(url)));
+  }) as typeof fetch;
+  await mount({}, "http://old-picker"); await click(trigger());
+  expect(radio("Laptop")).toBeTruthy();
+  await act(async () => root.render(<LanguageProvider><Usage apiBase="http://new-picker" /></LanguageProvider>));
+  expect(radio("Laptop")).toBeUndefined();
+  await act(async () => release(response(facets(oldUrl))));
+  expect(radio("Laptop")).toBeUndefined();
+  expect(radio("Unknown device 1")).toBeUndefined();
+});
+
+test.each(["pending", "failed"])("configured keys are selectable while counts are %s, and a key name is not a Remote Link", async state => {
+  let release!: () => void;
+  globalThis.fetch = (async (input: RequestInfo | URL) => {
+    const url = String(input); calls.push({ url });
+    if (url.includes("source-facets")) {
+      if (state === "pending") await new Promise<void>(resolve => { release = resolve; });
+      return Response.json({ error: "usage_facets_unavailable" }, { status: 503, headers: { "cache-control": "no-store" } });
+    }
+    if (url.includes("/devices")) return response({ devices: hubKeys });
+    return response(report(url));
+  }) as typeof fetch;
+  await mount(); await click(trigger());
+  if (state === "failed") expect(document.body.textContent).toContain("Counts unavailable or incomplete");
+  const buildBox = radio("Build box · salvaged-1");
+  expect(buildBox.textContent).not.toContain("Remote Link");
+  expect(radio("Build box · salvaged-2").textContent).toContain("—");
+  expect(radio("Laptop").textContent).toContain("Remote Link");
+  expect(radio("Unknown device")).toBeTruthy();
+  await click(buildBox);
+  expect(calls.some(call => call.url.includes("device=key&apiKeyId=salvaged-1"))).toBe(true);
+  if (state === "pending") await act(async () => release());
+});
+
+test("no-key is not named after the browser's machine when the dashboard is remote", async () => {
+  Object.defineProperty(win.navigator, "userAgent", { configurable: true, value: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0)" });
+  win.happyDOM.setURL("https://hub.example.ts.net/");
+  await mount(); await click(trigger());
+  expect(radio("No key")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("This Mac");
 });
 
 test("shared popup has a valid dialog relationship and releases focus outside", async () => {
@@ -528,10 +716,17 @@ test.each([["facet", "switch"], ["facet", "unmount"], ["device", "switch"], ["de
   Object.defineProperty(win, "fetch", { configurable: true, writable: true, value: raw });
   installApiAuthFetch(); globalThis.fetch = win.fetch.bind(win) as typeof fetch;
   await mount({}, "http://localhost"); await click(trigger());
-  expect(document.body.textContent).toContain("Counts unavailable or incomplete");
-  expect(siblingSignal?.aborted).toBe(true);
+  if (failed === "device") {
+    // Nothing is selectable without the device list, so its failure cancels the counts too.
+    expect(document.body.textContent).toContain("Counts unavailable or incomplete");
+    expect(siblingSignal?.aborted).toBe(true);
+  } else {
+    // Failed counts leave the device list loading; switching or unmounting cancels it.
+    expect(siblingSignal?.aborted).toBe(false);
+  }
   if (next === "switch") await click(radio("Grok"));
   else await act(async () => root.unmount());
+  expect(siblingSignal?.aborted).toBe(true);
   await act(async () => { releaseSibling(new Response(null, { status: 401 })); await Promise.resolve(); });
   expect(usageSessionSnapshot().blocked).toBe(false);
 });
@@ -638,7 +833,6 @@ test("a new shared session rejects a previous session's late success", async () 
   expect(host.textContent).toContain("No usage recorded yet");
   expect(host.textContent).not.toContain("stale-session-model");
 });
-
 
 test("policy 403 responses do not revoke the Usage session", async () => {
   installSharedSession("ocx_session_policy");

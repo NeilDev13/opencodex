@@ -13,14 +13,15 @@ import { createAnthropicAdapter } from "../../src/adapters/anthropic";
 import { createTranslatorBudget, releaseTranslatedEvent, retainTranslatedEvent } from "../../src/lib/translator-budget";
 import { guardCompactionSummary } from "../../src/responses/compaction-summary";
 import { handleResponses } from "../../src/server/responses/core";
-import { decodeCompactionSummary } from "../../src/responses/compaction";
+import { COMPACT_PROMPT, decodeCompactionSummary } from "../../src/responses/compaction";
+import { COMPACTION_IMAGE_NOTE } from "../../src/responses/compaction-images";
 import type { AdapterEvent, OcxConfig, OcxParsedRequest } from "../../src/types";
 import { withTestTranslatorBudget } from "../helpers/translator-budget";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { drainCompactionResponseState, installCompactionRoutingAclFixture, removeCompactionFixture } from "../helpers/compaction-routing-fixtures";
 
 const tools = [{ name: "read", description: "Read a file", parameters: { type: "object", properties: {} } }];
-function applyEffects(preserveCompactionPrefix: boolean, hosted = false, toolChoice: unknown = "auto") {
+function applyEffects(preserveCompactionPrefix: boolean, hosted = false, toolChoice: unknown = "auto", compactionAdditionalInstructions?: string) {
   const parsed = {
     options: { toolChoice, parallelToolCalls: false },
     context: { tools: structuredClone(tools), systemPrompt: ["stable system"], messages: [] },
@@ -29,7 +30,7 @@ function applyEffects(preserveCompactionPrefix: boolean, hosted = false, toolCho
   } as unknown as OcxParsedRequest;
   type Args = Parameters<typeof createResponsesEffects>;
   createResponsesEffects(
-    { options: {}, req: new Request("http://localhost/v1/responses"), config: {} } as Args[0],
+    { options: {}, req: new Request("http://localhost/v1/responses"), config: { compactionAdditionalInstructions } } as Args[0],
     {} as Args[1], { parsed, route: { provider: {} } } as Args[2],
     { routedCompaction: true, preserveCompactionPrefix } as Args[3],
   );
@@ -44,6 +45,23 @@ test("Anthropic compaction preserves client tool and system cache prefixes and t
   expect(parsed.options.parallelToolCalls).toBe(false);
   expect(parsed._webSearch).toBeUndefined();
   expect(parsed.context.messages.at(-1)?.content).toContain("Do not call tools");
+});
+
+test("Anthropic preserves the exact default on blank and keeps the tool prohibition last with extra instructions", () => {
+  const suffix = "\n\nReturn only the handoff summary. Do not call tools or continue the task.";
+  const marker = "retain unverified decisions";
+  for (const extra of [undefined, " \t", marker]) {
+    const parsed = applyEffects(true, true, "required", extra);
+    const prompt = parsed.context.messages.at(-1)?.content;
+    if (extra !== marker) expect(prompt).toBe(COMPACT_PROMPT + suffix);
+    else {
+      expect(String(prompt).startsWith(COMPACT_PROMPT)).toBe(true);
+      expect(String(prompt).endsWith(suffix)).toBe(true);
+      expect(String(prompt).split(marker)).toHaveLength(2);
+    }
+    expect(parsed.context.tools).toEqual(tools);
+    expect(parsed._summaryProhibitsToolCalls).toBe(true);
+  }
 });
 
 test("hosted server declarations stay cacheable but their execution is explicitly prohibited", () => {
@@ -400,6 +418,128 @@ describe("Anthropic compaction through Responses delivery", () => {
     expect(content(after.messages).slice(0, before.messages.length)).toEqual(content(before.messages));
   });
 
+  describe("images before the last final answer (#7307)", () => {
+    const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const history = [
+      { type: "message", role: "user", content: [{ type: "input_text", text: "inspect" }, { type: "input_image", image_url: "data:image/png;base64," + png }] },
+      { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "inspected" }] },
+      { type: "message", role: "user", content: "next turn" },
+    ];
+    function imageConfig(provider: Partial<OcxConfig["providers"][string]>): OcxConfig {
+      const cfg = config();
+      cfg.providers.custom = { ...cfg.providers.custom!, ...provider };
+      return cfg;
+    }
+    async function wires(cfg: OcxConfig, options: HandleResponsesOptions = {}) {
+      const seen: Array<{ messages: unknown[] }> = [];
+      globalThis.fetch = (async (_input, init) => {
+        seen.push(JSON.parse(String(init?.body)));
+        return upstream(false);
+      }) as typeof fetch;
+      const ordinary = { ...body(false, false), input: history } as unknown as ReturnType<typeof body>;
+      await (await send(ordinary, cfg)).text();
+      const summary = { ...ordinary, input: [...history, { type: "compaction_trigger" }] } as unknown as ReturnType<typeof body>;
+      expect((await (await send(summary, cfg, options)).json()).output[0].type).toBe("compaction");
+      expect(seen).toHaveLength(2);
+      // Breakpoints move with the tail, and a breakpoint turns string content into one text block.
+      return seen.map(wire => JSON.parse(JSON.stringify(wire.messages, (key, value) =>
+        key === "cache_control" ? undefined
+          : key === "content" && typeof value === "string" ? [{ type: "text", text: value }] : value)) as unknown[]);
+    }
+
+    test("anthropicStableImageHistory: the summary repeats the ordinary turn's messages, images included", async () => {
+      const [before, after] = await wires(imageConfig({ anthropicStableImageHistory: true }));
+      expect(JSON.stringify(before)).toContain(png);
+      expect(after!.slice(0, before!.length)).toEqual(before!);
+      expect(JSON.stringify(after)).not.toContain(COMPACTION_IMAGE_NOTE);
+    });
+
+    test("default: the summary still replaces the image with the reopening note", async () => {
+      const [before, after] = await wires(imageConfig({}));
+      expect(JSON.stringify(before)).toContain(png);
+      expect(JSON.stringify(after)).not.toContain(png);
+      expect(JSON.stringify(after)).toContain(COMPACTION_IMAGE_NOTE);
+    });
+
+    test("anthropicStableImageHistory: an overflow or emergency retry drops the images", async () => {
+      const [, after] = await wires(imageConfig({ anthropicStableImageHistory: true }), { compactionRecoveryAttempted: true });
+      expect(JSON.stringify(after)).not.toContain(png);
+      expect(JSON.stringify(after)).toContain(COMPACTION_IMAGE_NOTE);
+    });
+
+    test("anthropicStableImageHistory: a text-only model never pays vision work for them", async () => {
+      const [, after] = await wires(imageConfig({ anthropicStableImageHistory: true, noVisionModels: ["claude-sonnet-4-6"] }));
+      expect(JSON.stringify(after)).not.toContain(png);
+      expect(JSON.stringify(after)).toContain(COMPACTION_IMAGE_NOTE);
+    });
+
+    const refusals = {
+      overflow: () => Response.json({ type: "error", error: { type: "invalid_request_error", message: "prompt is too long: 201000 tokens > 200000 maximum" } }, { status: 400 }),
+      tooLarge: () => Response.json({ type: "error", error: { type: "request_too_large", message: "Request exceeds the maximum size" } }, { status: 413 }),
+      other: () => Response.json({ type: "error", error: { type: "invalid_request_error", message: "messages: at least one message is required" } }, { status: 400 }),
+    };
+    async function refusedSummary(kind: keyof typeof refusals, input: unknown[], refuse: (wire: string) => boolean, extra: Partial<OcxConfig> = {}) {
+      const sent: string[] = [];
+      globalThis.fetch = (async (_input, init) => {
+        const wire = String(init?.body);
+        sent.push(wire);
+        return refuse(wire) ? refusals[kind]() : upstream(false);
+      }) as typeof fetch;
+      const summary = { ...body(false, false), input: [...input, { type: "compaction_trigger" }] } as unknown as ReturnType<typeof body>;
+      const response = await send(summary, { ...imageConfig({ anthropicStableImageHistory: true }), ...extra });
+      return { sent, json: await response.json() };
+    }
+
+    // The settings of the other recovery steps must not decide whether the notes form is tried.
+    for (const extra of [{}, { compactionOverflowShrink: true }]) {
+      for (const kind of ["overflow", "tooLarge"] as const) {
+        test(`a summary refused for its size is sent once more with notes (${kind}, ${JSON.stringify(extra)})`, async () => {
+          const { sent, json } = await refusedSummary(kind, history, wire => wire.includes(png), extra);
+          expect(sent.map(wire => wire.includes(png))).toEqual([true, false]);
+          expect(sent[1]).toContain(COMPACTION_IMAGE_NOTE.slice(0, 40));
+          expect(json.output.map((item: { type: string }) => item.type)).toEqual(["compaction"]);
+          expect(decodeCompactionSummary(json.output[0].encrypted_content)).toBe("handoff summary");
+        });
+      }
+    }
+
+    test("another refusal, or a history without replaceable images, is not sent again", async () => {
+      const always = () => true;
+      expect((await refusedSummary("other", history, always)).sent).toHaveLength(1);
+      expect((await refusedSummary("overflow", history.slice(0, 1), always)).sent).toHaveLength(1);
+    });
+
+    test("the notes form is tried once: a second overflow ends the summary", async () => {
+      const { sent, json } = await refusedSummary("overflow", history, () => true);
+      expect(sent.map(wire => wire.includes(png))).toEqual([true, false]);
+      expect(json.error.code).toBe("context_length_exceeded");
+    });
+  });
+
+  test("additional instructions leave the Anthropic wire prefix and mandatory-tool guard unchanged", async () => {
+    const configWithInstructions = config();
+    const marker = "retain the unresolved decisions";
+    configWithInstructions.compactionAdditionalInstructions = marker;
+    const seen: Array<Record<string, any>> = [];
+    globalThis.fetch = (async (_input, init) => {
+      seen.push(JSON.parse(String(init?.body)));
+      return upstream(false);
+    }) as typeof fetch;
+    await (await send({ ...body(false, false), tool_choice: "required" }, configWithInstructions)).text();
+    const response = await send({ ...body(false), tool_choice: "required" }, configWithInstructions);
+    expect((await response.json()).status).toBe("completed");
+    expect(seen).toHaveLength(2);
+    expect(seen[1]!.system).toEqual(seen[0]!.system);
+    expect(seen[1]!.tools).toEqual(seen[0]!.tools);
+    expect(seen[1]!.tool_choice).toEqual({ type: "none" });
+    expect(JSON.stringify(seen[0])).not.toContain(marker);
+    expect(JSON.stringify(seen[1]).split(marker)).toHaveLength(2);
+    const content = seen[1]!.messages.at(-1).content;
+    const prompt = typeof content === "string" ? content : content.find((part: { type: string }) => part.type === "text")?.text;
+    expect(prompt).toStartWith(COMPACT_PROMPT);
+    expect(prompt).toEndWith(`${marker}\n\nReturn only the handoff summary. Do not call tools or continue the task.`);
+  });
+
   test("hosted search is prohibited upstream, the search sidecar never executes, and the summary keeps the ordinary catalog", async () => {
     const cfg = config();
     cfg.webSearchSidecar = { backend: "exa", exaApiKey: "synthetic-search-key" };
@@ -425,7 +565,6 @@ describe("Anthropic compaction through Responses delivery", () => {
     expect(result.output[0].type).toBe("compaction");
     expect(wires).toHaveLength(2);
     const [ordinary, summary] = wires as [typeof wires[0], typeof wires[0]];
-    // The sidecar's synthetic web_search wins the name over the hosted declaration on both turns.
     expect(ordinary.tools).toContainEqual(expect.objectContaining({ name: "web_search", input_schema: expect.anything() }));
     expect(summary.tools).toEqual(ordinary.tools);
     expect(summary.system).toEqual(ordinary.system);

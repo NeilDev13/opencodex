@@ -12,7 +12,6 @@ import { removeTreeWithRetry } from "../helpers/remove-tree";
 const originalFetch = globalThis.fetch;
 const originalOpenCodexHome = process.env.OPENCODEX_HOME;
 
-/** The exact Console Go rejection for a payload it accepts moments later. */
 const UPLOAD_REFUSAL = JSON.stringify({
   model: "muse-spark-1.3-contributor",
   error: {
@@ -22,7 +21,6 @@ const UPLOAD_REFUSAL = JSON.stringify({
   },
 });
 
-/** A deterministic 400 on the same wire: a verdict on the request, never a flap. */
 const EFFORT_REFUSAL = JSON.stringify({
   model: "muse-spark-1.3-contributor",
   error: {
@@ -61,12 +59,14 @@ function config(): OcxConfig {
        baseUrl: "https://opencode.ai/zen/go/v1",
        authMode: "key",
        apiKey: "go-test-key",
+       proxy: "direct",
      },
       other: {
         adapter: "openai-responses",
         baseUrl: "https://other.example.test/v1",
         authMode: "key",
         apiKey: "other-test-key",
+        proxy: "direct",
       },
    },
  } as OcxConfig;
@@ -99,6 +99,20 @@ function success(id: string): Response {
 }
 
 describe("Console Go transient upload refusal recovery", () => {
+  test("a root replay-refusal code vetoes the nested upload diagnostic", async () => {
+    let sends = 0;
+    globalThis.fetch = (async () => {
+      sends++;
+      return refusal(400, JSON.stringify({ ...JSON.parse(UPLOAD_REFUSAL), code: "upstream_response_refused" }));
+    }) as typeof fetch;
+    const cfg = config(); cfg.providers.go!.proxy = "direct";
+    const response = await handleResponses(request(), cfg, { model: "", provider: "" });
+    expect(sends).toBe(1);
+    expect(response.status).toBe(429);
+    expect((await response.json()).error.code).toBe("upstream_response_refused");
+    expect(response.headers.get("x-should-retry")).toBe("false");
+  });
+
   test("replays the refusal once and serves the retry with a byte-identical body", async () => {
     const outbound: string[] = [];
     globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
@@ -111,7 +125,6 @@ describe("Console Go transient upload refusal recovery", () => {
 
     expect(response.status).toBe(200);
     expect(outbound).toHaveLength(2);
-    // The replay must preserve the exact serialized request.
     expect(outbound[1]).toBe(outbound[0]);
     expect(logCtx.activeAttempt?.recoveryKinds).toEqual(["console-go-upload-retry"]);
   });
@@ -200,8 +213,6 @@ describe("Console destination and translated recovery controls", () => {
     globalThis.fetch = (async input => { outbound.push(String(input)); return refusal(); }) as typeof fetch;
     const response = await handleResponses(request(false, "opencode-go"), cfg, { model: "", provider: "" });
     expect(response.status).toBe(400);
-    // Canonical row names normalize their base URL. A configured send path survives
-    // that normalization and reaches the effective-destination recovery gate.
     expect(outbound).toEqual(["https://opencode.ai/zen/go/v1/unrelated"]);
     expect(await response.text()).toContain("Invalid upload request.");
   });

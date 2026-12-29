@@ -1,5 +1,7 @@
 /** Connectors that point a Google client at OpenCodex's gateway (Antigravity app, agy CLI). */
-export type GatewayClientId = "antigravity" | "agy";
+import type { GatewayClientId, GatewaySafetyState } from "../client-contract";
+
+export type { GatewayClientId, GatewaySafetyState } from "../client-contract";
 
 export interface GatewayClientContext {
   home: string;
@@ -27,8 +29,8 @@ export const GATEWAY_NOTE_TEXT = {
   "restart-app": "Restart Antigravity to apply a change.",
   "no-google-sign-in": "In gateway mode the app does not use the Google sign-in.",
   "agy-follows-app": "agy follows this file unless it is connected on its own.",
-  "settings-not-json": "settings.json is not strict JSON (comments, trailing commas or a syntax error). OpenCodex will not rewrite a file it cannot round-trip; fix or simplify it, then connect again.",
-  "settings-not-object": "settings.json does not hold a JSON object, so OpenCodex left it untouched.",
+  "settings-not-json": "The Antigravity settings file must contain strict JSON. Remove comments, trailing commas or syntax errors, then connect again.",
+  "settings-not-object": "The Antigravity settings file must contain a JSON object.",
   "no-restore-record": "No restore record exists (connected outside OpenCodex), so disconnect cannot restore your previous settings.",
   "new-terminal": "Open a new terminal to pick up the agy function.",
   "agy-version": "Gateway support needs agy 1.2.15 or newer.",
@@ -49,12 +51,20 @@ export interface GatewayOverride {
 export interface GatewayClientStatus {
   id: GatewayClientId;
   label: string;
-  state: "connected" | "disconnected" | "drifted";
+  state: GatewaySafetyState;
+  unifiedState: import("../unified-state").UnifiedIntegrationState;
+  safetyState: GatewaySafetyState;
+  pending?: boolean;
+  unavailableEvidence?: boolean;
   files: { path: string; role: string; exists: boolean }[];
   overrides: GatewayOverride[];
   notes: GatewayNote[];
   /** Antigravity only: `models.defaultModelId` as the settings file holds it now. */
   defaultModel?: string;
+}
+
+export interface GatewayClientSafetyStatus extends Omit<GatewayClientStatus, "state" | "safetyState" | "unifiedState"> {
+  state: GatewaySafetyState;
 }
 
 export type GatewayRefusalCode = "unsupported-file" | "agy-profile-restore-required" | "io-error";
@@ -74,7 +84,7 @@ export interface GatewayClientResult {
 export interface GatewayClientConnector {
   id: GatewayClientId;
   label: string;
-  status(ctx: GatewayClientContext, target?: GatewayTarget): GatewayClientStatus;
+  status(ctx: GatewayClientContext, target?: GatewayTarget): GatewayClientSafetyStatus;
   connect(ctx: GatewayClientContext, target: GatewayTarget): GatewayClientResult;
   disconnect(ctx: GatewayClientContext): GatewayClientResult;
 }

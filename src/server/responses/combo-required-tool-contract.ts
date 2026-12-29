@@ -3,7 +3,7 @@ import { mapToolChoice } from "../../responses/parser-tools";
 import { extractHostedWebSearch } from "../../web-search/synthetic-tool";
 import { modelInList, type OcxProviderConfig, type OcxTool } from "../../types";
 import { hasResponseMediaType } from "../../lib/http-response-semantics";
-import { applyReplayRefusalClientHeaders, isNonReplayableResponse, markResponseNonReplayable } from "../../lib/upstream-retry";
+import { applyTerminalRefusalClientHeaders, isNonReplayableResponse, markResponseNonReplayable } from "../../lib/upstream-retry";
 import { clientWireOf } from "../inference/client-wire";
 import { isPreinspectedJsonResponse, markPreinspectedJsonResponse } from "../relay";
 import { isAuthorizedProviderExecutedCall } from "../responses-undeclared-tool-guard";
@@ -15,7 +15,7 @@ export type RequiredToolContract =
 
 const allowedHostedSelectors = new Set([
   "web_search", "web_search_preview", "file_search", "computer_use_preview", "computer_use",
-  "code_interpreter", "image_generation", "image_gen", "tool_search",
+  "code_interpreter", "image_generation", "image_gen", "tool_search", "video_read",
 ]);
 
 function knownToolSelector(value: unknown): boolean {
@@ -53,9 +53,6 @@ export function chatCanPreserveMandatoryToolChoice(rawBody: unknown, provider: O
     || Array.isArray(body.input) && body.input.some(item => item && typeof item === "object"
       && (item.type === "additional_tools" || item.type === "tool_search_output")
       && Array.isArray(item.tools) && item.tools.length > 0);
-  // The parsed catalog includes additional_tools and tool_search_output. A static
-  // candidate check without it defers this decision to final request preparation.
-  // Hosted search belongs to the later sidecar injection owner.
   if (choice === "required" && hasDeclaredTools && effectiveTools !== undefined && effectiveTools.length === 0
     && !extractHostedWebSearch(Array.isArray(tools) ? tools : undefined)) return false;
   if (choice && typeof choice === "object" && !Array.isArray(choice)) {
@@ -68,12 +65,13 @@ export function chatCanPreserveMandatoryToolChoice(rawBody: unknown, provider: O
   return mapped === "required" || (!!mapped && typeof mapped === "object");
 }
 
-const hostedCalls = new Map([
+// video_read satisfies a required call through either of its call items (#9564).
+const hostedCalls = new Map<string, string | readonly string[]>([
   ["web_search", "web_search_call"], ["web_search_preview", "web_search_call"],
   ["file_search", "file_search_call"], ["code_interpreter", "code_interpreter_call"],
   ["image_generation", "image_generation_call"], ["image_gen", "image_generation_call"],
   ["mcp", "mcp_call"], ["computer_use", "computer_call"],
-  ["computer_use_preview", "computer_call"],
+  ["computer_use_preview", "computer_call"], ["video_read", ["video_metadata_call", "video_read_call"]],
 ]);
 
 /** Unknown declarations abstain: their successful output spelling is not ours to guess. */
@@ -89,7 +87,7 @@ export function requiredToolContractOf(rawBody: unknown): RequiredToolContract |
       if (type === "function" || type === "custom") continue;
       const callType = typeof type === "string" ? hostedCalls.get(type) : undefined;
       if (!callType) return;
-      hostedCallTypes.add(callType);
+      for (const call of typeof callType === "string" ? [callType] : callType) hostedCallTypes.add(call);
     }
     return { kind: "any", hostedCallTypes };
   }
@@ -139,7 +137,7 @@ export async function judgeBufferedRequiredTool(response: Response, requirement:
       // but never buy another execution merely because the required client call is missing.
       if (hostedEffect) {
         markResponseNonReplayable(failure);
-        applyReplayRefusalClientHeaders(failure.headers);
+        applyTerminalRefusalClientHeaders(failure.headers);
       }
       return failure;
     }

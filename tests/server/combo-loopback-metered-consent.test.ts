@@ -5,7 +5,7 @@ import { handleChatCompletions } from "../../src/server/chat-completions";
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import { handleResponsesCompact } from "../../src/server/responses/compact";
 import { admissionMayUseMeteredComboTargets } from "../../src/server/admission-model-scope";
-import { resolveApiAuth, type DataPlaneAdmission } from "../../src/server/auth-cors";
+import { resolveApiAuth, resolveDataPlaneAdmissionSecret, type DataPlaneAdmission } from "../../src/server/auth-cors";
 import { clearComboTargetCooldowns, coolComboTarget } from "../../src/combos/failover";
 import { clearComboSelectionState, tryPickComboModel } from "../../src/combos/resolve";
 import { comboDestinationQuotaExhausted } from "../../src/router";
@@ -33,7 +33,8 @@ import * as coreAuth from "../../src/server/responses/core-auth";
 import * as requestPrepare from "../../src/server/responses/request-prepare";
 
 const issued = { id: "issued", name: "issued", key: "ocx_data_" + "a".repeat(40), createdAt: "2026-10-15T00:00:00Z" };
-const keyed: DataPlaneAdmission = { kind: "configured", keyId: issued.id, source: "bearer" };
+// Resolved like a real request, so it carries the principal an open socket rechecks per frame.
+const keyed: DataPlaneAdmission = resolveDataPlaneAdmissionSecret(issued.key, { apiKeys: [issued] }, "bearer")!;
 const local: DataPlaneAdmission = { kind: "loopback", source: "loopback" };
 const originalRandom = Math.random;
 let sent: string[];
@@ -96,6 +97,41 @@ test("quota-only failover returns a transient rate limit without sending to a me
   }) as typeof fetch;
   expect(await post("responses", cfg, local)).toBe(429);
   expect(sent).toEqual(["subscription"]);
+});
+
+test.each([
+  { status: 413, stream: false }, { status: 413, stream: true }, { status: 429, stream: false },
+])("quota-only same-model failover preserves a terminal retry veto %j", async ({ status, stream }) => {
+  const cfg = config(true);
+  cfg.combos!.chain = {
+    ...cfg.combos!.chain!, quotaOnlyFallback: true, preserveFallbackModel: true,
+    targets: [{ provider: "subscription", model: "m" }, { provider: "paid", model: "m", metered: true }],
+  };
+  cfg.providers.subscription!.fetch = (async () => {
+    sent.push("subscription");
+    const code = status === 413 ? "context_length_exceeded" : "insufficient_quota";
+    return Response.json({ error: { code, message: code } }, {
+      status, headers: { "x-should-retry": "false", "retry-after": "60" },
+    });
+  }) as typeof fetch;
+  const req = new Request("http://localhost:16389/v1/responses", {
+    method: "POST", headers: { "content-type": "application/json" },
+    body: JSON.stringify({ model: "combo/chain", input: "hi", stream }),
+  });
+  const response = await handleResponses(req, cfg, { model: "", provider: "" }, { admission: local });
+  const text = await response.text();
+  expect(sent, `HTTP ${response.status}: ${text.slice(0, 300)}`).toEqual(["subscription"]);
+  expect(response.status).toBe(stream ? 200 : status);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(response.headers.get("retry-after")).toBeNull();
+  if (stream) {
+    const events = text.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
+    expect(events.filter(event => event.type === "response.failed")).toMatchObject([
+      { response: { status: "failed", error: { code: "context_length_exceeded" } } },
+    ]);
+  } else if (status === 413) {
+    expect(JSON.parse(text).error.code).toBe("context_length_exceeded");
+  }
 });
 
 test("quota-only failover never treats a preexisting transient cooldown as exhausted quota", async () => {
@@ -183,7 +219,7 @@ test("quota-only Codex pool fallback waits until every usable account has exhaus
   cfg.activeCodexAccountId = accounts[0];
   for (const id of accounts) saveCodexAccountCredential(id, {
     accessToken: "fixture-access", refreshToken: "fixture-refresh",
-    expiresAt: Date.now() + 300_000, chatgptAccountId: `workspace-${id}`,
+    expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: `workspace-${id}`,
   });
   try {
     const reset = Math.floor((Date.now() + 600_000) / 1000);
@@ -342,7 +378,7 @@ test("a router-collapsed quota-only Combo skips a Codex pool whose usable accoun
   cfg.activeCodexAccountId = accounts[0];
   for (const id of accounts) saveCodexAccountCredential(id, {
     accessToken: "fixture-access", refreshToken: "fixture-refresh",
-    expiresAt: Date.now() + 300_000, chatgptAccountId: `workspace-${id}`,
+    expiresAt: Date.now() + 60 * 60_000, chatgptAccountId: `workspace-${id}`,
   });
   try {
     const reset = Math.floor((Date.now() + 600_000) / 1000);
@@ -683,6 +719,9 @@ test("WebSocket frames retain local or keyed consent and reject spoofed consent"
   expect(sent).toEqual(["paid"]);
 });
 
+/** Any positive interval sends the second request through the pacing wait; the hold below decides how long it waits. */
+const PACED_INTERVAL_MS = 50;
+
 /**
  * Holds the second send of `provider` at its pacing wait until `release` runs, so a test changes the config
  * while that send is known to wait. `entered` resolves once the send is held there.
@@ -747,7 +786,7 @@ for (const collapsed of [false, true]) {
     cfg.defaultProvider = "primary";
     cfg.combos!.chain = { ...cfg.combos!.chain!, alias: "chain-model", quotaOnlyFallback: true, targets: [{ provider: "paid", model: "m" }] };
     cfg.subagentModelFallback = ["chain-model"];
-    cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: 1_500 };
+    cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: PACED_INTERVAL_MS };
     const send = () => collapsed
       ? handleResponses(request("responses", "primary/m", { "x-openai-subagent": "collab_spawn" }), cfg, { model: "", provider: "" }, { admission: local })
       : handleResponses(request("responses"), cfg, { model: "", provider: "" }, { admission: local });
@@ -772,7 +811,7 @@ for (const collapsed of [false, true]) {
     cfg.combos!.chain = { ...cfg.combos!.chain!, alias: "chain-model", quotaOnlyFallback: true, targets: [{ provider: "paid", model: "m" }] };
     cfg.subagentModelFallback = ["chain-model"];
     cfg.apiKeys = [{ ...issued, allowMeteredComboTargets: true }];
-    cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: 1_500 };
+    cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: PACED_INTERVAL_MS };
     const send = () => collapsed
       ? handleResponses(request("responses", "primary/m", { "x-openai-subagent": "collab_spawn" }), cfg, { model: "", provider: "" }, { admission: keyed })
       : handleResponses(request("responses"), cfg, { model: "", provider: "" }, { admission: keyed });
@@ -794,7 +833,7 @@ test("a Combo child rechecks the key's live scope against the model it sends aft
   const cfg = config(true);
   cfg.providers["openai-apikey"] = {
     adapter: "openai-responses", baseUrl: "https://api.openai.com/v1", authMode: "key", apiKey: "fixture-key",
-    models: ["gpt-5.6-sol-pro", "gpt-5.6-sol"], requestPacing: { enabled: true, minIntervalMs: 1_500 },
+    models: ["gpt-5.6-sol-pro", "gpt-5.6-sol"], requestPacing: { enabled: true, minIntervalMs: PACED_INTERVAL_MS },
     fetch: (async () => {
       sent.push("openai-apikey");
       return Response.json({ error: { message: "fixture refusal", type: "invalid_request_error" } }, { status: 400 });
@@ -822,7 +861,7 @@ for (const wire of ["responses", "chat"] as const) {
     // An unmarked target of an ordinary Combo needs no paid consent, so only the key itself admits the send.
     cfg.combos!.chain = { strategy: "failover", targets: [{ provider: "subscription", model: "m" }] };
     cfg.apiKeys = [issued];
-    cfg.providers.subscription!.requestPacing = { enabled: true, minIntervalMs: 1_500 };
+    cfg.providers.subscription!.requestPacing = { enabled: true, minIntervalMs: PACED_INTERVAL_MS };
     // The Chat variant sends each eligible candidate natively, outside request preparation.
     if (wire === "chat") cfg.protocols = { rollout: { nativeChatCombos: true } };
     const send = () => wire === "chat"
@@ -852,7 +891,7 @@ for (const [change, apply] of [
     // quota-only rule applies.
     cfg.combos!.chain = { strategy: "failover", alias: "chain-model", targets: [{ provider: "paid", model: "m" }] };
     cfg.subagentModelFallback = ["chain-model"];
-    cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: 1_500 };
+    cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: PACED_INTERVAL_MS };
     const send = () => collapsed
       ? handleResponses(request("responses", "primary/m", { "x-openai-subagent": "collab_spawn" }), cfg, { model: "", provider: "" }, { admission: local })
       : handleResponses(request("responses"), cfg, { model: "", provider: "" }, { admission: local });
@@ -892,7 +931,7 @@ test("a router-collapsed quota-only send keeps its consent rule when the Combo i
   // An unmarked paid API target needs consent only under the quota-only rule.
   cfg.combos!.chain = { ...cfg.combos!.chain!, alias: "chain-model", quotaOnlyFallback: true, targets: [{ provider: "paid", model: "m" }] };
   cfg.subagentModelFallback = ["chain-model"];
-  cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: 1_500 };
+  cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: PACED_INTERVAL_MS };
   const send = () => handleResponses(request("responses", "primary/m", { "x-openai-subagent": "collab_spawn" }),
     cfg, { model: "", provider: "" }, { admission: local });
   noteSubagentModelFailure("primary/m", "429", cfg);
@@ -918,7 +957,7 @@ for (const collapsed of [false, true]) {
       allowPrivateNetwork: true, models: ["m"],
       fetch: (async () => { sent.push(name); return Response.json({ error: { message: "fixture refusal", type: "invalid_request_error" } }, { status: 400 }); }) as typeof fetch });
     cfg.providers.selector = loopbackRow("selector");
-    cfg.providers.mirror = { ...loopbackRow("mirror"), requestPacing: { enabled: true, minIntervalMs: 1_500 } };
+    cfg.providers.mirror = { ...loopbackRow("mirror"), requestPacing: { enabled: true, minIntervalMs: PACED_INTERVAL_MS } };
     cfg.blockedModelRedirects = { "selector/m": "mirror/m" };
     cfg.combos!.chain = { strategy: "failover", alias: "chain-model", quotaOnlyFallback: true,
       targets: [{ provider: "selector", model: "m" }] };
@@ -1004,7 +1043,7 @@ test("a router-collapsed send keeps the consent its prepared paid destination ne
   cfg.defaultProvider = "primary";
   cfg.combos!.chain = { ...cfg.combos!.chain!, alias: "chain-model", quotaOnlyFallback: true, targets: [{ provider: "paid", model: "m" }] };
   cfg.subagentModelFallback = ["chain-model"];
-  cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: 1_500 };
+  cfg.providers.paid!.requestPacing = { enabled: true, minIntervalMs: PACED_INTERVAL_MS };
   const send = () => handleResponses(request("responses", "primary/m", { "x-openai-subagent": "collab_spawn" }),
     cfg, { model: "", provider: "" }, { admission: local });
   noteSubagentModelFailure("primary/m", "429", cfg);

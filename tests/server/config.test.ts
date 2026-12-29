@@ -35,6 +35,7 @@ import {
 import * as windowsAcl from "../../src/lib/windows-secret-acl";
 import { setTrustedWindowsSystemDirectoryResolverForTests } from "../../src/lib/windows-elevation";
 import { AtomicWriteResidualTempError, atomicWriteFile, atomicWriteFileAsync, hardenConfigDir, hardenExistingSecret, renameAtomicFile, saveConfig } from "../../src/config";
+import { mergeConfigDefaults } from "../../src/config/diagnostics";
 import { nextAtomicTempSequence } from "../../src/config/atomic-write";
 import { flushConfigDirHardeningForTests } from "../../src/config/paths";
 import {
@@ -49,7 +50,7 @@ import { migrateStartupXaiResponses } from "../../src/server/xai-responses-start
 import { migrateZaiResponsesDefault } from "../../src/providers/zai-responses-migration";
 import { migrateStartupZaiResponses } from "../../src/server/zai-responses-startup";
 import * as configStore from "../../src/config";
-import { runRetiredCodexModelMigration, RETIRED_MODEL_MIGRATION_CUTOFF } from "../../src/codex/retired-model-migration";
+import { HELPER_MODEL_DEFAULTS_VERSION, runRetiredCodexModelMigration, RETIRED_MODEL_MIGRATION_CUTOFF } from "../../src/codex/retired-model-migration";
 import { providerManagementConfigError } from "../../src/server/auth-cors";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
 let testDir = "";
@@ -229,10 +230,9 @@ describe("retired Codex model migration", () => {
     } as never as ReturnType<typeof getDefaultConfig>;
 
     expect(runRetiredCodexModelMigration(stored, after)).toBe(true);
-    expect(stored.webSearchSidecar?.model).toBe("gpt-5.6-luna");
-    expect(stored.visionSidecar?.model).toBe("gpt-5.6-luna");
-    expect(stored.tokenGuardian?.codexWarmupModel).toBe("gpt-5.6-luna");
-    // Sibling keys survive: this rewrites one slug, it does not rebuild the block.
+    expect(stored.webSearchSidecar?.model).toBe("gpt-6-luna");
+    expect(stored.visionSidecar?.model).toBe("gpt-6-luna");
+    expect(stored.tokenGuardian?.codexWarmupModel).toBe("gpt-6-luna");
     expect(stored.webSearchSidecar?.reasoning).toBe("low");
     expect(stored.tokenGuardian?.codexWarmupEnabled).toBe(true);
     // Idempotent, so a second start does not report a write it does not need.
@@ -242,16 +242,68 @@ describe("retired Codex model migration", () => {
   test("the retired-model migration leaves any other stored slug alone", () => {
     const after = RETIRED_MODEL_MIGRATION_CUTOFF + 1;
     const chosen = {
-      ...getDefaultConfig(),
+      ...getDefaultConfig(), helperModelDefaultsVersion: undefined,
       webSearchSidecar: { model: "claude-sonnet-5" },
       visionSidecar: { model: "gpt-5.6-terra" },
       tokenGuardian: { codexWarmupModel: "gpt-5.5" },
     } as never as ReturnType<typeof getDefaultConfig>;
 
+    expect(runRetiredCodexModelMigration(chosen, after)).toBe(true);
+    expect(chosen.helperModelDefaultsVersion).toBe(HELPER_MODEL_DEFAULTS_VERSION);
     expect(runRetiredCodexModelMigration(chosen, after)).toBe(false);
     expect(chosen.webSearchSidecar?.model).toBe("claude-sonnet-5");
     expect(chosen.visionSidecar?.model).toBe("gpt-5.6-terra");
     expect(chosen.tokenGuardian?.codexWarmupModel).toBe("gpt-5.5");
+  });
+});
+
+describe("one-time helper model defaults move (owner decision 2026-12-22)", () => {
+  const after = RETIRED_MODEL_MIGRATION_CUTOFF + 1;
+  const helperConfig = (model: string) => ({
+    ...getDefaultConfig(), helperModelDefaultsVersion: undefined,
+    webSearchSidecar: { model, reasoning: "low" },
+    visionSidecar: { model },
+    tokenGuardian: { codexWarmupEnabled: true, codexWarmupModel: model },
+  } as never as ReturnType<typeof getDefaultConfig>);
+
+  test("a stored GPT-5.6 Luna helper moves to GPT-6 Luna once, and a later reselection stays", () => {
+    const stored = helperConfig("gpt-5.6-luna");
+    expect(runRetiredCodexModelMigration(stored, after)).toBe(true);
+    expect(stored.webSearchSidecar?.model).toBe("gpt-6-luna");
+    expect(stored.visionSidecar?.model).toBe("gpt-6-luna");
+    expect(stored.tokenGuardian?.codexWarmupModel).toBe("gpt-6-luna");
+    expect(stored.webSearchSidecar?.reasoning).toBe("low");
+    expect(stored.tokenGuardian?.codexWarmupEnabled).toBe(true);
+    stored.visionSidecar = { model: "gpt-5.6-luna" };
+    expect(runRetiredCodexModelMigration(stored, after)).toBe(false);
+    expect(stored.visionSidecar?.model).toBe("gpt-5.6-luna");
+  });
+
+  test("a fresh config starts past the move and is not written", () => {
+    const fresh = getDefaultConfig();
+    expect(fresh.helperModelDefaultsVersion).toBe(HELPER_MODEL_DEFAULTS_VERSION);
+    expect(runRetiredCodexModelMigration(fresh, after)).toBe(false);
+  });
+
+  test("an upgraded config with no stored helper model still records the move, so a first choice of the old model stays", () => {
+    const upgraded = { ...getDefaultConfig(), helperModelDefaultsVersion: undefined };
+    expect(runRetiredCodexModelMigration(upgraded, after)).toBe(true);
+    expect(upgraded.webSearchSidecar?.model).toBeUndefined();
+    upgraded.webSearchSidecar = { model: "gpt-5.6-luna" };
+    expect(runRetiredCodexModelMigration(upgraded, after)).toBe(false);
+    expect(upgraded.webSearchSidecar?.model).toBe("gpt-5.6-luna");
+  });
+
+  test("loading a config saved before the move does not claim it already ran", () => {
+    const merged = mergeConfigDefaults({ port: 10100, providers: {}, defaultProvider: "openai" }) as Record<string, unknown>;
+    expect(merged.helperModelDefaultsVersion).toBeUndefined();
+    expect(merged.providerDefaultModelsVersion).toBeUndefined();
+  });
+
+  test("the move runs before the retired-model cutoff as well", () => {
+    const stored = helperConfig("gpt-5.6-luna");
+    expect(runRetiredCodexModelMigration(stored, RETIRED_MODEL_MIGRATION_CUTOFF - 1)).toBe(true);
+    expect(stored.tokenGuardian?.codexWarmupModel).toBe("gpt-6-luna");
   });
 });
 
@@ -363,7 +415,6 @@ describe("one-time Z.AI Responses upgrade", () => {
     expect(upgraded.providers.zai).toMatchObject({ ...CANONICAL, zaiResponsesDefaultVersion: 1 });
     expect(upgraded.providers.zai!.defaultModel).toBe("glm-5.3");
     expect(loadConfig().providers.zai).toEqual(upgraded.providers.zai);
-    // The caller's snapshot is not mutated in place, and a second boot is a no-op.
     expect(config.providers.zai).toMatchObject(RETIRED);
     expect(migrateZaiResponsesDefault(upgraded)).toBe(false);
   });
@@ -901,9 +952,6 @@ describe("opencodex config defaults", () => {
     });
   });
 
-  // A write must not inherit the read path's degrade-to-undefined: dropping a malformed
-  // map on load leaves the raw entries in the file to be repaired by hand, but dropping
-  // it on a write erases every order the user had set and still reports success.
   test("config candidates reject a malformed selection-order map instead of erasing it", () => {
     const base = getDefaultConfig();
 
@@ -919,8 +967,6 @@ describe("opencodex config defaults", () => {
       ok: false,
       error: expect.stringContaining("activeCodexAccountPinned"),
     });
-    // A coercing guard lets these through — String(123) matches the id pattern — and the
-    // schema's .catch(undefined) then drops the pin while reporting the write as a success.
     for (const pin of [123, true, ["work"]]) {
       expect(validateConfigCandidate({ ...base, activeCodexAccountPinned: pin })).toMatchObject({
         ok: false,
@@ -942,7 +988,7 @@ describe("opencodex config defaults", () => {
 
   test("config candidates validate Claude Code subagent effort levels", () => {
     const base = getDefaultConfig();
-    for (const subagentEffort of ["low", "medium", "high", "xhigh", "max"]) {
+    for (const subagentEffort of ["low", "medium", "high", "xhigh", "max", "persistent"]) {
       expect(validateConfigCandidate({
         ...base,
         claudeCode: { ...base.claudeCode, subagentEffort },
@@ -1169,6 +1215,20 @@ describe("opencodex config defaults", () => {
       expect(diagnostics.source).toBe("fallback");
       expect(diagnostics.error).toContain("multiAgentGuidanceEnabled");
     }
+  });
+
+  test("subagentAnyModel is off by default and a malformed value only turns it off", () => {
+    const base = {
+      port: 12345,
+      providers: { local: { adapter: "openai-chat", baseUrl: "https://api.example.test/v1", apiKey: "k" } },
+      defaultProvider: "local",
+    };
+    expect(getDefaultConfig().subagentAnyModel).toBeUndefined();
+    writeConfig({ ...base, subagentAnyModel: true });
+    expect(loadConfig().subagentAnyModel).toBe(true);
+    writeConfig({ ...base, subagentAnyModel: "yes" });
+    expect(loadConfig().subagentAnyModel).toBeUndefined();
+    expect(loadConfig().defaultProvider).toBe("local");
   });
 
   test("agentTaskRecovery is explicit, bounded, and degrades invalid hand edits", () => {
@@ -1495,10 +1555,6 @@ describe("opencodex config defaults", () => {
       expect(readConfigDiagnostics().error).toBeNull();
     }
 
-    // The regression this guards: `providerConfigSchema` ends in `.passthrough()`, so an
-    // undeclared key survives verbatim. Before the enum was declared, "shel" was accepted,
-    // persisted, and then silently resolved to the `code_mode_only` default — the operator
-    // asked for shell mode, got code mode, and was told nothing.
     writeConfig({
       port: 12345,
       providers: {
@@ -1832,11 +1888,9 @@ describe("opencodex config defaults", () => {
     try {
       const loaded = loadConfig();
 
-      // Merge should fill in missing providers and defaultProvider from defaults
       expect(loaded.port).toBe(10100);
       expect(loaded.defaultProvider).toBe("openai");
       expect(loaded.providers).toBeDefined();
-      // No backup created — config was repaired, not rejected
       const backups = backupNames();
       expect(backups).toHaveLength(0);
       expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("repaired"));
@@ -2095,12 +2149,6 @@ describe("opencodex config defaults", () => {
     });
     expect(readConfigDiagnostics().error).toBeNull();
 
-    // A registry `modelWireDefaults` entry that selects openai-responses for a
-    // Responses inbound must be honored by validation, exactly as the runtime
-    // honors it. DeepSeek's preset routes `deepseek-v4-flash` over native
-    // Responses for a Responses inbound while the provider-wide wire stays
-    // openai-chat; validating from `registry.adapter` alone rejected a
-    // preference the runtime would have accepted.
     writeConfig({
       port: 12345,
       providers: {
@@ -2114,12 +2162,6 @@ describe("opencodex config defaults", () => {
     });
     expect(readConfigDiagnostics().error).toBeNull();
 
-    // The mirror of the case above. `volcengine-agent-plan` is a Responses registry row
-    // with `preserveCustomDestination`, so a config reusing that id while pointing at a
-    // different endpoint keeps its own transport at runtime —
-    // `providerMatchesRegistryTransport()` returns false and `routedProviderConfig()`
-    // preserves the configured `openai-chat` adapter. Validating from `registry.adapter`
-    // unconditionally would accept a preference that the Responses adapter never sees.
     writeConfig({
       port: 12345,
       providers: {
@@ -2543,7 +2585,6 @@ describe("opencodex config defaults", () => {
   });
 
   describe("one bad entry in an independent section does not discard the config (#1785)", () => {
-    /** Two usable providers, a disabled one, prices, and a profile worth keeping. */
     function configWith(extra: Record<string, unknown>): void {
       writeConfig({
         port: 10100,
@@ -2568,7 +2609,6 @@ describe("opencodex config defaults", () => {
       try {
         const loaded = loadConfig() as Record<string, any>;
 
-        // The reported symptom was 11 providers on disk and 1 served.
         expect(Object.keys(loaded.providers)).toEqual(expect.arrayContaining(["TR", "keep1", "keep2"]));
         expect(loaded.modelCosts).toHaveProperty("keep1/m");
         expect(Object.keys(loaded.routingProfiles)).toEqual(["good"]);
@@ -2595,13 +2635,6 @@ describe("opencodex config defaults", () => {
     });
 
     test("diagnostics keep the operator's config instead of reporting defaults", () => {
-      // The salvage in loadConfig was not enough on its own. readConfigDiagnostics returned
-      // getDefaultConfig(), and a config command writing that result back would have persisted
-      // built-in defaults over the operator's providers, keys and prices.
-      //
-      // The failure is still REPORTED -- source stays "fallback" and error keeps the schema
-      // message, which is what provider reload, catalog sync, cost reconcile and codex admission
-      // gate on. Only the config payload changes.
       configWith({
         routingProfiles: {
           good: { candidates: [{ provider: "keep1", model: "m" }] },
@@ -2627,10 +2660,6 @@ describe("opencodex config defaults", () => {
     });
 
     test("salvage repeats when dropping one entry exposes a new failure", () => {
-      // Sections are not independent of each other: a profile alias is validated against the
-      // combo map, so removing an invalid combo can surface a NEW failure in a profile that
-      // was fine while that combo existed. A single-pass salvage saw that second failure and
-      // discarded the whole config -- the outcome this exists to stop.
       configWith({
         combos: {
           badCombo: { members: [{ provider: "nope-not-configured", model: "m" }] },
@@ -2644,7 +2673,6 @@ describe("opencodex config defaults", () => {
       try {
         const loaded = loadConfig() as Record<string, any>;
 
-        // Everything unrelated survives, and both bad entries are gone.
         expect(Object.keys(loaded.providers)).toEqual(expect.arrayContaining(["TR", "keep1", "keep2"]));
         expect(loaded.modelCosts).toHaveProperty("keep1/m");
         expect(Object.keys(loaded.combos ?? {})).not.toContain("badCombo");
@@ -2707,8 +2735,6 @@ describe("opencodex config defaults", () => {
     });
 
     test("a failure outside those sections still falls back, unchanged", () => {
-      // The salvage path must not become a way to load configs that are broken
-      // somewhere it cannot reason about.
       writeConfig({
         port: 10100,
         providers: {
@@ -3526,7 +3552,6 @@ describe("config.ts – sync writer timeout keying (#840 refinement)", () => {
 
 describe("config.ts – atomic writes preserve symlinked destinations", () => {
   test.skipIf(!canSymlink)("a symlinked destination survives the write and the real file receives it", () => {
-    // Dotfiles shape: ~/.codex/config.toml -> ~/dotfiles/.codex/config.toml
     const repoDir = join(testDir, "dotfiles");
     mkdirSync(repoDir, { recursive: true });
     const realFile = join(repoDir, "config.toml");
@@ -3578,8 +3603,6 @@ describe("config.ts – atomic writes preserve symlinked destinations", () => {
     const link = join(testDir, "dangling.toml");
     symlinkSync(join(testDir, "gone", "config.toml"), link);
 
-    // The target volume may only be temporarily unavailable; replacing the link
-    // would recreate the dotfiles divergence this fix exists to prevent.
     expect(() => atomicWriteFile(link, "recovered")).toThrow(/unresolvable symlinked write target/);
     expect(lstatSync(link).isSymbolicLink()).toBe(true);
     expect(existsSync(join(testDir, "gone"))).toBe(false);
@@ -3682,8 +3705,6 @@ describe("codex account selection order", () => {
     writePriorityConfig(priorities);
 
     const diagnostics = readConfigDiagnostics();
-    // Selection order is a preference: a malformed map must never trip the
-    // backup-and-defaults repair path that would reset providers.
     expect(diagnostics.source).toBe("file");
     expect(diagnostics.error).toBeNull();
     expect(diagnostics.config.codexAccountPriorities).toBeUndefined();

@@ -1,6 +1,11 @@
 import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { createKiroAdapter } from "../../src/adapters/kiro";
 import { ADAPTER_REGISTRY } from "../../src/adapters/registry";
+import { keepSessionForTests, takeKeptSession } from "../../src/adapters/agy-acp/adapter";
+import { runWithRequestPeer } from "../../src/lib/request-peer-scope";
+import { mintConnectionReplayScope } from "../../src/responses/state/connection-scope";
+import { handleResponses } from "../../src/server/responses";
+import { acpResumeOwner } from "../../src/server/responses/replay-owner";
 import { parseRequest } from "../../src/responses/parser";
 import { bindTurnTerminationScope, rememberDeliveredFinalAnswer } from "../../src/responses/turn-termination";
 import { conversationIdFromResponsesRequest } from "../../src/server/request-log-conversation";
@@ -18,6 +23,106 @@ beforeEach(() => {
 afterEach(() => {
   releaseSpendHome?.();
   releaseSpendHome = undefined;
+});
+
+test("a recovered parent turn can claim its ACP continuation with the original socket lifetime", async () => {
+  const config = routedConfig({ enabled: true });
+  const model = "gemini-3.8-flash";
+  config.providers.acp = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp", models: [model] };
+  const thread = "fixture-parent";
+  const connection = { id: "fixture-generation", thread, lifetime: new AbortController(), owner: { loopbackScope: mintConnectionReplayScope(thread)! } };
+  const owner = acpResumeOwner(undefined, thread, connection, config)!;
+  const workspace = { dir: "fixture", tmp: "fixture", remove: async () => {} };
+  const headers = codexHeaders("acct-caller", { "thread-id": thread, "content-type": "application/json" });
+  headers.delete("x-openai-subagent");
+  const input = [
+    { type: "function_call", call_id: "call_fixture", name: "fixture_tool", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_fixture", output: "fixture result" },
+    {
+      type: "agent_message", author: "/root/worker", recipient: "/root",
+      content: [{ type: "input_text", text: FINAL_ANSWER_ENVELOPE.replace("Sender: /root", "Sender: /root/worker") },
+        { type: "encrypted_content", encrypted_content: FERNET_TASK }],
+    },
+  ];
+  let recoveries = 0;
+  globalThis.fetch = (async () => { recoveries++; return new Response(recoverySse("Fixture final answer.")); }) as typeof fetch;
+  const create = ADAPTER_REGISTRY["agy-acp"].create;
+  let observedSignal: AbortSignal | undefined;
+  let claimed: typeof workspace | undefined;
+  const factory = spyOn(ADAPTER_REGISTRY["agy-acp"], "create").mockImplementation((provider, context) => ({
+    ...create(provider, context),
+    async runTurn(parsed, _incoming, emit) {
+      observedSignal = parsed._acpResumeOwner?.signal;
+      claimed = takeKeptSession(parsed, model)?.workspace;
+      emit({ type: "done" });
+    },
+  }));
+  try {
+    keepSessionForTests(owner, "call_fixture", "fixture-session", workspace, model);
+    const req = new Request("http://localhost/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: `acp/${model}`, input, stream: false }) });
+    const response = await runWithRequestPeer({ local: true }, () => handleResponses(req, config, { model: "", provider: "" }, {
+      inboundTransport: "websocket", admission: { kind: "loopback", source: "loopback" }, acpResumeConnection: connection,
+    }));
+    const body = await response.text();
+    expect(response.status).toBe(200);
+    expect(body).not.toContain(FERNET_TASK);
+    expect(recoveries).toBe(1);
+    expect(observedSignal).toBe(connection.lifetime.signal);
+    expect(claimed).toBe(workspace);
+  } finally {
+    connection.lifetime.abort();
+    factory.mockRestore();
+  }
+});
+
+test("an HTTP turn on the same thread neither claims nor consumes a socket's retained ACP session", async () => {
+  const config = routedConfig({ enabled: true });
+  const model = "gemini-3.8-flash";
+  config.providers.acp = { adapter: "agy-acp", baseUrl: "https://antigravity.google/docs/cli/acp", models: [model] };
+  const thread = "fixture-parent";
+  const connection = { id: "fixture-generation", thread, lifetime: new AbortController(), owner: { loopbackScope: mintConnectionReplayScope(thread)! } };
+  const owner = acpResumeOwner(undefined, thread, connection, config)!;
+  let removals = 0;
+  const workspace = { dir: "fixture", tmp: "fixture", remove: async () => { removals++; } };
+  const headers = codexHeaders("acct-caller", { "thread-id": thread, "content-type": "application/json" });
+  headers.delete("x-openai-subagent");
+  const input = [
+    { type: "message", role: "user", content: [{ type: "input_text", text: "fixture request" }] },
+    { type: "function_call", call_id: "call_fixture", name: "fixture_tool", arguments: "{}" },
+    { type: "function_call_output", call_id: "call_fixture", output: "fixture result" },
+  ];
+  const create = ADAPTER_REGISTRY["agy-acp"].create;
+  let observed: OcxParsedRequest | undefined;
+  let claimedOverHttp: unknown = "not called";
+  const factory = spyOn(ADAPTER_REGISTRY["agy-acp"], "create").mockImplementation((provider, context) => ({
+    ...create(provider, context),
+    async runTurn(parsed, _incoming, emit) {
+      observed = parsed;
+      claimedOverHttp = takeKeptSession(parsed, model);
+      emit({ type: "done" });
+    },
+  }));
+  try {
+    keepSessionForTests(owner, "call_fixture", "fixture-session", workspace, model, [{ role: "user", content: "fixture request" }]);
+    const req = new Request("http://localhost/v1/responses", { method: "POST", headers,
+      body: JSON.stringify({ model: `acp/${model}`, input, stream: false }) });
+    const response = await runWithRequestPeer({ local: true }, () => handleResponses(req, config, { model: "", provider: "" }, {
+      admission: { kind: "loopback", source: "loopback" },
+    }));
+    expect(response.status).toBe(200);
+    await response.text();
+    expect(observed).toBeDefined();
+    expect(observed!._acpResumeOwner).toBeUndefined();
+    expect(claimedOverHttp).toBeUndefined();
+    expect(removals).toBe(0);
+    expect(connection.lifetime.signal.aborted).toBe(false);
+    // The socket that owns the session can still continue it.
+    expect(takeKeptSession({ ...observed!, _acpResumeOwner: owner }, model)?.workspace).toBe(workspace);
+  } finally {
+    connection.lifetime.abort();
+    factory.mockRestore();
+  }
 });
 
 test("replay reuses admitted recovery after a tool result without another network call", async () => {
@@ -175,8 +280,6 @@ test.each([true, false, undefined])("fresh recovery and cache-only reparse prese
       const observed = observations[index]!;
       expect(observed.cohort).toBe(cohort);
       expect(observed.thread).toBe(parentThread);
-      // A child's own thread-id owns its replay record (#8632); the parent header stays the
-      // routing/cohort identity above and remains the fallback when thread-id is absent.
       expect(observed.replay).toMatchObject({ clientThreadId: "distinct-child-thread" });
       expect(observed.replay).toEqual(observations[0]!.replay);
       for (const body of [observed.raw, providerBodies[index]!]) {
@@ -194,8 +297,6 @@ test.each([true, false, undefined])("fresh recovery and cache-only reparse prese
   }
 });
 
-// #8787 review (PRRT_kwDOS-0Gi863ySFf): the recovery re-parse must keep Codex's own "new" turn
-// metadata, or a recovered first turn never starts a perMessageEffort history.
 test.each([true, false])("recovery re-parse keeps the Codex new-history receipt (%s)", async (isNew) => {
   const { post, providerResponse } = await import("../helpers/agent-task-recovery");
   let recoveries = 0;
@@ -412,7 +513,6 @@ test("Responses handler restores known history and recovers only the new MESSAGE
     expect(sent).not.toContain(FERNET_TASK);
     expect(sent).not.toContain(SECOND_FERNET_TASK);
   }
-  // Recovery may receive only the fresh tail, never a batch of cached history.
   expect(JSON.parse(recoveryBodies[2]!).input).toEqual(nextMessage());
 
   const response = await post(config, "xai/grok-4.5", [
@@ -455,9 +555,6 @@ test("cached-history reparse preserves recorded final-answer scope without suppr
   const req = new Request("http://localhost/v1/responses", { headers });
   expect(await recoverEncryptedAgentTask(req, encryptedInput(), {}, config)).toBe(true);
 
-  // Keep the ordinary transport fixture, but exercise Kiro's real pre-send termination hook.
-  // The remembered record above belongs to a different parsed object: only core can bind
-  // the new object produced by recovery reparse to the same conversation.
   const kiro = createKiroAdapter({ adapter: "kiro", baseUrl: "https://kiro.test", authMode: "key", apiKey: "synthetic-key" });
   const createChat = ADAPTER_REGISTRY["openai-chat"].create;
   const inspectedBodies: string[] = [];

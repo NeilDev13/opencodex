@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act, useState } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
@@ -8,58 +9,37 @@ import { UnsavedLeaveDialog } from "../src/components/provider-workspace/Provide
 
 /**
  * #8849: the Add Provider modal listens for Escape on window. Dialogs the providers page opens on top
- * of it (the OAuth risk warning from an Accounts-tab login, the Codex login, the remove and
+ * of it (the OAuth risk warning from an Accounts-tab login, the Codex and Kiro logins, the remove and
  * unsaved-changes confirmations) are owned by the page, so the modal's guard could not see them and
  * one Escape closed both layers. Escape must unwind one layer at a time: the top dialog first, then
  * Add Provider.
  */
 
-const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previous: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let win: Window;
 let host: HTMLElement;
 let root: Root | null = null;
-let originalFetch: typeof globalThis.fetch;
 
-type Overlay = "oauthTos" | "codexLogin" | "removeConfirm" | "jsonLeave" | null;
+type Overlay = "oauthTos" | "codexLogin" | "kiroLogin" | "removeConfirm" | "jsonLeave" | null;
 const events: string[] = [];
 
 beforeEach(() => {
-  previous = Object.fromEntries(globals.map((k) => [k, Reflect.get(globalThis, k)])) as typeof previous;
-  originalFetch = globalThis.fetch;
-  win = new Window({ url: "http://localhost/" });
-  Object.defineProperty(win.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: win.document },
-    window: { configurable: true, value: win },
-    navigator: { configurable: true, value: win.navigator },
-    localStorage: { configurable: true, value: win.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ navigatorLanguage: "en-US", saveGlobals: ["fetch"], createHost: true });
+  win = dom.window;
+  host = dom.host;
   events.length = 0;
-  Object.defineProperty(globalThis, "fetch", {
-    configurable: true,
-    value: async (input: RequestInfo | URL) => {
-      const url = new URL(String(input), "http://localhost");
-      if (url.pathname === "/api/oauth/providers") return Response.json({ providers: [] });
-      if (url.pathname === "/api/provider-presets") return Response.json({ providers: [] });
-      if (url.pathname === "/api/usage") return Response.json({ providers: [] });
-      return Response.json({});
-    },
-  });
-  host = win.document.createElement("div") as unknown as HTMLElement;
-  win.document.body.appendChild(host as never);
+  dom.setFetch((async (input: RequestInfo | URL) => {
+        const url = new URL(String(input), "http://localhost");
+        if (url.pathname === "/api/oauth/providers") return Response.json({ providers: [] });
+        if (url.pathname === "/api/provider-presets") return Response.json({ providers: [] });
+        if (url.pathname === "/api/usage") return Response.json({ providers: [] });
+        return Response.json({});
+      }) as typeof fetch);
 });
 
 afterEach(async () => {
-  if (root) {
-    const current = root;
-    await act(async () => { current.unmount(); });
-    root = null;
-  }
-  for (const key of globals) Object.defineProperty(globalThis, key, { configurable: true, value: previous[key] });
-  Object.defineProperty(globalThis, "fetch", { configurable: true, value: originalFetch });
-  await win.happyDOM?.close?.();
+  await dom.teardown(root);
+  root = null;
 });
 
 /** The providers page's own state for these layers: every cancel really closes its overlay. */
@@ -80,6 +60,8 @@ function Page({ initial, saving = false }: { initial: Overlay; saving?: boolean 
         removeConfirmName={overlay === "removeConfirm" ? "existing" : null}
         removeDefaultProvider={null}
         codexLoginOpen={overlay === "codexLogin"}
+        kiroLogin={overlay === "kiroLogin" ? { addAccount: false } : null}
+        kiroLoginTriggerRef={{ current: null }}
         jsonLeaveOpen={overlay === "jsonLeave"}
         jsonSaving={saving}
         oauthTosPending={overlay === "oauthTos" ? { provider: "anthropic", addAccount: false } : null}
@@ -90,6 +72,8 @@ function Page({ initial, saving = false }: { initial: Overlay; saving?: boolean 
         onAccountLogout={() => {}}
         onOpenAdd={() => {}}
         onCloseCodexLogin={close("closeCodexLogin")}
+        onCloseKiroLogin={close("closeKiroLogin")}
+        onKiroCli={() => {}}
         onCodexAdded={() => {}}
         onCancelRemove={close("cancelRemove")}
         onConfirmRemove={() => {}}
@@ -136,6 +120,7 @@ function addProviderOpen(): boolean {
 for (const [overlay, cancel] of [
   ["oauthTos", "cancelOauthTos"],
   ["codexLogin", "closeCodexLogin"],
+  ["kiroLogin", "closeKiroLogin"],
   ["removeConfirm", "cancelRemove"],
   ["jsonLeave", "cancelJsonLeave"],
 ] as const) {
@@ -192,6 +177,8 @@ function Workspace({ warning }: { warning: boolean }) {
         removeConfirmName={null}
         removeDefaultProvider={null}
         codexLoginOpen={false}
+        kiroLogin={null}
+        kiroLoginTriggerRef={{ current: null }}
         oauthTosPending={tos ? { provider: "anthropic", addAccount: false } : null}
         onCloseAdd={() => { events.push("closeAdd"); setAdding(false); }}
         onAdded={() => {}}
@@ -200,6 +187,8 @@ function Workspace({ warning }: { warning: boolean }) {
         onAccountLogout={() => {}}
         onOpenAdd={() => {}}
         onCloseCodexLogin={() => {}}
+        onCloseKiroLogin={() => {}}
+        onKiroCli={() => {}}
         onCodexAdded={() => {}}
         onCancelRemove={() => {}}
         onConfirmRemove={() => {}}

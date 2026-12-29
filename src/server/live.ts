@@ -1,34 +1,11 @@
+import { providerCapabilityRefusal } from "./provider-capability-refusal";
+import { chargeRequestContainers, chargeRequestContainersOf, rethrowRequestContainerCapacity } from "./request-container-budget";
+import { exceedsJsonContainerLimit, JsonContainerCounter, jsonContainerLimitMessage } from "../lib/json-container-count";
 import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
 import { isolateCodexPoolClientMetadata, mergeCodexSelectedHeaders } from "../codex/forward-transport-headers";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import { codexCompatibleUrl } from "../codex/context-compat";
-/**
- * /v1/live and /v1/realtime/calls relay (issue #371).
- *
- * Codex App / ChatGPT voice (GPT‑Live / Frameless Bidi) POSTs call-create against the injected
- * `base_url`, then opens a sideband WebSocket at `/v1/live/{callId}` (Frameless) or
- * `/v1/realtime?call_id=` (Realtime v1). Under Design B that host is this proxy.
- *
- * Inbound HTTP:
- * - `POST /v1/live` — Frameless / ChatGPT App shape against an injected `/v1` base
- * - `POST /v1/realtime/calls` — openai/codex RealtimeCallClient and the public OpenAI Realtime API
- *
- * Upstream HTTP (matches openai/codex `RealtimeCallClient`):
- * - ChatGPT `backend-api` → JSON `{ sdp, session? }` at
- *   `{base}/realtime/calls?intent=quicksilver&architecture=avas`
- * - OpenAI API-key provider → multipart at
- *   `{base}/v1/realtime/calls?intent=quicksilver&architecture=avas`
- *
- * Inbound sideband WebSocket (transparent bidirectional relay):
- * - `GET /v1/live/{callId}` — Frameless
- * - `GET /v1/realtime/calls/{callId}` — path-form join
- * - `GET /v1/realtime?call_id=` — Realtime v1/v2 join
- *
- * Inbound standalone session WebSocket (no call-create; codex-rs `thread/realtime/start`
- * with the standalone WebSocket transport — the desktop voice path since 0.147.x):
- * - `GET /v1/realtime?intent=quicksilver&model=` — Realtime v1 standalone
- * - `GET /v1/realtime?model=` — RealtimeV2 standalone (no intent)
- * - `GET /v1/live?model=` — Frameless standalone
- */
+/** /v1/live and /v1/realtime/calls relay. */
 import { closeSync, fchmodSync, fstatSync, openSync, statSync, writeSync } from "node:fs";
 import { formatErrorResponse } from "../bridge";
 import {
@@ -59,7 +36,7 @@ import type { RequestLogContext } from "./request-log";
 import { codexLogAccountId } from "./responses";
 import type { AdmissionLease } from "../lib/admission";
 import { codexAccountSelectionForTurn } from "./lifecycle";
-import { codexModelAvailabilityErrorResponse } from "./responses/codex-auth-error";
+import { codexModelAvailabilityErrorResponse, codexSidecarPoolErrorResponse } from "./responses/codex-auth-error";
 
 /** Voice call create can wait on SDP negotiation; bound a hung upstream. */
 const LIVE_UPSTREAM_TIMEOUT_MS = 120_000;
@@ -78,27 +55,7 @@ export const LIVE_AVAS_QUERY = "intent=quicksilver&architecture=avas";
  */
 export const LIVE_SIDEBAND_API_ROOT = "https://api.openai.com/v1";
 
-/**
- * Client protocol headers relayed verbatim to the upstream on call-create and sideband upgrade.
- * `openai-alpha: quicksilver=v2` carries the Frameless protocol negotiation — without it the
- * ChatGPT backend validates the type-less Frameless session as v1 quicksilver and 400s
- * (openai/codex `realtime_request_headers`, core/src/realtime_conversation.rs).
- *
- * `x-codex-turn-metadata` is on the same list upstream builds for the sideband upgrade and was
- * missing here, so every realtime turn reached the model with metadata the client had attached
- * and this proxy silently dropped. The Responses passthrough already forwards it
- * (`src/adapters/openai-responses/passthrough.ts`); the sideband goes to the same realtime
- * upstream the caller was addressing, so there is nothing to scope it away from. That is not
- * true of the images sidecar, which strips it deliberately and keeps doing so.
- *
- * `voice-session-id` is the client-generated voice session id Codex 0.164 forwards on WebSocket,
- * WebRTC and existing-call transports (openai/codex#53784). It is a separate identity from the
- * realtime session id carried in `x-session-id`, so neither may stand in for the other.
- *
- * Every name here is relayed only when the caller sent it. Nothing on this list is invented,
- * which is what keeps a caller that omits one byte-identical upstream. Auth headers
- * (`authorization`, `chatgpt-account-id`) stay proxy-owned and are never taken from this list.
- */
+/** Client protocol headers relayed verbatim to the upstream on call-create and sideband upgrade. */
 export const LIVE_CLIENT_PROTOCOL_HEADERS = [
   "openai-alpha",
   "x-session-id",
@@ -110,16 +67,6 @@ export const LIVE_CLIENT_PROTOCOL_HEADERS = [
   "voice-session-id",
 ] as const;
 
-/**
- * Env-gated sideband frame forensics (diagnostic for multibyte transcript corruption).
- *
- * When `OCX_LIVE_FRAME_LOG` is set to a file path, every relayed sideband frame appends one
- * JSONL record: direction, frame kind, byte length, and whether the payload contains U+FFFD.
- * Privacy: no frame content is written, including excerpts around replacement characters.
- * For binary frames, U+FFFD may also be introduced by UTF-8 decoding; the flag alone does not
- * identify the source of corruption. The log is created with owner-only permissions and is
- * disabled entirely when the env var is unset.
- */
 export const LIVE_FRAME_LOG_ENV = "OCX_LIVE_FRAME_LOG";
 /**
  * Append one JSONL record with owner-only permissions. `appendFileSync`'s `mode` only applies
@@ -203,24 +150,9 @@ export function logLiveSidebandFrame(dir: "c2u" | "u2c", data: unknown): void {
   }
 }
 
-/**
- * Sideband lifecycle stages, recorded in the same JSONL as the frame records.
- *
- * Frame forensics alone cannot separate the three realtime-voice failures reported in #4721.
- * A join that never reached this proxy, a join whose upstream handshake was refused, and a
- * relay that opened and then carried nothing all leave the same empty file, which is why the
- * original report could only say "no frame log". One record per stage makes them distinct:
- * no record at all means the client never dialed the proxy, `upstream-failed` carries the
- * status the client was handed, and `relay-attached` with no following frame record means the
- * transport is live and the silence is upstream of it.
- */
+/** Sideband lifecycle stages, recorded in the same JSONL as the frame records. */
 export type LiveSidebandStage = "upstream-open" | "upstream-failed" | "relay-attached" | "relay-closed";
 
-/**
- * Append one lifecycle record. Same privacy rule as the frame records and for the same reason:
- * no URL, no call id, no header, no frame content — only the stage and, on failure, the status
- * and error code this proxy synthesized itself.
- */
 export function logLiveSidebandStage(
   stage: LiveSidebandStage,
   detail?: { status?: number; code?: string },
@@ -450,28 +382,14 @@ function normalizeSidebandRoot(baseUrl: string): string {
   return parsed.toString().replace(/\/$/, "");
 }
 
-/**
- * Resolve the sideband base. Upstream policy (codex-rs 438c9e98d): the sideband
- * join is NOT derived from the selected model provider — precedence is exactly
- * the explicit override when configured, otherwise the canonical Realtime API
- * root. The provider base URL deliberately plays no part; a user who needs a
- * non-canonical host sets the override, the same escape hatch upstream ships as
- * `experimental_realtime_ws_base_url`.
- */
+// Resolve the sideband base. Upstream policy (codex-rs 438c9e98d): the sideband join is NOT derived
+// from the selected model provider — precedence is exactly the explicit override when configured,
+// otherwise the canonical Realtime API root.
 function sidebandBaseRoot(overrideBaseUrl?: string): string {
   return normalizeSidebandRoot(overrideBaseUrl?.trim() || LIVE_SIDEBAND_API_ROOT);
 }
 
-/**
- * Build the upstream sideband WebSocket URL for a resolved OpenAI/ChatGPT provider.
- * Mirrors openai/codex `websocket_url_from_api_url_for_call` + `normalize_realtime_path`.
- *
- * Deliberate deviation: the realtime-query style keeps `intent=quicksilver`,
- * which upstream does not send. That URL is live against real OpenAI
- * infrastructure for every canonical voice user and this parameter is known to
- * work; dropping it is future work gated on a live smoke test. Parity here is
- * scoped to the host, override precedence, and provider-query exclusion.
- */
+/** Build the upstream sideband WebSocket URL for a resolved OpenAI/ChatGPT provider. */
 export function buildLiveSidebandUpstreamWsUrl(
   target: LiveSidebandTarget,
   overrideBaseUrl?: string,
@@ -501,6 +419,7 @@ export function buildLiveSidebandUpstreamWsUrl(
 export async function backendJsonBodyFromApiMultipart(
   body: ArrayBuffer,
   contentType: string,
+  onSession?: (text: string) => void,
 ): Promise<{ body: Uint8Array; contentType: string } | Response> {
   let form: FormData;
   try {
@@ -531,6 +450,10 @@ export async function backendJsonBodyFromApiMultipart(
         "ChatGPT voice relay expected a string multipart session field",
       );
     }
+    if (exceedsJsonContainerLimit(sessionRaw)) {
+      return formatErrorResponse(413, "invalid_request_error", jsonContainerLimitMessage());
+    }
+    onSession?.(sessionRaw);
     try {
       session = JSON.parse(sessionRaw);
     } catch {
@@ -546,12 +469,12 @@ export async function backendJsonBodyFromApiMultipart(
   return { body: encoded, contentType: "application/json" };
 }
 
-/** Read a body stream with a hard byte cap so oversized payloads abort before full buffering. */
 export async function readBodyCapped(
   stream: ReadableStream<Uint8Array> | null,
   maxBytes: number,
   tooLargeMessage: (total: number) => string,
   signal?: AbortSignal,
+  containers?: JsonContainerCounter,
 ): Promise<ArrayBuffer | Response> {
   if (!stream) return new ArrayBuffer(0);
   const reader = stream.getReader();
@@ -571,6 +494,10 @@ export async function readBodyCapped(
       if (total > maxBytes) {
         await reader.cancel().catch(() => {});
         return formatErrorResponse(502, "upstream_error", tooLargeMessage(total));
+      }
+      if (containers?.add(value)) {
+        await reader.cancel().catch(() => {});
+        return formatErrorResponse(413, "invalid_request_error", jsonContainerLimitMessage(containers.limit));
       }
       chunks.push(value);
     }
@@ -607,18 +534,26 @@ export async function readBodyCapped(
 }
 
 async function readRequestBodyCapped(req: Request, maxBytes: number): Promise<ArrayBuffer | Response> {
+  // Everything but multipart may be parsed as JSON later. A multipart session is counted by itself.
+  const multipart = (req.headers.get("content-type") ?? "").toLowerCase().includes("multipart/form-data");
+  const containers = multipart ? undefined : new JsonContainerCounter();
   try {
     const result = await readBodyCapped(
       req.body,
       maxBytes,
       total => `live request body too large (${total} bytes)`,
+      undefined,
+      containers,
     );
     if (result instanceof Response) {
+      if (result.status === 413) return result;
       // Oversize inbound is a client error, not an upstream failure.
       return formatErrorResponse(413, "invalid_request_error", `live request body too large`);
     }
+    if (containers) chargeRequestContainers(req, containers.count);
     return result;
   } catch (err) {
+    rethrowRequestContainerCapacity(err);
     if (req.signal.aborted) {
       return formatErrorResponse(499, "client_closed_request", "live request canceled by client");
     }
@@ -630,15 +565,7 @@ async function readRequestBodyCapped(req: Request, maxBytes: number): Promise<Ar
   }
 }
 
-/**
- * Who is asking and for which live model, as far as a per-key scope is concerned.
- *
- * This path has no router to resolve a destination, so the model is read where
- * the client states it — the call-create session, or a standalone socket's own
- * query — and the provider is whichever OpenAI upstream this relay settles on.
- * `model` is undefined when nobody stated one: a call-create that sends no
- * session model, or a join onto a call this compatibility path never recorded.
- */
+/** Who is asking and for which live model, as far as a per-key scope is concerned. */
 export interface LiveScopeDestination {
   admission?: DataPlaneAdmission;
   model: string | undefined;
@@ -650,41 +577,31 @@ export interface LiveScopeDestination {
   callerOwnedCallId?: string;
 }
 
-/**
- * The live model a call-create body names, or undefined when it names none.
- *
- * Both inbound shapes carry it at `session.model` — JSON directly, multipart in
- * the `session` field — and this path relays the body upstream unchanged, so
- * the string is the destination rather than a selector the proxy rewrites. A
- * body that states nothing readable leaves the model to the upstream, which is
- * a destination no model list can describe.
- */
-export async function liveCallCreateModel(body: ArrayBuffer, contentType: string): Promise<string | undefined> {
+/** The live model a call-create body names, or undefined when it names none. */
+export async function liveCallCreateModel(
+  body: ArrayBuffer, contentType: string, onSession?: (text: string) => void,
+): Promise<string | undefined | Response> {
   try {
     let session: unknown;
     if (contentType.toLowerCase().includes("multipart/form-data")) {
       const form = await new Response(body, { headers: { "content-type": contentType } }).formData();
       const raw = form.get("session");
+      if (typeof raw === "string" && exceedsJsonContainerLimit(raw)) {
+        return formatErrorResponse(413, "invalid_request_error", jsonContainerLimitMessage());
+      }
+      if (typeof raw === "string") onSession?.(raw);
       session = typeof raw === "string" ? JSON.parse(raw) : undefined;
     } else {
       session = (JSON.parse(new TextDecoder().decode(body)) as { session?: unknown } | null)?.session;
     }
     const model = (session as { model?: unknown } | null | undefined)?.model;
     return typeof model === "string" && model.trim() ? model.trim() : undefined;
-  } catch {
+  } catch (error) {
+    rethrowRequestContainerCapacity(error);
     return undefined;
   }
 }
 
-/**
- * The model a sideband upgrade is for, or undefined when the request names none.
- *
- * A standalone session states it in the query it forwards. A join names nothing
- * of its own: the call it attaches to chose a model at create time, and only a
- * recorded binding can say which. This compatibility path keeps no such record,
- * so a native join is undefined here and the external path in `audio-live.ts`
- * supplies the model its binding stored.
- */
 export function liveSidebandModel(target: LiveSidebandTarget): string | undefined {
   if (target.style === "realtime-standalone" || target.style === "frameless-standalone") {
     return new URLSearchParams(target.query).get("model")?.trim() || undefined;
@@ -692,10 +609,6 @@ export function liveSidebandModel(target: LiveSidebandTarget): string | undefine
   return undefined;
 }
 
-/**
- * Resolve OpenAI/ChatGPT auth + headers for live HTTP or sideband WebSocket relays.
- * Shared by call-create and sideband so pool token override stays consistent.
- */
 export async function resolveLiveRelay(
   req: Request,
   config: OcxConfig,
@@ -713,6 +626,7 @@ export async function resolveLiveRelay(
   }
 
   const candidates = selectOpenAiImagesProvider(config);
+  if (candidates.unsupported && !candidates.forwardCandidates.length) return providerCapabilityRefusal(candidates.unsupported);
   if (candidates.forwardCandidates.length === 0 && !candidates.keyed) {
     return formatErrorResponse(
       400,
@@ -765,7 +679,7 @@ export async function resolveLiveRelay(
       } else if (err instanceof CodexModelAvailabilityError) {
         forwardAuthError = codexModelAvailabilityErrorResponse(err);
       } else if (err instanceof CodexPoolAuthenticationError) {
-        forwardAuthError = formatErrorResponse(401, "authentication_error", err.message);
+        forwardAuthError = codexSidecarPoolErrorResponse(err);
       } else {
         throw err;
       }
@@ -790,7 +704,7 @@ export async function resolveLiveRelay(
       forward.releaseProbeLease?.();
       return denial;
     }
-    const selectedHeaders = mergeCodexSelectedHeaders({ ...headers, ...provider.headers }, forward.headers);
+    const selectedHeaders = mergeCodexSelectedHeaders({ ...headers, ...resolveProviderHeaders(provider.headers) }, forward.headers);
     logCtx.model = "gpt-live";
     return {
       headers: Object.fromEntries(selectedHeaders),
@@ -811,7 +725,7 @@ export async function resolveLiveRelay(
       modelId: scopedModel,
     });
     if (denial) return denial;
-    if (provider.headers) Object.assign(headers, provider.headers);
+    Object.assign(headers, resolveProviderHeaders(provider.headers));
     headers.authorization = `Bearer ${apiKey}`;
     logCtx.provider = providerName;
     logCtx.model = "gpt-live";
@@ -822,6 +736,7 @@ export async function resolveLiveRelay(
       keyed: true,
     };
   }
+  if (candidates.unsupported) return providerCapabilityRefusal(candidates.unsupported);
   return formatErrorResponse(
     401,
     "authentication_error",
@@ -841,10 +756,9 @@ export async function handleLive(
   if (inboundBodyOrError instanceof Response) return inboundBodyOrError;
   const inboundBody = inboundBodyOrError;
 
-  const relay = await resolveLiveRelay(req, config, logCtx, turnAdmissionLease, {
-    admission,
-    model: await liveCallCreateModel(inboundBody, inboundContentType),
-  });
+  const model = await liveCallCreateModel(inboundBody, inboundContentType, text => chargeRequestContainersOf(req, text));
+  if (model instanceof Response) return model;
+  const relay = await resolveLiveRelay(req, config, logCtx, turnAdmissionLease, { admission, model });
   if (relay instanceof Response) return relay;
 
   const headers: Record<string, string> = { ...relay.headers };

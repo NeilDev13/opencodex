@@ -820,11 +820,10 @@ describe("Cursor live transport unexpected EOF", () => {
   });
 
   test("zero-frame stream end surfaces as a transport error, not success", async () => {
-    // Real h2c peer that accepts the request stream and immediately ends it with no
-    // response frames — the shape the WP4 reviewer reproduced as a silent success.
+    // Bun 1.5.0 sends no frames for end() without respond(); close explicitly to produce a zero-frame end.
     await withDiscoveryServer(stream => {
       stream.on("error", () => {});
-      stream.end();
+      stream.close(http2.constants.NGHTTP2_NO_ERROR);
     }, async baseUrl => {
       const transport = createLiveCursorTransport({
         provider: { adapter: "cursor", baseUrl, apiKey: "test-token" },
@@ -907,7 +906,6 @@ describe("Cursor live transport incomplete-frame EOF", () => {
     const { failure } = await runTurn(stream => {
       stream.respond({ ":status": 200, "content-type": "application/connect+proto" });
       stream.write(Buffer.from(validEmptyFrame()));
-      // Three bytes of the next header, then the peer drops: previously a silent success.
       stream.end(Buffer.from([0, 0, 0]));
     });
     expect(failure).toBeDefined();

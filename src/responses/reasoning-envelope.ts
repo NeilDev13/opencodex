@@ -14,8 +14,22 @@
 
 import { createTranslatorBudget, type TranslatorBudget } from "../lib/translator-budget";
 import { jsonUtf8Bytes } from "../lib/json-byte-size";
+import type { OcxMessage } from "../types";
 
 export const OCX_REASONING_PREFIX = "ocxr1:";
+
+/**
+ * Whether a value is a reasoning envelope written by a newer build (`ocxr2:` and later).
+ *
+ * The version lives in the prefix, and `ocxr<N>:` is reserved for this proxy at every N, as
+ * `ocxr1:` already is: a Messages signature is one bare string, so nothing but its spelling can say
+ * who wrote it. This build cannot read such a payload, so callers treat it like a provider's
+ * ciphertext: carried byte-for-byte, never decoded, and never wrapped in a v1 envelope, where it
+ * would pass for a signature some provider issued.
+ */
+export function isFutureReasoningEnvelope(value: string): boolean {
+  return /^ocxr(?!1:)[1-9]\d*:/.test(value);
+}
 
 export interface ReasoningEnvelope {
   /** Anthropic thinking-block signature (signature_delta), if captured. */
@@ -137,6 +151,17 @@ export function isLikelyRealAnthropicThinkingSignature(signature: string | undef
   return /^[A-Za-z0-9+/_=-]+$/.test(signature);
 }
 
+/**
+ * Whether any assistant turn replays a signed or redacted Anthropic thinking block. Such a block is
+ * bound to the exact conversation that produced it, so callers must not rewrite earlier history.
+ */
+export function messagesCarryThinkingReplay(messages: readonly OcxMessage[]): boolean {
+  return messages.some(message => message.role === "assistant"
+    && message.content.some(part => part.type === "thinking"
+      && (isLikelyRealAnthropicThinkingSignature(part.signature)
+        || part.redacted?.some(data => typeof data === "string" && data.length > 0))));
+}
+
 /** Decode an ocxr1 envelope; returns null for native (OpenAI-encrypted) blobs or garbage. */
 export function decodeReasoningEnvelope(encryptedContent: string, budget?: TranslatorBudget): ReasoningEnvelope | null {
   if (!encryptedContent.startsWith(OCX_REASONING_PREFIX)) return null;
@@ -176,4 +201,28 @@ export function decodeReasoningEnvelope(encryptedContent: string, budget?: Trans
   } finally {
     if (!budget) activeBudget.dispose();
   }
+}
+
+/**
+ * Whether this item is a bridge raw-summary display copy. Both the explicit rawSummary
+ * envelope and the older txt-only envelope with its single verbatim summary are restored
+ * into the raw reasoning channel by the Responses serializer. A destination that blanks
+ * raw content cannot read either copy.
+ */
+export function isReasoningDisplayCopy(record: {
+  summary?: unknown;
+  encrypted_content?: unknown;
+}, envelope?: ReasoningEnvelope | null): boolean {
+  if (typeof record.encrypted_content !== "string" || !record.encrypted_content.startsWith(OCX_REASONING_PREFIX)
+    || !Array.isArray(record.summary) || record.summary.length === 0) return false;
+  const parsed = envelope === undefined ? decodeReasoningEnvelope(record.encrypted_content) : envelope;
+  if (!parsed || parsed.txt === undefined) return false;
+  if (parsed.rawSummary === true) return true;
+  // Older bridge output had no marker and was recognized only when text was the envelope's
+  // sole field. Signed envelopes keep their provider-authored summary on the display channel.
+  if (Object.keys(parsed).length !== 1) return false;
+  const [part] = record.summary;
+  return record.summary.length === 1 && !!part && typeof part === "object" && !Array.isArray(part)
+    && (part as { type?: unknown }).type === "summary_text"
+    && (part as { text?: unknown }).text === parsed.txt;
 }

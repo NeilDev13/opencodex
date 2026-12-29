@@ -8,98 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 72.
-
-### `ocx agent subagents force`
-
-Usage: `ocx agent subagents force <model|-> [--json]`
-
-Force Claude Code subagents onto one exposed model at the next routed launch; - clears.
-
-State-changing: yes. JSON mode: `payload`.
-
-| Method | Route |
-|---|---|
-| PUT | `/api/subagent-models` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the saved force setting. |
-
-- Requires Claude Code 2.1.257+. Plain claude, forks, inherit skills, the main model and small-fast sidecars are unaffected.
-
-### `ocx agent request-user-input`
-
-Usage: `ocx agent request-user-input [on|off] [--json]`
-
-Show or set whether default mode may ask the operator a question mid-task.
-
-State-changing: yes. JSON mode: `payload`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/codex-auth/features/default-mode-request-user-input` |
-| PUT | `/api/codex-auth/features/default-mode-request-user-input` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the feature state as JSON. |
-
-- A bare invocation reads and never writes.
-
-### `ocx agent roles`
-
-Usage: `ocx agent roles [status] [--json]; ocx agent roles set <role> <model> [--effort <level>] [--json]; ocx agent roles suggest [--model <id>] [--apply] [--json]`
-
-omo (Codex / LazyCodex): show each Codex agent role's model pin, set one role's model in its TOML and in omo.jsonc, or suggest a model for every role.
-
-State-changing: yes. JSON mode: `payload`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/codex-agent-roles` |
-| PUT | `/api/codex-agent-roles/{role}` |
-| POST | `/api/codex-agent-roles/auto-assign` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the role list, the write result or the proposals as JSON. |
-| `--effort` | string | set: also write the role's reasoning effort. |
-| `--model` | string | suggest: size the roles with this model instead of the Codex default model. |
-| `--apply` | boolean | suggest: write every proposal through the role model write. |
-
-- A bare invocation reads and never writes.
-- Requires Codex-based omo (LazyCodex): the omo@sisyphuslabs Codex plugin enabled in config.toml and installed; otherwise status lists no roles, and set and suggest are refused.
-- set rewrites only the root model value of $CODEX_HOME/agents/<role>.toml, plus model_reasoning_effort with --effort; omo.jsonc gets the same model and, when LazyCodex has that level, the effort as reasoning; it is skipped when absent or when it contains comments.
-- suggest sizes every role with one model call and prints proposals without writing; --apply writes each proposed model and effort.
-
-### `ocx agent injection`
-
-Usage: `ocx agent injection status [--json]; ocx agent injection set [--model <id|->] [--effort <level|->] [--prompt <text|->] [--guidance <on|off>] [--sync-codex-defaults <on|off>] [--json]; ocx agent injection suggest <work description> [--model <id>] [--apply] [--json]`
-
-Show or set the delegation model and effort, or suggest both for a described piece of delegated work.
-
-State-changing: yes. JSON mode: `payload`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/injection-model` |
-| PUT | `/api/injection-model` |
-| POST | `/api/injection-model/suggest` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit the delegation settings, the write result or the proposal as JSON. |
-| `--model` | string | set: the delegation model, - clears it. suggest: size the work with this model instead of the Codex default model. |
-| `--effort` | string | set: the delegation reasoning effort, - clears it. |
-| `--prompt` | string | set: a custom guidance prompt, - clears it. |
-| `--guidance` | string | set: on or off for OpenCodex delegation guidance. |
-| `--apply` | boolean | suggest: write the proposed model and effort through the delegation settings write. |
-| `--sync-codex-defaults` | string | set only: enable/disable the existing model-dependent default-sync policy. |
-
-- guidance aliases injection. Bare invocation reads; use explicit status before --json. set requires at least one setting and - clears model, effort or prompt.
-- suggest may spend a model call; it writes no settings unless --apply is explicitly supplied. Preserve unsized/unassigned/already-set outcomes.
-- Default-sync edits return actual normalized model/effort/prompt/guidance/default-sync state; they do not promise a client catalog rewrite. Clearing a model also clears dependent settings under server validation.
+Declared capabilities: 80.
 
 ### `ocx combo test`
 
@@ -143,6 +52,121 @@ State-changing: no. JSON mode: `payload`.
 
 - Read-only: nothing is probed and no provider row is created.
 
+### `ocx agent subagents force`
+
+Usage: `ocx agent subagents force <model|-> [--json]`
+
+Force Claude Code subagents onto one exposed model at the next routed launch; - clears.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| PUT | `/api/subagent-models` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the saved force setting. |
+
+- Requires Claude Code 2.1.257+. Plain claude, forks, inherit skills, the main model and small-fast sidecars are unaffected.
+
+### `ocx agent request-user-input`
+
+Usage: `ocx agent request-user-input [on|off] [--json]`
+
+Show or set whether default mode may ask the operator a question mid-task.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/codex-auth/features/default-mode-request-user-input` |
+| PUT | `/api/codex-auth/features/default-mode-request-user-input` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the feature state as JSON. |
+
+- A bare invocation reads and never writes.
+
+### `ocx agent roles`
+
+Usage: `ocx agent roles [status] [--json]; ocx agent roles set <role> <model> [--effort <level>] [--json]; ocx agent roles suggest [--model <id>] [--apply] [--json]; ocx agent roles history [restore <batch> [--yes [--confirm-drift]]|remove <batch> --yes] [--json]`
+
+omo (Codex / LazyCodex): show each Codex agent role's model pin, set one role's model in its TOML and in omo.jsonc, suggest a model for every role, or restore an earlier point.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/codex-agent-roles` |
+| PUT | `/api/codex-agent-roles/{role}` |
+| POST | `/api/codex-agent-roles/auto-assign` |
+| GET | `/api/codex-agent-roles/history` |
+| DELETE | `/api/codex-agent-roles/history` |
+| POST | `/api/codex-agent-roles/history/restore/preview` |
+| POST | `/api/codex-agent-roles/history/restore` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the role list, the write result, the proposals, the restore points or the restore plan as JSON. |
+| `--effort` | string | set: also write the role's reasoning effort. |
+| `--model` | string | suggest: size the roles with this model instead of the Codex default model. |
+| `--apply` | boolean | suggest: write every proposal through the role model write. |
+| `--yes` | boolean | history restore: write the previewed restore; history remove: required. |
+| `--confirm-drift` | boolean | history restore: also replace values changed outside opencodex. |
+
+- A bare invocation reads and never writes.
+- Requires Codex-based omo (LazyCodex): the omo@sisyphuslabs Codex plugin enabled in config.toml and installed; otherwise status lists no roles, and set and suggest are refused.
+- set rewrites only the root model value of $CODEX_HOME/agents/<role>.toml, plus model_reasoning_effort with --effort; omo.jsonc gets the same model and, when LazyCodex has that level, the effort as reasoning; it is skipped when absent or when it contains comments.
+- suggest sizes every role with one model call and prints proposals without writing; --apply writes each proposed model and effort.
+- history lists restore points; history restore previews without --yes, and with it puts every role changed since that point back in its TOML and omo.jsonc, all files or none. The newest point cannot be removed.
+
+### `ocx agent injection`
+
+Usage: `ocx agent injection status [--json]; ocx agent injection set [--model <id|->] [--effort <level|->] [--prompt <text|->] [--guidance <on|off>] [--any-model <on|off>] [--sync-codex-defaults <on|off>] [--json]; ocx agent injection suggest <work description> [--model <id>] [--apply] [--json]`
+
+Show or set the delegation model and effort, or suggest both for a described piece of delegated work.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/injection-model` |
+| PUT | `/api/injection-model` |
+| POST | `/api/injection-model/suggest` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the delegation settings, the write result or the proposal as JSON. |
+| `--model` | string | set: the delegation model, - clears it. suggest: size the work with this model instead of the Codex default model. |
+| `--effort` | string | set: the delegation reasoning effort, - clears it. |
+| `--prompt` | string | set: a custom guidance prompt, - clears it. |
+| `--guidance` | string | set: on or off for OpenCodex delegation guidance. |
+| `--any-model` | string | set: on or off for sending the agent every enabled model id, so it can run a sub-agent on any model the user names. |
+| `--apply` | boolean | suggest: write the proposed model and effort through the delegation settings write. |
+| `--sync-codex-defaults` | string | set only: enable/disable the existing model-dependent default-sync policy. |
+
+- guidance aliases injection. Bare invocation reads; use explicit status before --json. set requires at least one setting and - clears model, effort or prompt.
+- suggest may spend a model call; it writes no settings unless --apply is explicitly supplied. Preserve unsized/unassigned/already-set outcomes.
+- Default-sync edits return actual normalized model/effort/prompt/guidance/default-sync state; they do not promise a client catalog rewrite. Clearing a model also clears dependent settings under server validation.
+
+### `ocx media mcp`
+
+Usage: `ocx media mcp --model <id> [--model <id> ...]`
+
+Serve list_media_models and generate_image over stdio on the local proxy.
+
+State-changing: yes. JSON mode: `none`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--model` | string | Allowed image model ID. Repeat to allow additional models. |
+
+- Generation uses the existing image route and can incur charges. Returns inline images only. No automatic retries.
+
 ### `ocx message sessions`
 
 Discover already-loaded Codex sessions locally or on an explicitly enrolled peer.
@@ -182,9 +206,9 @@ Drives no management route.
 
 ### `ocx message mcp`
 
-Usage: `ocx message mcp --codex <absolute-cli-path> --codex-home <absolute-existing-home> [--allow-reply-read] [--allow-resume --resume-socket <absolute-existing-unix-socket> --resume-permissions <profile-id>]`
+Usage: `ocx message mcp --codex <absolute-cli-path> --codex-home <absolute-existing-home> [--allow-reply-read] [--allow-resume --resume-socket <absolute-existing-unix-socket> --resume-permissions <profile-id>] [--allow-handoff --handoff-socket <absolute-existing-unix-socket>]`
 
-Serve MCP tools for stored Codex metadata, queued text, opt-in stored-turn reply reads, bounded waits and guarded existing-server resume preflight.
+Serve MCP tools for stored Codex metadata, queued text, opt-in stored-turn reply reads, bounded waits, guarded existing-server resume preflight and an opt-in loaded-thread handoff.
 
 State-changing: yes. JSON mode: `none`.
 
@@ -198,9 +222,12 @@ Drives no management route.
 | `--allow-resume` | boolean | Expose existing-thread resume preflight; requires --resume-socket and --resume-permissions. Execution is blocked pending native atomic resume support. |
 | `--resume-socket` | string | Existing trusted local Unix App Server socket; requires --allow-resume, --resume-permissions and matching Codex home. |
 | `--resume-permissions` | string | Host-selected native profile for resume preflight; does not bypass the atomicity refusal or preserve saved permissions automatically. |
+| `--allow-handoff` | boolean | Expose codex_handoff_task: queue one task to an exact thread the selected existing server already has loaded in the stated workspace; requires --handoff-socket. |
+| `--handoff-socket` | string | Existing trusted local Unix App Server socket for codex_handoff_task; requires --allow-handoff and a matching Codex home. |
 
 - macOS/Linux only. Default queue/read tools need no proxy/control socket; resume uses the explicitly configured existing Unix socket. Starts bounded stdio helpers only when a tool is called; existing sessions/send behavior stays unchanged.
 - Stored threads are not verified live sessions. queued is not processing; unknown is never replayed. --allow-reply-read exposes bounded same-turn final text, not exclusive reply ownership or goal completion. No daemon start, steer, automatic replies or registration. Resume preflight is separate opt-in through a same-home existing Unix server; managed requirements and unavailable profiles refuse. The checked native API cannot enforce unloaded-only resume atomically, so execution is blocked with resume_atomicity_unsupported; no thread/resume is sent.
+- --allow-handoff exposes codex_handoff_task through the explicitly configured same-home Unix server. It requires an exact thread UUID and the absolute workspace that matches the thread's stored directory, refuses missing, unhealthy and other-workspace threads, returns not_resumed with no turn started for an unloaded thread, and otherwise queues once with a correlated client ID. queued is storage, not processing; no thread/resume, turn/start or fallback thread is used.
 
 ### `ocx message claude-sessions`
 
@@ -218,6 +245,123 @@ Drives no management route.
 | `--json` | boolean | Emit a versioned Claude Code session directory. |
 
 - macOS/Linux only. Invokes the selected local CLI once. Returns only UUID, interactive/background kind and busy/waiting/idle status. Does not test reachability or send a message.
+
+### `ocx agy-task status`
+
+Usage: `ocx agy-task status [--json]`
+
+Inspect Antigravity task delegation settings, resolved binary, and Codex MCP snippet.
+
+State-changing: no. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit structured JSON. |
+
+- Opt-in and local-only; disabled by default and separate from `antigravity-acp` model routing.
+
+### `ocx agy-task enable`
+
+Usage: `ocx agy-task enable [--workspace <abs>]... [--agy-bin <abs>] [--timeout-ms <ms>] [--max-concurrent <n>] [--mode <default|plan|accept-edits|auto>] [--json]`
+
+Enable explicit Antigravity task delegation and authorize workspace roots (human terminal only).
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--workspace` | string | Absolute directory path to authorize (repeatable). |
+| `--agy-bin` | string | Optional absolute path to `agy` or `agy.exe`. |
+| `--timeout-ms` | number | Default timeout in ms (5000-1800000). |
+| `--max-concurrent` | number | Maximum concurrent tasks (1-4). |
+| `--mode` | string | Maximum authorized ACP execution mode (default\|plan\|accept-edits\|auto). |
+| `--json` | boolean | Emit structured JSON. |
+
+- Refuses agent-driven and CI runs with agent_consent_required.
+
+### `ocx agy-task disable`
+
+Usage: `ocx agy-task disable [--json]`
+
+Disable explicit Antigravity task delegation (human terminal only).
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit structured JSON. |
+
+- Refuses agent-driven and CI runs with agent_consent_required.
+
+### `ocx agy-task config`
+
+Usage: `ocx agy-task config [--add-workspace <abs>]... [--remove-workspace <abs>]... [--agy-bin <abs|->] [--timeout-ms <ms>] [--max-concurrent <n>] [--mode <default|plan|accept-edits|auto>] [--json]`
+
+Update authorized workspaces, binary path, timeout, or concurrency for Antigravity task delegation (human terminal only).
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--add-workspace` | string | Authorize an additional workspace directory. |
+| `--remove-workspace` | string | Remove an authorized workspace directory. |
+| `--agy-bin` | string | Set absolute `agy` binary path, or `-` to clear. |
+| `--timeout-ms` | number | Default timeout in ms (5000-1800000). |
+| `--max-concurrent` | number | Maximum concurrent tasks (1-4). |
+| `--mode` | string | Maximum authorized ACP execution mode (default\|plan\|accept-edits\|auto). |
+| `--json` | boolean | Emit structured JSON. |
+
+- Refuses agent-driven and CI runs with agent_consent_required.
+
+### `ocx agy-task run`
+
+Usage: `ocx agy-task run --workspace <abs> (--task <text> | --task-stdin) [--constraint <text>]... [--acceptance <text>]... [--model <id>] [--effort <level>] [--timeout-ms <ms>] [--mode <default|plan|accept-edits|auto>] [--json]`
+
+Delegate one complete engineering task to the official Antigravity CLI inside an authorized workspace.
+
+State-changing: yes. JSON mode: `payload`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--workspace` | string | Absolute path to an authorized workspace or worktree. |
+| `--task` | string | Task description. |
+| `--task-stdin` | boolean | Read task description from stdin. |
+| `--constraint` | string | Optional constraint (repeatable). |
+| `--acceptance` | string | Optional acceptance criterion (repeatable). |
+| `--model` | string | Optional supported Antigravity model identifier. |
+| `--effort` | string | Optional reasoning effort (minimal\|low\|medium\|high\|xhigh\|max). |
+| `--timeout-ms` | number | Execution timeout in ms (5000-1800000). |
+| `--mode` | string | Optional narrowing execution mode (cannot exceed configured executionMode). |
+| `--json` | boolean | Emit structured task result JSON. |
+
+- Requires human opt-in and an authorized workspace. Launches `agy acp --sandbox` directly and never enables `--dangerously-skip-permissions`.
+
+### `ocx agy-task mcp`
+
+Usage: `ocx agy-task mcp [--agy-bin <abs>] [--allow-workspace <abs>]...`
+
+Serve the local stdio MCP tool `delegate_antigravity_task` for Codex.
+
+State-changing: yes. JSON mode: `none`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--agy-bin` | string | Optional explicit absolute path to `agy` or `agy.exe`. |
+| `--allow-workspace` | string | Optional host-authorized workspace directory (repeatable). |
+
+- Local stdio MCP only; inert at startup and re-reads live config on each call.
 
 ### `ocx advisor`
 
@@ -248,6 +392,7 @@ State-changing: yes. JSON mode: `payload`.
 - `status` (the default) reads the resolved settings; `consult` queries the advisor via `POST /api/advisor/consult` (supports `waitMs` + `202` `consultationId` polling); `mcp` serves `consult_advisor` over stdio MCP for external harnesses; `on`/`off` toggle the sidecar; `consent` records or revokes context-sharing consent; `set` updates model, effort, policy, context mode, task limit, MCP linkage, or timeout.
 - `on` does not grant consent. Without current consent it refuses and prints the disclosure. `on --ack-context-sharing` records consent v1 and enables. `consent --revoke` removes consent: consultations not yet dispatched are blocked, but it cannot cancel a dispatched consultation or retract task context already sent.
 - The advisor model may be any routable model string: a bare native model, an explicit `provider/model`, or an account-qualified native model.
+- For proxy-routed workers, the Advisor skips a primary model that matches the worker literally or resolves through the router to the same provider/model, including aliases. `set --fallback-model <model>` selects a different Advisor for those requests; without one the Advisor is skipped. Combo and policy selectors remain eligible; external CLI/MCP consults keep the configured primary model.
 - `policy: preflight` makes OpenCodex attempt one automatic consultation per task with a stable conversation identity once the task shows orientation evidence (an assistant tool call or a tool result after the latest user message). Without a stable identity, each eligible request may trigger another consultation. `policy: manual` consults only when the worker calls the synthetic `advisor` tool. Neither path sends task context without current context-sharing consent.
 - `policy: adaptive` adds evidence-based failed-repair consultation after the same validation fails, a file edit completes, and validation fails again. Automatic calls require a stable conversation identity. `set --max-consultations <1-3>` caps adaptive task attempts, including manual calls, in a durable 24-hour budget. No semantic stuck detection is claimed.
 - `set --context-mode question-only` sends only a fixed instruction and a required, self-contained worker question (up to 2,000 retained characters plus a truncation notice). No task history, tools, worker identity or repair evidence is attached. Automatic preflight and adaptive repair calls are paused; manual calls, consent and existing limits still apply. `set --context-mode full` expands per-message/transcript caps (128k/512k chars) and strips harness `<system-reminder>` wrappers. `set --context-mode context` restores the default context-sharing behavior.
@@ -423,44 +568,6 @@ State-changing: no. JSON mode: `envelope`.
 |---|---|---|
 | `--json` | boolean | Emit structured JSON. |
 
-### `ocx agent effort`
-
-Usage: `ocx agent effort status [--json]`
-
-Read or set main and subagent effort caps.
-
-State-changing: no. JSON mode: `payload`.
-
-| Method | Route |
-|---|---|
-| GET | `/api/effort-caps` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--json` | boolean | Emit structured JSON. |
-
-- set requires at least one cap; a null clears it.
-
-### `ocx agent effort set`
-
-Usage: `ocx agent effort set [--main <level|->] [--subagent <level|->] [--json]`
-
-Read or set main and subagent effort caps.
-
-State-changing: yes. JSON mode: `payload`.
-
-| Method | Route |
-|---|---|
-| PUT | `/api/effort-caps` |
-
-| Flag | Value | Meaning |
-|---|---|---|
-| `--main` | string | Main effort cap; - clears. |
-| `--subagent` | string | Subagent effort cap; - clears. |
-| `--json` | boolean | Emit structured JSON. |
-
-- set requires at least one cap; a null clears it.
-
 ### `ocx agent subagents`
 
 Usage: `ocx agent subagents status [--json]`
@@ -477,7 +584,7 @@ State-changing: no. JSON mode: `payload`.
 |---|---|---|
 | `--json` | boolean | Emit structured JSON. |
 
-- At most five models; clear sends an empty roster. agent roster is an alias.
+- At most 16 models; clear sends an empty roster. agent roster is an alias.
 
 ### `ocx agent subagents set`
 
@@ -495,7 +602,7 @@ State-changing: yes. JSON mode: `payload`.
 |---|---|---|
 | `--json` | boolean | Emit structured JSON. |
 
-- At most five models; clear sends an empty roster. agent roster is an alias.
+- At most 16 models; clear sends an empty roster. agent roster is an alias.
 
 ### `ocx agent subagents clear`
 
@@ -513,7 +620,7 @@ State-changing: yes. JSON mode: `payload`.
 |---|---|---|
 | `--json` | boolean | Emit structured JSON. |
 
-- At most five models; clear sends an empty roster. agent roster is an alias.
+- At most 16 models; clear sends an empty roster. agent roster is an alias.
 
 ### `ocx agent fallback`
 
@@ -745,7 +852,7 @@ State-changing: yes. JSON mode: `payload`.
 
 ### `ocx effort`
 
-Usage: `ocx effort [status|low|medium|high|xhigh|max|ultra|->] [--json]`
+Usage: `ocx effort [status|low|medium|high|xhigh|max|ultra|-] [--json]`
 
 Read effort settings or set the main cap with a shorthand level.
 
@@ -910,6 +1017,28 @@ State-changing: yes. JSON mode: `envelope`.
 - Local mode/keep-native and changed on/off preserve their existing sync calls even without a discovered port; threads/hints and unchanged toggles do not gain sync. Unknown or failed sync evidence is nonzero with landed state visible.
 - Live writes use actual post-write state and full catalog outcomes; a502 can mean partial native changes. Read back before retrying; no rollback is implied.
 
+### `ocx v2 model-mode`
+
+Usage: `ocx v2 model-mode <model> <v1|v2|v2-plaintext|default> [--live] [--json] [--acknowledge-plaintext-agent-messages]`
+
+Give one catalog model its own multi-agent surface; default removes the entry.
+
+State-changing: yes. JSON mode: `envelope`.
+
+| Method | Route |
+|---|---|
+| PUT | `/api/v2` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--live` | boolean | Use the selected runtime; otherwise preserve the local native/config operation. |
+| `--json` | boolean | Emit the validated task result as one JSON document. |
+| `--acknowledge-plaintext-agent-messages` | boolean | Required when entering v2-plaintext; task text may remain in history, provider requests and debug state. |
+
+- Local and live targets never fall back into each other. Parse failures occur before native effects; JSON is one safe state/change/sync result, not collected log text.
+- Local mode/keep-native and changed on/off preserve their existing sync calls even without a discovered port; threads/hints and unchanged toggles do not gain sync. Unknown or failed sync evidence is nonzero with landed state visible.
+- Live writes use actual post-write state and full catalog outcomes; a502 can mean partial native changes. Read back before retrying; no rollback is implied.
+
 ### `ocx v2 keep-native-v1`
 
 Usage: `ocx v2 keep-native-v1 <on|off> [--live] [--json]`
@@ -1009,7 +1138,7 @@ State-changing: no. JSON mode: `payload`.
 
 ### `ocx combo set`
 
-Usage: `ocx combo set <id> [--targets <provider/model[:weight],...> | --targets-file <FILE|->] [--strategy <failover|round-robin|random|least-used|reset-window|jev>] [--sticky <1-100|->] [--cooldown-reprobe <on|off>] [--cooldown-reprobe-interval <ms>] [--effort <low|medium|high|xhigh|max|ultra|->] [--effort-mode <fallback|force|->] [--alias <name|->] [--native-alias [on|off]] [--allow-metered-targets <on|off>] [--quota-only-fallback <on|off>] [--preserve-fallback-model <on|off>] [--display-name <label|->] [--description <text|->] [--decision-provider <provider|-> | --decision-model <route|->] [--decision-timeout <ms|->] [--decision-quota-signals <on|off|->] [--decision-quota-tiers <JSON|->] [--session-pin <duration|->] [--session-pin-effort <pinned|per-turn>] [--rename-from <id>] [--image-input <auto|disabled>] [--reasoning-effort-mode <strict|adaptive>] [--jev-effort-mode <decide|client>] [--json]`
+Usage: `ocx combo set <id> [--targets <provider/model[:weight],...> | --targets-file <FILE|->] [--strategy <failover|round-robin|random|least-used|reset-window|jev>] [--sticky <1-100|->] [--cooldown-reprobe <on|off>] [--cooldown-reprobe-interval <ms>] [--effort <low|medium|high|xhigh|max|ultra|->] [--effort-mode <fallback|force|->] [--alias <name|->] [--native-alias [on|off]] [--allow-metered-targets <on|off>] [--quota-only-fallback <on|off>] [--preserve-fallback-model <on|off>] [--display-name <label|->] [--description <text|->] [--decision-provider <provider|-> | --decision-model <route|->] [--decision-timeout <ms|->] [--decision-quota-signals <on|off|->] [--decision-quota-tiers <JSON|->] [--jev-subscription-fallback <on|off|->] [--jev-quota-pacing <on|off|->] [--session-pin <duration|->] [--session-pin-effort <pinned|per-turn>] [--rename-from <id>] [--image-input <auto|disabled>] [--reasoning-effort-mode <strict|adaptive>] [--context-window-policy <min|max|->] [--jev-effort-mode <decide|client>] [--json]`
 
 Create, update or rename a combo.
 
@@ -1040,6 +1169,8 @@ State-changing: yes. JSON mode: `payload`.
 | `--decision-timeout` | string | JEV deadline 1000-120000 ms; - clears. |
 | `--decision-quota-signals` | string | JEV advisory quota on/off; - clears. |
 | `--decision-quota-tiers` | string | Partial JSON thresholds; - clears. |
+| `--jev-subscription-fallback` | string | JEV only: on offers paid API targets only after matching subscription exhaustion is confirmed; - clears. |
+| `--jev-quota-pacing` | string | JEV only: on chooses the fastest permitted speed forecast to last through each reset; - clears. |
 | `--session-pin` | string | JEV session pin idle window 1m-24h (90s, 20m, 1h); - clears. |
 | `--session-pin-effort` | string | pinned reuses the pinned effort; per-turn asks JEV for the pinned target's effort each turn. |
 | `--rename-from` | string | Existing combo ID to rename. |
@@ -1048,6 +1179,7 @@ State-changing: yes. JSON mode: `payload`.
 | `--targets-file` | string | Bounded ordered target JSON array, exclusive with --targets; preserves effort/profile/last-resort metadata. |
 | `--image-input` | string | auto or disabled; explicit auto clears the previous disabled choice. |
 | `--reasoning-effort-mode` | string | strict or adaptive, distinct from --effort-mode fallback/force. |
+| `--context-window-policy` | string | Catalog context window policy for union combos: min (default), max, or - to clear. |
 | `--jev-effort-mode` | string | JEV wire-effort owner: decide (default) applies the decision effort; client keeps its target and leaves effort to combo policy. |
 
 - create and update are aliases of set. Existing fields are read before writing; --targets replaces targets. Without --strategy an existing combo keeps its stored strategy and JEV policy; a new combo defaults to failover.
@@ -1443,3 +1575,42 @@ State-changing: yes. JSON mode: `payload`.
 - No conflict retry or implicit overwrite. Child sync calls its local materializer and sends no Home management write.
 - Home sync never changes the Home's native switches for codex, claude, grok or claude-desktop; it refreshes what each switch says.
 - On a Home whose Aside ownership is unresolved, sync applies every other client, leaves Aside unchanged, reports it unresolved and prints the warning; that alone does not fail the sync.
+
+### `ocx budget status`
+
+Usage: `ocx budget status [--root <id>] [--limit <1-64>] [--json]`
+
+Show what each running workflow has used of its fan-out ceilings.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/workflow-budget` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--root` | string | Show one workflow by its root id. |
+| `--limit` | number | Newest workflows and events to show, 1-64; the server default is 20. |
+| `--json` | boolean | Emit the management payload. |
+
+- A bare ocx budget is equivalent. The counts are memory of the running proxy. An untracked --root is a normal empty answer with exit 0. Refused on a Remote Link Child; run it on the Home.
+
+### `ocx budget clear`
+
+Usage: `ocx budget clear --root <id> [--json]`
+
+Let one refused workflow continue by clearing its windowed send and subagent counts.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/workflow-budget/clear` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--root` | string | Root id from ocx budget status. |
+| `--json` | boolean | Emit the receipt with the counts from before the clear. |
+
+- Clears one workflow only. Running turns, token spend and the lifetime send count stay. An untracked root exits 4. Refused on a Remote Link Child; run it on the Home.

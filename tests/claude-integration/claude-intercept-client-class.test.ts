@@ -2,7 +2,8 @@ import { expect, test } from "bun:test";
 import { classifyInterceptClient, interceptEntrypoint, interceptRouteFor } from "../../src/claude/intercept/client-class";
 import { startClaudeInterceptListener } from "../../src/claude/intercept/listener";
 import { createLocalInterceptCa, issueLocalInterceptLeaf } from "../../src/claude/intercept/local-ca";
-import { buildInterceptDesiredClients } from "../../src/server/index/claude-intercept-lifecycle";
+import { buildInterceptDesiredClients, loadPickerRoutesFromCatalog } from "../../src/server/index/claude-intercept-lifecycle";
+import { NATIVE_DAYBREAK_BLUE_MODEL } from "../../src/codex/catalog/native-models";
 import type { OcxConfig } from "../../src/types";
 
 const samples: Array<[string | null, string | null, "desktop" | "cli" | "unknown"]> = [
@@ -33,6 +34,20 @@ test("intent matrix routes only identified, desired clients", () => {
       );
     }
   }
+});
+
+test("removing a port override keeps live routing until the operator disables interception", () => {
+  const config = {
+    port: 65475, providers: {}, defaultProvider: "openai",
+    clientIntegrations: { "claude-desktop": true },
+    claudeCode: { desktopMode: "first-party", cliFirstParty: true, intercept: { port: 17421 } },
+  } as OcxConfig;
+  const desired = buildInterceptDesiredClients(config);
+  expect(desired()).toEqual({ desktop: true, cli: true });
+  config.claudeCode!.intercept = {};
+  expect(desired()).toEqual({ desktop: true, cli: true });
+  config.claudeCode!.intercept.enabled = false;
+  expect(desired()).toEqual({ desktop: false, cli: false });
 });
 
 test("disabled live Claude config relays Desktop and CLI on Messages and other paths", async () => {
@@ -120,7 +135,6 @@ test("listener chooses router or relay by UA and live intent; relay preserves th
     for (const desktop of [false, true]) for (const cli of [false, true]) {
       desired = { desktop, cli };
       for (const [ua, , client] of samples) for (const path of ["/v1/messages", "/v1/messages/count_tokens"]) {
-        // Fetch normalizes leading header whitespace before the listener can observe it.
         if (ua?.startsWith(" ")) continue;
         const headers = new Headers({ authorization: "Bearer matrix", "anthropic-version": "2023-06-01" });
         if (ua !== null) headers.set("user-agent", ua);
@@ -233,4 +247,94 @@ test("native relay streams SSE incrementally and cancels upstream on client abor
     await Promise.race([cancelled, Bun.sleep(1000).then(() => { throw new Error("upstream stream was not cancelled"); })]);
     await pendingRead;
   } finally { await listener.stop(true); }
+});
+
+test("buildInterceptDesiredClients observes runtime mode changes instead of freezing startup state", () => {
+  const config = {
+    port: 10100, providers: {}, defaultProvider: "openai",
+    clientIntegrations: { "claude-desktop": true },
+    claudeCode: {},
+  } as OcxConfig;
+  let liveObserved = { ownedFirstPartySettings: false, ownedGatewaySelected: true };
+  let observations = 0;
+  const desiredClients = buildInterceptDesiredClients(config, () => {
+    observations++;
+    return liveObserved;
+  });
+  expect(desiredClients()).toEqual({ desktop: false, cli: false });
+  expect(observations).toBe(1);
+
+  // Disk state flips to first-party without explicit desktopMode -> immediate effect.
+  liveObserved = { ownedFirstPartySettings: true, ownedGatewaySelected: false };
+  expect(desiredClients()).toEqual({ desktop: true, cli: false });
+  expect(observations).toBe(2);
+
+  config.claudeCode!.desktopMode = "gateway";
+  expect(desiredClients()).toEqual({ desktop: false, cli: false });
+  expect(observations).toBe(2);
+
+  config.claudeCode!.desktopMode = "first-party";
+  expect(desiredClients()).toEqual({ desktop: true, cli: false });
+  expect(observations).toBe(2);
+});
+
+test("loadPickerRoutesFromCatalog filters account-gated natives by entitlements and honors desktopModelVisibility", async () => {
+  const config = {
+    port: 10100,
+    defaultProvider: "xai",
+    providers: {
+      xai: { adapter: "openai-chat", baseUrl: "https://example.invalid/v1" },
+    },
+    claudeCode: {
+      desktopModelVisibility: {
+        mode: "exclude",
+        routes: ["xai/hidden-model", "native/gpt-5.5"],
+      },
+    },
+  } as OcxConfig;
+  const models = [
+    { provider: "xai", id: "visible-model", contextWindow: 128_000 },
+    { provider: "xai", id: "hidden-model", contextWindow: 128_000 },
+  ];
+  const makeEntitlements = (slugs: string[]) => ({
+    modelsByAccount: slugs.length > 0 ? new Map([["main", new Set(slugs)]]) : new Map<string, ReadonlySet<string>>(),
+    clientVersionByAccount: new Map<string, string>(),
+    confirmedAccountIds: new Set<string>(slugs.length > 0 ? ["main"] : []),
+    credentialIdentities: new Map<string, string>(),
+  });
+  const candidates = () => [NATIVE_DAYBREAK_BLUE_MODEL, "gpt-5.5", "gpt-6-sol"];
+  const withoutEntitlement = await loadPickerRoutesFromCatalog({
+    loadConfig: () => config,
+    fetchAllModels: async () => models,
+    resolveEntitlements: async () => makeEntitlements([]),
+    desktopNativeCandidates: candidates,
+  });
+  expect(withoutEntitlement.nativeSlugs).toEqual(["gpt-6-sol"]);
+  expect(withoutEntitlement.routedModels.map(m => `${m.provider}/${m.id}`)).toEqual(["xai/visible-model"]);
+
+  const withEntitlement = await loadPickerRoutesFromCatalog({
+    loadConfig: () => config,
+    fetchAllModels: async () => models,
+    resolveEntitlements: async () => makeEntitlements([NATIVE_DAYBREAK_BLUE_MODEL]),
+    desktopNativeCandidates: candidates,
+  });
+  expect(withEntitlement.nativeSlugs).toEqual([NATIVE_DAYBREAK_BLUE_MODEL, "gpt-6-sol"]);
+
+  const includeConfig = {
+    ...config,
+    claudeCode: {
+      desktopModelVisibility: {
+        mode: "include" as const,
+        routes: ["xai/visible-model"],
+      },
+    },
+  } as OcxConfig;
+  const includeFiltered = await loadPickerRoutesFromCatalog({
+    loadConfig: () => includeConfig,
+    fetchAllModels: async () => models,
+    resolveEntitlements: async () => makeEntitlements([NATIVE_DAYBREAK_BLUE_MODEL]),
+    desktopNativeCandidates: candidates,
+  });
+  expect(includeFiltered.nativeSlugs).toEqual([]);
+  expect(includeFiltered.routedModels.map(m => `${m.provider}/${m.id}`)).toEqual(["xai/visible-model"]);
 });

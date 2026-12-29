@@ -94,7 +94,6 @@ test("a Home tunnel refused by a stale remote forward keeps retrying and records
     expect(h.supervisor.status()[0]!.state).toEqual({
       kind: "failed", since: 11_500, reason: "forward", retryAt: 71_500, inFlight: false, detail: "remote_forward_conflict",
     });
-    // Every later attempt meets the same held port; the Home keeps retrying every minute (#8470).
     h.at(71_500);
     h.clock.now = 72_000;
     await h.exitWith(2, STALE_FORWARD);
@@ -182,7 +181,7 @@ test("the diagnostics file keeps only the fixed tunnel fields", async () => {
   sink({ event: "tunnel_transition", outcome: "not-a-cause" } as unknown as LinkDiagnosticRecord);
   // Every cause the history can name is an allowed outcome; none is dropped as unknown.
   for (const cause of TUNNEL_CAUSES) sink({ event: "tunnel_transition", outcome: cause, state: "failed" });
-  await sink.flush();
+  await sink.flush(15_000);
   const lines = readFileSync(join(configDir, "link", "diagnostics.jsonl"), "utf8").trim().split("\n").map(line => JSON.parse(line));
   expect(lines.slice(0, 2)).toEqual([
     { event: "tunnel_transition", outcome: "remote_forward_conflict", state: "failed", previousState: "reconnecting",

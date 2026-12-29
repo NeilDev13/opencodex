@@ -47,7 +47,7 @@ describe("OpenCode and Kilo owned model configuration convergence", () => {
     return JSON.parse(readFileSync(INTEGRATION_CLIENTS[client].configPath({}, home), "utf8"));
   }
   function expected(client: typeof clients[number], roster = models) {
-    return buildClientContribution(client, { config, baseUrl: "http://127.0.0.1:10100/v1", models: roster });
+    return buildClientContribution(client, { config, baseUrl: "http://127.0.0.1:10100/v1", models: roster, keylessInference: true });
   }
 
   test("unowned configs are untouched and do not load models", async () => {

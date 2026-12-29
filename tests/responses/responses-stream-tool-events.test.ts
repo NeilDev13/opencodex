@@ -40,8 +40,7 @@ describe("Responses streaming tool event contract", () => {
     expect(frames.some(frame => frame.event === "response.output_item.added")).toBe(false);
     expect(frames.some(frame => frame.event === "response.completed")).toBe(false);
     const failed = frames.find(frame => frame.event === "response.failed")?.data.response as Record<string, unknown>;
-    expect((failed.error as Record<string, unknown>).message).toContain("undeclared client tool");
-    expect((failed.error as Record<string, unknown>).message).not.toContain("other_tool");
+    expect((failed.error as Record<string, unknown>).message).toBe("routed provider emitted undeclared client tool; only request-declared tools may be called (called tool: other_tool)");
   });
 
   test("adapter tool events produce OpenAI-compatible streamed function-call frames", async () => {
@@ -70,8 +69,6 @@ describe("Responses streaming tool event contract", () => {
   });
 
   test("terminal error cancels an open tool call instead of completing it", async () => {
-    // #765 remainder: adapter error with an open tool call must not emit
-    // function_call_arguments.done / status:"completed" before response.failed.
     const frames = await collectSse(bridgeToResponsesSSE(replay([
       { type: "tool_call_start", id: "call_bad", name: "get_weather" },
       { type: "tool_call_delta", arguments: "not json" },

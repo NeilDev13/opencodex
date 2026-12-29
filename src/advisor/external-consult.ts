@@ -42,6 +42,8 @@ export interface ExternalAdvisorConsultRequest {
   question?: string;
   context?: string;
   workerModel?: string;
+  /** Stable accounting label only; never used to locate a transcript. */
+  budgetId?: string;
   taskId?: string;
   sessionId?: string;
   transcriptPath?: string;
@@ -507,6 +509,7 @@ function buildExternalParsedRequest(
 function settleConsultationBody(
   consultationId: string,
   result: AdvisorConsultationResult,
+  finishedAt: number,
 ): { status: number; body: Record<string, unknown> } {
   if (result.ok) {
     return {
@@ -530,6 +533,21 @@ function settleConsultationBody(
     };
   }
   const reason = result.error ?? "advisor consultation failed";
+  // Anchor the hint once. Polling a retained failure must not restart its window.
+  const { backoffMs } = result;
+  const timing = typeof backoffMs === "number" && Number.isSafeInteger(backoffMs) && backoffMs > 0
+    ? { backoffMs, backoffStartedAt: finishedAt }
+    : undefined;
+  const detail = [reason];
+  if (timing) {
+    const until = new Date(finishedAt + timing.backoffMs);
+    detail.push(Number.isFinite(until.getTime())
+      ? `Avoid automatic retries before ${until.toISOString()}.`
+      : `Avoid automatic retries for ${Math.ceil(timing.backoffMs / 1000)} seconds from the failure.`);
+    if (reason === "advisor HTTP 401") {
+      detail.push("Check the Advisor provider account and local proxy authentication before retrying.");
+    }
+  }
   return {
     status: 502,
     body: {
@@ -539,7 +557,8 @@ function settleConsultationBody(
       advisorModel: result.advisorModel,
       durationMs: result.durationMs,
       error: { code: "advisor_failed", message: reason },
-      content: formatAdvisorUnavailable("manual", reason),
+      ...timing,
+      content: formatAdvisorUnavailable("manual", detail.join("\n"), result.backoffMs !== undefined),
     },
   };
 }
@@ -620,6 +639,9 @@ export async function runExternalAdvisorConsult(
   if (rawBody.workerModel !== undefined && (typeof rawBody.workerModel !== "string" || rawBody.workerModel.trim().length > MAX_WORKER_MODEL_CHARS)) {
     return errorResponse(400, "invalid_worker_model", "workerModel must be a string of at most 200 characters");
   }
+  if (rawBody.budgetId !== undefined && (typeof rawBody.budgetId !== "string" || rawBody.budgetId.trim().length > MAX_TASK_ID_CHARS)) {
+    return errorResponse(400, "invalid_budget_id", "budgetId must be a string of at most 256 characters");
+  }
   if (rawBody.taskId !== undefined && (typeof rawBody.taskId !== "string" || rawBody.taskId.trim().length > MAX_TASK_ID_CHARS)) {
     return errorResponse(400, "invalid_task_id", "taskId must be a string of at most 256 characters");
   }
@@ -646,6 +668,7 @@ export async function runExternalAdvisorConsult(
   const rawQuestion = rawBody.question.trim();
   const question = rawQuestion.length > MAX_QUESTION_CHARS ? rawQuestion.slice(0, MAX_QUESTION_CHARS) : rawQuestion;
   const contextText = typeof rawBody.context === "string" ? rawBody.context.trim() : "";
+  const budgetId = typeof rawBody.budgetId === "string" ? rawBody.budgetId.trim() : "";
   const sessionId = typeof rawBody.sessionId === "string" && rawBody.sessionId.trim() ? rawBody.sessionId.trim() : undefined;
   const transcriptPath = typeof rawBody.transcriptPath === "string" && rawBody.transcriptPath.trim() ? rawBody.transcriptPath.trim() : undefined;
   const taskId = typeof rawBody.taskId === "string" ? rawBody.taskId.trim() : "";
@@ -693,6 +716,7 @@ export async function runExternalAdvisorConsult(
       workerModel,
       question,
       contextText,
+      budgetId,
       taskId,
       sessionId ?? "",
       transcriptPath ?? "",
@@ -719,7 +743,7 @@ export async function runExternalAdvisorConsult(
     );
   }
 
-  const explicitBudgetId = taskId || sessionId;
+  const explicitBudgetId = budgetId || taskId || sessionId;
   let budgetIdentity: string | undefined;
   if (explicitBudgetId) {
     budgetIdentity = `external:${explicitBudgetId}`;
@@ -747,7 +771,7 @@ export async function runExternalAdvisorConsult(
       return errorResponse(
         400,
         "advisor_budget_identity_required",
-        "Adaptive advisor policy requires a stable taskId, sessionId, or validated transcriptPath to enforce the per-task consultation limit.",
+        "Adaptive advisor policy requires a stable budgetId, taskId, sessionId, or validated transcriptPath to enforce the per-task consultation limit.",
         formatAdvisorUnavailable("budget", "adaptive policy requires a stable taskId or sessionId; no consultation sent"),
       );
     }
@@ -827,12 +851,14 @@ export async function runExternalAdvisorConsult(
         const safeErr = sanitizeLogMetadataString(result.error, 120) ?? "unknown";
         console.warn(`[advisor] consultation trigger=external worker=${workerModel} advisor=${safeAdvisorModel} status=failed durationMs=${result.durationMs} error=${safeErr}`);
       }
-      const settled = settleConsultationBody(consultationId, result);
+      const finishedAt = now();
+      const settled = settleConsultationBody(consultationId, result, finishedAt);
       entry.settled = settled;
-      entry.finishedAt = now();
+      entry.finishedAt = finishedAt;
       return settled;
     } catch {
-      const durationMs = Math.max(0, now() - startedAt);
+      const finishedAt = now();
+      const durationMs = Math.max(0, finishedAt - startedAt);
       activities.finish(activityId, { status: "failed", durationMs });
       console.warn(`[advisor] consultation trigger=external worker=${workerModel} advisor=${safeAdvisorModel} status=failed durationMs=${durationMs} error=exception`);
       const settled = settleConsultationBody(consultationId, {
@@ -841,9 +867,9 @@ export async function runExternalAdvisorConsult(
         advisorModel: settings.model,
         error: "advisor consultation exception",
         durationMs,
-      });
+      }, finishedAt);
       entry.settled = settled;
-      entry.finishedAt = now();
+      entry.finishedAt = finishedAt;
       return settled;
     }
   })();

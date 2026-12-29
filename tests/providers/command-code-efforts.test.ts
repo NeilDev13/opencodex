@@ -4,7 +4,6 @@ import { commandCodeReasoningEfforts, refreshCommandCodeReasoningEfforts, resetC
 import { PROVIDER_REGISTRY } from "../../src/providers/registry";
 import type { OcxParsedRequest } from "../../src/types";
 
-// Issue #5096: measured accepted ladders, including the narrower exceptions.
 const measured: Array<[string, string[]]> = [
   ["deepseek/deepseek-v4.1-flash", ["low", "medium", "high", "xhigh", "max"]],
   ["deepseek/deepseek-v4-flash", ["low", "medium", "high", "xhigh", "max"]],
@@ -90,7 +89,7 @@ test("the first rejected send for a measured row retries without its effort", as
   const response = await sendingAdapter.fetchResponse(built);
   expect(response.status).toBe(200);
   expect(sends).toHaveLength(2);
-  expect(sends.every(send => send.url.endsWith("/alpha/generate"))).toBe(true);
+  expect(sends.every(send => send.url.endsWith("/v1/generate"))).toBe(true);
   expect(JSON.parse(sends[1]!.body).params).not.toHaveProperty("reasoning_effort");
   expect(commandCodeReasoningEfforts("moonshotai/Kimi-K3")).toEqual(["low", "medium", "high", "xhigh"]);
 });

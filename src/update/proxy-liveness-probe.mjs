@@ -1,3 +1,4 @@
+import { BUN_PROBE_CWD, bunProbeFlags, selfProbeUsesBun } from "./bun-probe-policy.mjs";
 import { probeSpawnSync } from "./mutation-guard.mjs";
 
 /**
@@ -30,6 +31,13 @@ import { probeSpawnSync } from "./mutation-guard.mjs";
 export function probeProxyLiveness(port, hostname = "127.0.0.1", timeoutMs = 1500) {
   // An unusable port is not an ambiguous probe: there is nothing to ask.
   if (!Number.isFinite(port) || port <= 0 || port > 65535) return "dead";
+  const endpoint = probeProxyEndpoint(port, hostname, timeoutMs);
+  return endpoint === "foreign" ? "dead" : endpoint;
+}
+
+/** A foreign HTTP service occupies a port even when the OpenCodex proxy is absent. */
+export function probeProxyEndpoint(port, hostname = "127.0.0.1", timeoutMs = 1500) {
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return "unknown";
   // Normalize HERE rather than at each call site. Leaving it to the callers put the fix in
   // one lane and not the other, and a bracketed IPv6 literal handed to node:http answers
   // nothing - which the tri-state correctly reports as "unknown" and the updater correctly
@@ -68,7 +76,7 @@ export function probeProxyLiveness(port, hostname = "127.0.0.1", timeoutMs = 150
     "      // Only a clean 200 decides anything. Any other status means the endpoint is",
     "      // answering but not telling us what it is, which is not evidence of absence.",
     "      if (res.statusCode !== 200) settle('UNKNOWN');",
-    "      else settle(isOpencodex ? 'LIVE' : 'DEAD');",
+    "      else settle(isOpencodex ? 'LIVE' : 'FOREIGN');",
     "    } catch { settle('UNKNOWN'); }",
     "  });",
     "});",
@@ -99,11 +107,12 @@ export function probeProxyLiveness(port, hostname = "127.0.0.1", timeoutMs = 150
   try {
     const probe = probeSpawnSync(
       process.execPath,
-      ["-e", script, host, String(port), String(timeoutMs)],
-      { encoding: "utf8", timeout: timeoutMs + 1500, windowsHide: true },
+      [...(selfProbeUsesBun ? bunProbeFlags() : []), "-e", script, host, String(port), String(timeoutMs)],
+      { cwd: selfProbeUsesBun ? BUN_PROBE_CWD : undefined, encoding: "utf8", timeout: timeoutMs + 1500, windowsHide: true },
     );
     const out = probe.stdout ?? "";
     if (out.includes("LIVE")) return "live";
+    if (out.includes("FOREIGN")) return "foreign";
     if (out.includes("DEAD")) return "dead";
     // A child that produced nothing, was killed by its own timeout, or failed to spawn
     // leaves the question open rather than answering it.

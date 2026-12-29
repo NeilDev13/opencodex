@@ -198,7 +198,6 @@ describe("fetchProviderAccountQuotas", () => {
     expect(byId[active!.id]?.unavailable).toBeUndefined();
     expect(byId[background!.id]?.quota).toBeNull();
     expect(byId[background!.id]?.unavailable).toBe(true);
-    // Only the active credential was probed; background expired slot failed closed.
     expect(calls).toBe(1);
     // Credential integrity: the expired local-cli background slot must not have
     // been overwritten with the active (or any other) disk/CLI identity.
@@ -210,7 +209,6 @@ describe("fetchProviderAccountQuotas", () => {
 
   test("providers without a per-account usage API are skipped", async () => {
     expect(supportsPerAccountQuota("anthropic")).toBe(true);
-    // Login capability alone must never select another provider's quota reader.
     expect(supportsPerAccountQuota("kiro")).toBe(true);
     expect(supportsPerAccountQuota("github-copilot")).toBe(false);
     let called = false;
@@ -257,7 +255,6 @@ describe("fetchProviderAccountQuotas", () => {
 
     const rows = await fetchProviderAccountQuotas("anthropic");
     const byId = Object.fromEntries(rows.map(row => [row.accountId, row]));
-    // Active account reused the provider-report probe; only the sibling was hit again.
     expect(calls).toBe(2);
     expect(byId[first!.id]?.quota?.fiveHourPercent).toBe(70);
     const sibling = rows.find(row => row.accountId !== first!.id);
@@ -301,8 +298,6 @@ describe("fetchProviderAccountQuotas", () => {
           expires_in: 3600,
         }), { status: 200 });
       }
-      // A refresh also reads the account profile for its subscription plan (#6935); that is
-      // not a usage probe, so it must not be counted as one.
       if (url.includes("/api/oauth/profile")) return new Response("{}", { status: 404 });
       const auth = new Headers(init?.headers).get("authorization") ?? "";
       if (auth.endsWith("token-bg-fresh")) {
@@ -545,7 +540,7 @@ describe("explicit OAuth account quota readers", () => {
         }
         if (fixture.provider === "cursor") return Response.json({ planUsage: { totalPercentUsed: amount } });
         if (fixture.provider === "kimi") return Response.json({ usage: { limit: 100, used: amount } });
-        if (url.endsWith("/alpha/whoami")) return Response.json({ org: { id: `org-${label}` } });
+        if (url.endsWith("/v1/whoami")) return Response.json({ org: { id: `org-${label}` } });
         expect(new URL(url).searchParams.get("orgId")).toBe(`org-${label}`);
         if (url.includes("subscriptions")) return Response.json({ currentPeriodStart: "2026-09-01T00:00:00Z" });
         if (url.includes("usage/summary")) return Response.json({ totalCost: amount });

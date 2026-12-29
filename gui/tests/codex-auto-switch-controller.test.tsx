@@ -1,18 +1,10 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import CodexAccountPool from "../src/components/CodexAccountPool";
 import { LanguageProvider } from "../src/i18n/provider";
-
-const globals = [
-  "document",
-  "window",
-  "navigator",
-  "localStorage",
-  "fetch",
-  "IS_REACT_ACT_ENVIRONMENT",
-] as const;
 
 interface Deferred<T> {
   promise: Promise<T>;
@@ -33,7 +25,7 @@ interface Harness {
   refresh(): void;
 }
 
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 let mountedRoot: Root | null;
 
@@ -77,33 +69,12 @@ function pointerToggleAfterNullTargetBlur(
 }
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(
-    globals.map((key) => [key, Reflect.get(globalThis, key)]),
-  ) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperty(testWindow.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean })
-    .IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ navigatorLanguage: "en-US", saveGlobals: ["fetch"] });
+  testWindow = dom.window;
   mountedRoot = null;
 });
 
-afterEach(async () => {
-  if (mountedRoot) {
-    await act(async () => {
-      mountedRoot?.unmount();
-    });
-  }
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
-  }
-});
+afterEach(async () => { await dom.teardown(mountedRoot); });
 
 async function mountHarness(): Promise<Harness> {
   const activeResponses: Array<Promise<Response> | Response> = [
@@ -139,7 +110,13 @@ async function mountHarness(): Promise<Harness> {
   const fetchRouter = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
     const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const method = init?.method ?? (input instanceof Request ? input.method : "GET");
-    if (url.endsWith("/api/settings") && method === "GET") return Response.json({ codexQuotaAutoRefresh: {} });    if (url.endsWith("/api/codex-auth/accounts") && method === "GET") {
+    if (url.endsWith("/api/settings") && method === "GET") return Response.json({ codexQuotaAutoRefresh: {} });
+    if (url.endsWith("/api/codex-auth/preserve-signed-in") && method === "GET") {
+      return Response.json({ ok: true, enabled: false, affectedAccountIds: ["__main__"], identityKnown: false,
+        nextAccountId: null, nextUsesSignedInQuota: false, pinnedAccountId: null, bindings: "retained",
+        releasedPin: false, priorityFailbackEnabled: false, fallbackConsumesSignedInQuota: true });
+    }
+    if (url.endsWith("/api/codex-auth/accounts") && method === "GET") {
       return Response.json({ accounts: [] });
     }
     // Pool controller + strategy card both GET /active; prefer queued responses for
@@ -148,13 +125,6 @@ async function mountHarness(): Promise<Harness> {
       const response = activeResponses.shift();
       if (response) return await response;
       return Response.json(defaultActivePayload);
-    }
-    if (url.endsWith("/api/codex-auth/pool-strategy") && (method === "PUT" || method === "PATCH")) {
-      return Response.json({
-        ok: true,
-        accountPoolStrategy: "quota",
-        accountPoolStickyLimit: 1,
-      });
     }
     if (url.endsWith("/api/pool/settings") && method === "PUT") {
       // The unified contract field, not the GUI one: the client maps it, and a harness
@@ -312,13 +282,6 @@ describe("Codex auto-switch controller interactions", () => {
         return Response.json({
           activeCodexAccountId: null,
           autoSwitchThreshold: 55,
-          accountPoolStrategy: "quota",
-          accountPoolStickyLimit: 1,
-        });
-      }
-      if (url.endsWith("/api/codex-auth/pool-strategy") && (method === "PUT" || method === "PATCH")) {
-        return Response.json({
-          ok: true,
           accountPoolStrategy: "quota",
           accountPoolStickyLimit: 1,
         });

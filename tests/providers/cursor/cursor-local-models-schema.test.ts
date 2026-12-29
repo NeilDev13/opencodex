@@ -137,7 +137,6 @@ describe("modelCapabilityFields", () => {
   test("non-positive context and text-only modalities are reported honestly", () => {
     const fields = modelCapabilityFields({ contextWindow: 0, inputModalities: ["text"], reasoningEfforts: ["", "low"] });
     expect("context_length" in fields.capabilities).toBe(false);
-    // A fractional value below 1 floors to 0 and must be omitted, not emitted as 0.
     expect("context_length" in modelCapabilityFields({ contextWindow: 0.5 }).capabilities).toBe(false);
     expect(modelCapabilityFields({ contextWindow: 1.9 }).capabilities.context_length).toBe(1);
     expect(fields.capabilities.input_modalities).toEqual(["text"]);
@@ -201,8 +200,8 @@ describe("modelCapabilityFields", () => {
 });
 
 describe("nativeOpenAiContextTier", () => {
-  test("native GPT-5.6 carries the 272k/922k pair and other natives carry none", () => {
-    expect(nativeOpenAiContextTier("gpt-5.6-sol")).toEqual({ defaultWindow: 272000, longWindow: 922000 });
+  test("native GPT-5.6 carries the 272k/872k pair and other natives carry none", () => {
+    expect(nativeOpenAiContextTier("gpt-5.6-sol")).toEqual({ defaultWindow: 272000, longWindow: 872000 });
     expect(nativeOpenAiContextTier("gpt-5.5")).toBeUndefined();
   });
 
@@ -210,9 +209,8 @@ describe("nativeOpenAiContextTier", () => {
     expect(nativeOpenAiContextTier("gpt-5.6-sol", { cap: 500000 })).toBeUndefined();
     expect(nativeOpenAiContextTier("gpt-5.6-sol", { providerWindow: 400000 })).toBeUndefined();
     expect(nativeOpenAiContextTier("gpt-5.6-sol", { modelWindows: { "gpt-5.6-sol": 300000 } })).toBeUndefined();
-    expect(nativeOpenAiContextTier("gpt-5.6-sol", { cap: 1050000, providerWindow: 922000 })).toEqual({ defaultWindow: 272000, longWindow: 922000 });
-    // A window override for another slug does not touch this one.
-    expect(nativeOpenAiContextTier("gpt-5.6-sol", { modelWindows: { "gpt-5.6-terra": 300000 } })).toEqual({ defaultWindow: 272000, longWindow: 922000 });
+    expect(nativeOpenAiContextTier("gpt-5.6-sol", { cap: 1050000, providerWindow: 872000 })).toEqual({ defaultWindow: 272000, longWindow: 872000 });
+    expect(nativeOpenAiContextTier("gpt-5.6-sol", { modelWindows: { "gpt-5.6-terra": 300000 } })).toEqual({ defaultWindow: 272000, longWindow: 872000 });
   });
 });
 
@@ -262,11 +260,11 @@ describe("raw /v1/models list advertises Cursor local-agent capabilities", () =>
       const solCaps = sol!.capabilities as Record<string, unknown>;
       expect(solCaps.output_modalities).toEqual(["text"]);
       expect(solCaps.reasoning_effort).toEqual(nativeReasoningEfforts("gpt-5.6-sol"));
-      // Native GPT-5.6: 272k default window, 922k opt-in ceiling → Cursor Context selector.
-      expect(solCaps.context_length).toBe(922000);
+      // Native GPT-5.6: 272k default window, 872k opt-in ceiling → Cursor Context selector.
+      expect(solCaps.context_length).toBe(872000);
       expect(solCaps.max_output_tokens).toBe(128_000);
-      expect(sol!.context_window).toBe(922000);
-      expect(sol!.context_length).toBe(922000);
+      expect(sol!.context_window).toBe(872000);
+      expect(sol!.context_length).toBe(872000);
       expect(sol!.max_output_tokens).toBe(128_000);
       expect(sol!.pricing).toEqual({ overrides: [{ min_prompt_tokens: 272000 }] });
       expect("long_context_threshold_tokens" in sol!).toBe(false);

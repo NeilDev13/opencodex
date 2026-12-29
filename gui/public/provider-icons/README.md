@@ -411,6 +411,14 @@ committing it.
   The 40×40 artwork retains its green background, gradients and white mark;
   render it as an image in either theme. Used to identify the `workbuddy-ai`
   provider, with the same asset embedded by the native tray.
+## GitHub Copilot (2026-11-25)
+
+- `github-copilot.svg` — the `copilot` octicon, `icons/copilot-16.svg` from `primer/octicons`
+  (MIT, © GitHub Inc.), fetched 2026-11-25 from the repository's default branch and committed with
+  the fixed `width`/`height` dropped so the `viewBox` scales (1524 bytes). `viewBox="0 0 16 16"`,
+  one filled path and no ink of its own, so it is **masked** like `prime-agent.svg`: as an image the
+  default black fill vanishes on the dark tile.
+
 ## T3 Code (2026-10-22)
 
 - `t3code.svg` — `assets/prod/logo.svg` from `pingdotgg/t3code` (MIT, © T3 Tools Inc.), the
@@ -419,3 +427,30 @@ committing it.
   plate carrying a white "T3" glyph. **Not masked:** two neutral inks on an opaque plate, the
   plated case `qoder.svg` and `omo.svg` already record, so masking would fill the tile and
   discard the glyph. As an image it reads on both surfaces.
+
+## Orca (2026-12-24)
+
+- `orca.svg` uses [Orca's logo](https://github.com/stablyai/orca/blob/3321bbd02283b7a0c4f4bc6a950cce7b7edb9329/resources/logo.svg)
+  (MIT, © 2026 Lovecast Inc., license included in the SVG). The path is unchanged. The white fill
+  is black so Usage and Logs can invert it on dark surfaces. Connect uses the same file as a mask.
+
+## GOAT (2026-12-16)
+
+- `goat.svg` — `apps/mobile/assets/widget/GoatMark.svg` from `goat-si/goat` (MIT, © goat-si
+  contributors), the mark GOAT's own widget renders, last changed in commit `c8e1ace355` and
+  committed byte for byte (475 bytes, MD5 `69c727f380b5735c077be5750d25e77e`). `viewBox="2 2 20 20"`, two horns and a
+  chevron in a single black ink on a transparent ground. The Logs and Usage client marks list it as
+  monochrome, so dark themes invert it like the other single-ink client marks. Used for the `goat`
+  client.
+
+## GitHub Copilot Desktop App
+
+- `github-copilot-color.svg` — reused without modification from the existing
+  GitHub Copilot provider asset in this repository (`8dc2dea9`). The artwork
+  uses a single dark ink, so the client mark is masked to follow the theme.
+
+## Gemini CLI
+
+- `gemini-color.svg` — reused without modification from the existing Gemini provider
+  asset in this repository (`db31c44669`). Google ships the CLI under the Gemini name
+  and mark. It is multi-color, so the client mark is not masked.

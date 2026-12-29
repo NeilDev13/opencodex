@@ -19,10 +19,6 @@ function inventoryIdentity(config: OcxConfig): unknown {
   const validated = validateConfigCandidate(config);
   if (!validated.ok) return null;
   // Compare all inventory-producing configuration, including custom rows and combos.
-  // Normalize schema defaults, ignoring completed-selection state and switch values.
-  // Listener binding intentionally differs between live and disk after a port/host edit;
-  // it cannot affect provider discovery and must not leave registration pending forever.
-  // The incarnation remains: identical delete/re-add is NOT the same registration.
   const providers = Object.fromEntries(Object.entries(validated.config.providers).map(([name, provider]) => [name, {
     ...provider,
     initialModelSelection: initialModelSelection(provider)?.registrationId,
@@ -46,11 +42,14 @@ export function finalizeInitialModelSelection(
   baseline: InitialSelectionBaseline | null,
   models: readonly CatalogModel[],
   authoritativeProviders: readonly string[],
+  isCurrent: () => boolean = () => true,
 ): void {
+  if (!isCurrent()) return;
   if (!baseline || JSON.stringify(config.disabledModels ?? []) !== baseline.disabled) return;
   if (!isDeepStrictEqual(inventoryIdentity(config), baseline.inventory)) return;
   try {
     const outcome = mutatePersistedConfig(fresh => {
+      if (!isCurrent()) return { changed: false, value: null };
       if (!isDeepStrictEqual(inventoryIdentity(fresh), baseline.inventory)) return { changed: false, value: null };
       const providers: Record<string, OcxProviderConfig> = {};
       for (const name of baseline.providers) {

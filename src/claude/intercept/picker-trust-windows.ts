@@ -2,6 +2,7 @@ import { X509Certificate } from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { quotePowerShell } from "../../lib/powershell-quote.mjs";
 import { resolveTrustedWindowsPowerShellExe } from "../../lib/windows-elevation";
 import {
   acceptsPickerAuthority,
@@ -26,7 +27,6 @@ export type WindowsTrustRunner = (
   options?: WindowsTrustRunnerOptions,
 ) => Promise<WindowsTrustResult>;
 
-/** Read-only argv prefix: no profile, no logo, no interaction. Used for inspection. */
 export const WINDOWS_TRUST_POWERSHELL_PREFIX = ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command"] as const;
 /** Mutating argv prefix: the OS confirmation dialog must be able to appear. */
 export const WINDOWS_TRUST_POWERSHELL_INTERACTIVE_PREFIX = ["-NoLogo", "-NoProfile", "-Command"] as const;
@@ -133,7 +133,7 @@ function encodedPathExpression(path: string): string {
 /** Interpolated constants must not carry a quote or wildcard that changes the script. */
 function psLiteral(value: string, label: string): string {
   if (value.includes("'") || /[*?[\]]/.test(value)) throw new Error(`unsafe ${label} for script literal`);
-  return `'${value}'`;
+  return quotePowerShell(value);
 }
 
 function markerOf(stdout: string): string | null {

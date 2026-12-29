@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { buildAnthropicModelInfos, configuredRoutedDisplayName, nativeEffectiveLadder } from "../../src/claude/model-info";
 import { gatherRoutedModels, nativeEffortClamp } from "../../src/codex/catalog";
-import { MIMO_THINKING_CAPABILITIES } from "../../src/providers/mimo-thinking";
+import { getProviderRegistryEntry } from "../../src/providers/registry";
 import { cursorFastCapableBases, cursorFastIdFor } from "../../src/adapters/cursor/catalog";
 import type { OcxConfig } from "../../src/types";
 
@@ -124,7 +124,7 @@ describe("anthropic-flavor ModelInfo discovery entries (devlog 130 B4b)", () => 
     const [info] = buildAnthropicModelInfos([], [{
       provider: "xiaomi",
       id: "mimo-v2.6-pro",
-      ...MIMO_THINKING_CAPABILITIES["mimo-v2.6-pro"],
+      ...getProviderRegistryEntry("xiaomi")!.modelCapabilities!["mimo-v2.6-pro"],
     }]);
     expect(info!.capabilities.effort.supported).toBe(false);
     expect(info!.capabilities.thinking).toEqual({
@@ -191,14 +191,11 @@ describe("anthropic-flavor ModelInfo discovery entries (devlog 130 B4b)", () => 
     expect(variants[0]!.id).toBe(`${infos[0]!.id}[1m]`);
     expect(variants[0]!.display_name.endsWith("· 1M")).toBe(true);
     expect(variants[0]!.max_input_tokens).toBe(1_000_000);
-    // capabilities are shared with the base row.
     expect(variants[0]!.capabilities.effort.max.supported).toBe(true);
     expect(String(lunaBase)).toBeDefined();
   });
 
   test("[1m] variants skip natives — none have a >=1M window after gpt-5.4 retirement", () => {
-    // gpt-5.4 was the only authoritative 1M native; that override is gone. gpt-5.6-sol
-    // stays below 1M even with the long-window opt-in; gpt-5.5 and Astra default to 272k.
     const infos = buildAnthropicModelInfos(["gpt-5.6-sol", "gpt-5.5", "gpt-6-astra"], []);
     expect(infos.filter(i => i.id.endsWith("[1m]"))).toHaveLength(0);
   });
@@ -213,9 +210,6 @@ describe("anthropic-flavor ModelInfo discovery entries (devlog 130 B4b)", () => 
   });
 
   test("a routed row with its own input ceiling reports it on both the base and [1m] rows", () => {
-    // The same GPT-5.6 contract reaching Claude through a provider rather than the native
-    // path: a 1.05M window with a 922k input ceiling. Reporting the window here would push
-    // Claude Code past what the upstream accepts, and the [1m] variant's flat 1e6 would too.
     const infos = buildAnthropicModelInfos([], [
       { provider: "cursor", id: "gpt-5.6-sol", contextWindow: 1_050_000, maxInputTokens: 922_000 },
     ]);
@@ -249,9 +243,6 @@ describe("anthropic-flavor ModelInfo discovery entries (devlog 130 B4b)", () => 
       { provider: "mock", id: "mid-model", contextWindow: 300_000 }, // < compact window: unsafe, no row
     ], auto);
     const variants = infos.filter(i => i.id.endsWith("[1m]"));
-    // The [1m] marker makes Claude Code account 1e6 tokens. No surviving native
-    // is >=1M, and auto-context must not mint the marker for 272k natives or
-    // sub-compact-window mocks (#854).
     expect(variants).toHaveLength(0);
   });
 
@@ -275,7 +266,6 @@ describe("anthropic-flavor ModelInfo discovery entries (devlog 130 B4b)", () => 
     ], auto, "readable");
     const ids = infos.map(i => i.id);
     expect(ids).toContain("ocx-claude-native--gpt-5.5");
-    // 272k native: NO [1m] variant under the authoritative-window contract.
     expect(ids).not.toContain("ocx-claude-native--gpt-5.5[1m]");
     expect(ids).toContain("ocx-claude-cursor--gpt-5.6-luna");
     expect(ids).toContain("ocx-claude-cursor--gpt-5.6-luna[1m]");
@@ -405,5 +395,21 @@ describe("routed rows honour providers.<p>.modelDisplayNames", () => {
     const byId = new Map(infos.map(info => [info.id, info.display_name]));
     expect(byId.get("ocx-claude-anthropic2--claude-sonnet-5-5")).toBe("Sonnet 5.5 (anthropic2)");
     expect(byId.get("ocx-claude-anthropic2--claude-haiku-5-5")).toBe("claude-haiku-5-5 (anthropic2)");
+  });
+
+  test("customModels.displayName precedes modelDisplayNames while blank, control-char, and >128-char entries fall through (#9327)", () => {
+    const config = {
+      providers: { anthropic2: { adapter: "anthropic", baseUrl: "https://api.anthropic.com",
+        modelDisplayNames: { "claude-sonnet-5-5": "Provider Sonnet", "claude-haiku-5-5": "Provider Haiku", "claude-opus-4-8": "Provider Opus", "claude-fable-5-1": "Provider Fable" } } },
+      customModels: [
+        { id: "1", provider: "anthropic2", modelId: "claude-sonnet-5-5", displayName: "₁Custom Sonnet", addedAt: "2026-12-04T00:00:00Z" },
+        { id: "2", provider: "anthropic2", modelId: "claude-haiku-5-5", displayName: "   ", addedAt: "2026-12-04T00:00:00Z" },
+        { id: "3", provider: "anthropic2", modelId: "claude-opus-4-8", displayName: "Bad\u2028Opus", addedAt: "2026-12-04T00:00:00Z" },
+        { id: "4", provider: "anthropic2", modelId: "claude-fable-5-1", displayName: "X".repeat(129), addedAt: "2026-12-04T00:00:00Z" },
+      ],
+    } as unknown as OcxConfig;
+    const routed = ["claude-sonnet-5-5", "claude-haiku-5-5", "claude-opus-4-8", "claude-fable-5-1"].map(id => ({ provider: "anthropic2", id }));
+    const infos = buildAnthropicModelInfos([], routed, undefined, "readable", undefined, undefined, false, undefined, undefined, configuredRoutedDisplayName(config));
+    expect(infos.map(info => info.display_name)).toEqual(["₁Custom Sonnet (anthropic2)", "Provider Haiku (anthropic2)", "Provider Opus (anthropic2)", "Provider Fable (anthropic2)"]);
   });
 });

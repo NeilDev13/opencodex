@@ -1,13 +1,3 @@
-/**
- * Antigravity direct lane: the Messages -> IR decoder is held to the bridge it replaces.
- *
- * For every body below, the request the core prepares on the direct lane (the settings-only body
- * parsed by `parseRequest`, plus `messagesConversationToIr` for the conversation) must equal what
- * `parseRequest(anthropicToResponsesTranslation(body).body)` builds on the bridge, field for field
- * except `_rawBody`, timestamps and the random reasoning item ids both sides mint. The native
- * reasoning replay map must match too, and bodies the bridge's conversation walk refuses must be
- * refused with the same message. If either side changes alone, this file fails.
- */
 import { describe, expect, test } from "bun:test";
 import { anthropicSettingsTranslation, anthropicToResponsesTranslation } from "../../src/claude/inbound";
 import { createTranslatorBudget } from "../../src/lib/translator-budget";
@@ -35,7 +25,6 @@ const SKILL_BUNDLE = `Base directory for this skill: /home/u/.claude/skills/clau
 
 type Body = Record<string, unknown>;
 
-/** A JSON round trip, as the ingress reads bodies: keeps an own `__proto__` key. */
 function clone(body: Body): Body {
   return JSON.parse(JSON.stringify(body)) as Body;
 }
@@ -282,6 +271,44 @@ const CORPUS: Record<string, { body: Body; cc?: OcxClaudeCodeConfig }> = {
       + `{"name":"q","input_schema":{"__proto__":{"y":2}}}]}`,
     ) as Body,
   },
+  "compactGuidance adds the same paragraph to a Claude Code compact prompt with user instructions": {
+    body: {
+      model: MODEL,
+      messages: [
+        { role: "user", content: "fix it" },
+        { role: "assistant", content: [{ type: "text", text: "done" }] },
+        {
+          role: "user",
+          content: [{
+            type: "text",
+            text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour summary should include the following sections:\n\n"
+              + "1. Primary Request and Intent: a\n2. Key Technical Concepts: b\n3. Files and Code Sections: c\n"
+              + "4. Errors and fixes: d\n5. Problem Solving: e\n6. All user messages: f\n7. Pending Tasks: g\n"
+              + "8. Current Work: h\n9. Optional Next Step: i\n\n"
+              + "Additional Instructions:\nkeep it short\n\nREMINDER: Do NOT call any tools. Respond with plain text only.",
+          }],
+        },
+      ],
+    },
+    cc: { compactGuidance: true } as OcxClaudeCodeConfig,
+  },
+  "compactGuidance leaves an abridged compact prompt unchanged": {
+    body: {
+      model: MODEL,
+      messages: [{
+        role: "user",
+        content: [{
+          type: "text",
+          text: "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\nYour summary should include the following sections:\n\n"
+            + "1. Primary Request and Intent: a\n3. Files and Code Sections: c\n4. Errors and fixes: d\n"
+            + "5. Problem Solving: e\n6. All user messages: f\n7. Pending Tasks: g\n"
+            + "8. Current Work: h\n9. Optional Next Step: i\n\n"
+            + "REMINDER: Do NOT call any tools. Respond with plain text only.",
+        }],
+      }],
+    },
+    cc: { compactGuidance: true } as OcxClaudeCodeConfig,
+  },
 };
 
 describe("Messages -> IR direct decode parity with the Responses bridge", () => {
@@ -306,6 +333,10 @@ describe("Messages -> IR direct decode parity with the Responses bridge", () => 
     const stabilized = viaDirect(CORPUS["stabilizePromptCache relocates the footer and appends the notice"]!.body, { stabilizePromptCache: true } as OcxClaudeCodeConfig);
     expect(stabilized.parsed.context.systemPrompt).toEqual(["Base prompt"]);
     expect(stabilized.parsed.context.messages.at(-1)).toMatchObject({ role: "user", content: NUDGE });
+    const compact = viaDirect(CORPUS["compactGuidance adds the same paragraph to a Claude Code compact prompt with user instructions"]!.body, { compactGuidance: true } as OcxClaudeCodeConfig);
+    expect(JSON.stringify(compact.parsed.context)).toContain("Summary length:");
+    const abridged = viaDirect(CORPUS["compactGuidance leaves an abridged compact prompt unchanged"]!.body, { compactGuidance: true } as OcxClaudeCodeConfig);
+    expect(JSON.stringify(abridged.parsed.context)).not.toContain("Summary length:");
   });
 
   test("the settings-only body is the bridge body without its conversation", () => {

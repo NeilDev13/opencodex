@@ -33,7 +33,6 @@ export async function refreshCatalogAutoRefreshSources(
   config: OcxConfig,
   current: () => boolean,
 ): Promise<void> {
-  // Runtime selection also supplies the roster's trusted client version after an upgrade.
   await bestEffortSource(async (active, signal) => {
     const { loadBundledCodexCatalogAsync } = await import("./catalog/bundled");
     if (active() && current()) await loadBundledCodexCatalogAsync({}, () => active() && current(), signal);
@@ -51,6 +50,19 @@ export async function refreshCatalogAutoRefreshSources(
     const { discoverCodexNativeRoster } = await import("./model-entitlements");
     // A stopped scheduler generation aborts too, so a stale tick cannot record discoveries.
     if (active() && current()) await discoverCodexNativeRoster(config, { signal, isCurrent: () => active() && current() });
+  });
+}
+
+/** Hub discovery owns only the OpenCodex pool/store, never the host's native Codex home. */
+export async function refreshHubNativeRoster(
+  config: OcxConfig,
+  current: () => boolean,
+): Promise<void> {
+  await bestEffortSource(async (active, signal) => {
+    const { discoverCodexNativeRoster } = await import("./model-entitlements");
+    if (active() && current()) await discoverCodexNativeRoster(config, {
+      poolOnly: true, signal, isCurrent: () => active() && current(),
+    });
   });
 }
 

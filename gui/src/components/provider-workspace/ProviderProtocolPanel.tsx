@@ -1,20 +1,11 @@
-/**
- * The upstream wire one provider receives, and who decided it — a section of provider
- * settings, read from `GET /api/protocols?provider=<name>`.
- *
- * This is the format opencodex speaks TO the provider. It opens or closes no client API
- * (Responses, Chat Completions, Messages); those are the API page's cards, so nothing here is
- * a switch. The one editable input stays the adapter field of the settings form, which saves
- * through `onUpdateProvider` → `PATCH /api/providers` like every other provider field; this
- * panel only says what an unsaved change would do. An older server (404 or no `provider`
- * block) hides the panel.
- */
 import { useEffect, useState } from "react";
 import { upstreamWireForAdapter } from "../../../../src/protocols/contract";
 import type { ProtocolAdapterSource, ProtocolProviderSummaryV1 } from "../../../../src/protocols/dto";
 import { useT, type TKey } from "../../i18n/shared";
 import { fetchProtocolProviderSummary } from "../../protocol-api";
 import { protocolHopLabel } from "../protocols/protocol-labels";
+import { vllmAdapterMismatch } from "../../provider-payload";
+import { VllmAdapterNotice } from "../VllmAdapterWarning";
 
 const SOURCE_KEYS: Record<ProtocolAdapterSource, TKey> = {
   "hard-pin": "pws.protocol.source.hardPin",
@@ -100,6 +91,8 @@ export function ProviderProtocolPanel({
               </div>
             )}
           </dl>
+          {current.summary.adapterSource === "registry" &&
+            vllmAdapterMismatch(providerName, savedAdapter, current.summary.adapter) && <VllmAdapterNotice />}
           {pendingAdapter && (
             <p className="ppp-pending" role="status">{t("pws.protocol.pending", { adapter: pendingAdapter })}</p>
           )}

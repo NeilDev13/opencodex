@@ -43,7 +43,7 @@ Some adapters share another adapter's routed-tool semantics while retaining inde
   own Claude Code sign-in, and the turn neither requires nor injects an API key. The proxy-safety
   controls are set per invocation, through CLI arguments and the child environment, and
   `tests/providers/claude-cli-adapter.test.ts` pins them: `--tools ""`, `--strict-mcp-config`,
-  `--setting-sources ""`, `--no-session-persistence`, no permission bypass, a folded prompt staged
+  `--setting-sources ""`, `--no-session-persistence` for stateless replay, no permission bypass, a folded prompt staged
   in a 0600 per-turn file and passed as `--system-prompt-file` rather than as a world-readable
   argument, and a child environment that carries no inherited `ANTHROPIC_*` value.
   Its registry row is `authKind: "key"` with `keyOptional: true`, NOT `local`: the turn leaves the
@@ -53,57 +53,94 @@ Some adapters share another adapter's routed-tool semantics while retaining inde
 The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMeta.beforePhysicalSend` fence after awaited tool-bridge setup and before spending its dispatch permit or spawning. Cancellation and stale selections produce no child process; cleanup still returns permits and removes temporary tool files.
 
 - `cursor` stays direct because its `runTurn` transport and gated native-file fallback are distinct.
+- ACP session creation and resume carry `disabledTools` for native `schedule` (also `run_workflow` on CLI 1.4.2–1.4.5); every routed-provider session, with or without client tools staged via the `opencodex` MCP server, also disables built-in local file, command, and subagent tools (`read_file`, `write_file`, `edit_file`, `run_command`, `manage_task`, `run_workflow`, `define_subagent`, `invoke_subagent`, `manage_subagents`, `send_message`, `ask_question`, `update_steps`, `swarm`, `list_resources`, `read_resource`) while keeping `search_web` enabled. Metadata coexists with appended system instructions, and live discovery uses the plain creation frame. The bounded leading envelope gate maps a whole-turn upstream INVALID_ARGUMENT to a fixed 400 without exposing child text. Opt-in provider debug reports every translated prompt's replay mode (full-replay or resume-delta) and bounded byte, block, image and latest-user preservation facts, reports clipping as byte and block counts, image count and latest-user preservation flags, and reports fixed failure codes without prompt or child content or content hashes.
 - `agy-acp` is direct and `runTurn`-only: it starts the official Antigravity CLI (`agy acp --sandbox`) as a local
-  child per turn and drives one Agent Client Protocol session with CLI 1.5.3 or later (`src/adapters/agy-acp/`; #8480, plan 080 of the
-  Google protocol parity unit in lidge-jun/opencodex#8771). Before launching ACP, `agy --version` must exit zero
+  child and drives Agent Client Protocol sessions with CLI 1.5.3 or later (`src/adapters/agy-acp/`; #8480, plan 080 of the
+  Google protocol parity unit in lidge-jun/opencodex#8771). When `initialize` advertises `sessionCapabilities.resume`,
+  completed `end_turn` and captured client-tool turns keep their ACP session ID and private workspace in a bounded in-memory
+  map (30 min TTL, capped at 64 entries). Up to eight children stay live, for 15 minutes after an ordinary reply
+  or up to 150 seconds after a tool handoff. See the [tool wait and account rules](../providers/antigravity-acp.md#account-pool).
+  Proxy shutdown reaps retained children and removes their workspaces after successful reaping.
+  Retention requires a local Responses WebSocket pinned to its handshake thread. A keyed socket must
+  retain its verified admission principal. A keyless loopback socket uses its server-issued connection
+  scope for ACP continuation only. Revoking either proof retires the affected generation.
+  HTTP Chat and Responses requests retain a session only for a current API key principal and a nonblank
+  `thread-id` header. Both identify the conversation. A missing or blank header starts a fresh session.
+  A live-config observer retires the principal's sessions on key revocation. A keyless HTTP request, a reconnect, an
+  unowned turn, or an explicit continuation selector starts a fresh session.
+  Closing the socket or switching its conversation retires that generation's retained children and workspaces.
+  A frame whose metadata names another thread, or forks away from the handshake thread, also retires the generation and
+  starts fresh; frames of the handshake thread itself, including a forked thread's own follow-ups, keep it. A `history_initialization: "new"` frame retires the generation once per turn: Codex Desktop repeats it on every tool round, so a repeat whose turn metadata names the same `turn_id`, `request_kind: "turn"` and the handshake thread with no fork parent, with no other frame in between, keeps the generation (`src/server/ws-bridge.ts`; #9734).
+  Within that scope, tool continuations match a proxy-minted random call ID and the canonical history before that call,
+  including each tool result's call ID and error flag (a compacted, pruned, edited or reassociated prefix retires the kept
+  session and starts fresh); end-turn continuations match the model,
+  system text and canonical visible history. A claim consumes the entry synchronously, so only one concurrent request claims it.
+  A follow-up turn reuses the session only when it continues the same conversation with the same model, selected Antigravity
+  account, and system text: it sends `session/prompt` directly on the live child when the effective client tool catalog
+  (tools plus tool choice) and CLI binary identity are unchanged, or starts a child and resumes via `session/resume` with
+  only the new messages; otherwise, or if resume fails, names another session ID, or its reply carries no usable model
+  selector, it falls back to `session/new` with full replay. Before launching ACP, `agy --version` must exit zero
   and print a single numeric version at or above the minimum. The verdict binds to the executable’s
   real path, device, inode, size, modification time and change time. The adapter checks this identity
   after workspace setup, re-probes a replacement and launches the verified real path. A cancelled request reaps its uncached probe without recording a verdict. The CLI owns its Google sign-in,
-  so the `antigravity-acp` row is keyless (`authKind: "key"`, `keyOptional`). The init wizard skips the key question
+  and the [account pool](../providers/antigravity-acp.md#account-pool) chooses the local CLI home for each turn. The default inherits the host login; named accounts on POSIX use agy-owned private file storage and fail closed if unavailable. OpenCodex checks file metadata only. Thus the `antigravity-acp` row is keyless (`authKind: "key"`, `keyOptional`). Live discovery opens an empty ACP session for the selected CLI profile, reads the model selector, and collects the thought levels only from states acknowledging each requested Gemini or Claude model. The process exits before any prompt. Missing thought selectors produce empty effort lists. A confirmed model with no thought option runs with CLI-managed thinking even if the client sends a global effort. Advertised selectors still require acknowledgement. Cache entries and cooldowns are scoped to the selected profile directory identity, including when a label is deleted and registered again. Manual refresh also converges the Codex catalog. The init wizard skips the key question
   and omits the key field for ACP. The login command prints the host sign-in command, and API-key validation
   refuses ACP before any request. Key-optional LiteLLM still accepts a key or an environment reference. Structural config validation
+  `src/adapters/agy-acp/binary.ts` honors the absolute override and PATH first. POSIX fallback checks root or effective-user ownership through every link and rejects group or other write access on directories and the executable.
+  Account quota comes from the CLI's own usage command, described in [account quota](../providers/antigravity-acp.md#account-quota).
   (`src/config/schema/agy-acp-references.ts`) shares the static model roster in `src/providers/registry/agy-acp-models.ts`
-  with the registry and refuses keys, pools, account settings,
-  non-Gemini/Claude models and any use as a combo target, a combo's `decisionModel`, a subagent fallback, a managed subagent default, automatic compaction, a `memoryModels` phase or the
-  `shadowCallIntercept` target. Validation masks credential-shaped diagnostic path segments. A disk
-  read drops an ACP memory phase and ACP subagent fallback entries, disables an ACP shadow-call target or
-  managed subagent default sync, and removes the automatic trigger from an ACP compaction override. Per-model fallback chains emptied by the repair are removed individually. File diagnostics
-  report the repairs. Candidate writes reject those selectors, including
-  matches from an ACP provider's built-in aliases or model alias template. Canonical OpenAI model routing retains
-  precedence for bare native OpenAI IDs when the OpenAI row is enabled. The use policy
-  (`src/adapters/agy-acp/policy.ts`) refuses subagent turns (`x-codex-parent-thread-id`), turns Codex labels as spawned threads (`isThreadSpawnRequest`) or as
-  its memory pipeline (`detectMemoryModelPhase`, `x-openai-subagent: memory_consolidation`, `x-openai-memgen-request`), or as automatic compaction (`request_kind: "compaction"` with `trigger: "auto"`; manual compaction runs).
-  Chat Completions and routed Compact classify the original HTTP headers and body before bridging them to Responses.
-  Responses captures its own HTTP header classification at ingress. The policy carries that decision as a typed
-  flag to preflight and `runTurn`, independently of the upstream header allowlist and body serialization.
-  A spawn label in the WebSocket frame body is sufficient. Explicit user-turn metadata there supersedes a stale spawn
-  label from the upgrade's turn metadata. A connection labeled `collab_spawn` still refuses every frame. A spawn
-  label in the upgrade's turn metadata still refuses frames without explicit user provenance. An HTTP memory label in the header is sufficient even
-  when the body metadata is malformed. For WebSocket memory turns, the frame's metadata decides independently
-  of memory headers from the handshake.
-  The policy also refuses combo members, a combo's internal
-  decision call (`IncomingMeta.internalDecisionCall`, set only by the JEV decision invoke), routes chosen by subagent
-  fallback (`IncomingMeta.subagentFallback`, set only where request-prepare's fallback moves the route), and requests
-  classified as remote. Locality uses the observed connection at the listener and recognized forwarding headers
-  (`src/lib/request-peer-scope.ts`, recorded per HTTP request and per WebSocket). Declared `dashboardTrustedProxy`
-  peers are treated as remote on the public listener only. A loopback relay that carries no recognized forwarding
-  headers can appear local. For refused turns,
-  `src/server/responses/agy-acp-preflight.ts` answers those with a 403 before sidecars run, and `runTurn` repeats the
-  check before any probe or spawn. Chat preserves both ACP refusal codes. Direct unattended
-  Compact turns are refused before reasoning retention can write an archive. In a combo, the
-  preflight refusal excludes the candidate without treating it as an attempted send.
+  with the registry and refuses keys, pools, account settings and
+  non-Gemini/Claude models. Validation masks credential-shaped diagnostic path segments. Requests are open to every
+  admitted client by default. The opt-out, its request checks, its selector rules and load repairs, and the process
+  override are described in [Antigravity CLI (ACP) use policy](../providers/antigravity-acp.md#use-policy).
   Each `session/prompt` reserves and reports one physical inference send from
   the shared request budget, including a retried turn. Model selection is phase-aware and fails closed when the selected Gemini or Claude model is not
   confirmed against the current complete selector, including after a reply that reuses an opaque model ID.
   Explicit disallowed or contradictory model-family evidence in the model ID or label invalidates the selection. The adapter checks the model and thinking level again after processing all complete frames in the current stdout batch and before spending the dispatch permit.
   Selection rejects duplicate setting IDs, oversized snapshots and nested groups. The adapter ignores updates
-  until it has a session ID and accepts updates only for that session. Permission requests are answered `cancelled`.
-  Caller-advertised tools use the capture-only CodeBuddy MCP helper. Each leg returns at most one
-  matching call to the host after child cleanup; the host executes it under its own tool permissions.
+  until it has a session ID and accepts updates only for that session. Permission requests are answered `cancelled`; if a refused non-client permission request causes the prompt to end with `end_turn` and neither assistant text nor a captured client tool call, the adapter fails closed with `agy_acp_cancelled` instead of completing empty.
+  Caller-advertised tools use the capture-only CodeBuddy MCP helper, sorted canonically by tool name so reordered caller catalogs keep the staged catalog, system instruction, and live-child key byte-identical across turns. Each leg captures the first matching call and any
+  sibling calls from the same model step received before the prompt reply (or, on the cancel path, before the 3-second
+  cancel wait expires), emitting them in order once the cancelled prompt replies (or after child cleanup on the cold path);
+  calls that agy reports as failed or cancelled before OpenCodex cancels the prompt are not emitted, and if the first call
+  fails the next surviving sibling becomes the first. The host executes them under its own tool permissions.
+  Staged tool schemas fill missing array items at schema positions while preserving literal values and caller definitions; the resulting catalog is revalidated before writing.
+  Both argument aliases are limited to depth 64, 10,000 JSON values, and 2 MiB of serialized UTF-8.
+  A frame handling error fails the current turn through the usual child cleanup.
   Updates are tracked by call ID so a same-batch failure or non-permission cancellation drops a pending call.
+  With automatic tool choice, a catalog over the 128-tool bridge cap is reduced to Codex code mode's `exec` (plus
+  `wait`) when it has exactly one bare freeform `exec` whose description advertises `ALL_TOOLS` and no bare shell
+  bridge (`src/adapters/agy-acp/client-tools.ts`); every other oversized automatic catalog, and a `required` choice,
+  fails with a fixed actionable `agy_acp_tool_catalog` 400. Named and allowed-tools choices keep the bridge's own cap
+  and its generic catalog-preparation error.
+  `src/adapters/agy-acp/images.ts` fits retained images to the ACP caps before the prompt is built: images that
+  already fit stay byte-identical; oversized ones are re-encoded with the shared image codec behind the normalizer's
+  pre-decode guards (never its shared emitted-position store), the oldest are demoted until the total fits, and a valid
+  image that still cannot fit becomes a text note. An image that needs fitting but cannot be decoded safely leaves the
+  request unchanged, so the existing cap error applies. A prompt admits at most 100 image parts before parsing or codec
+  work, aggregate accounting is incremental, and one request shares a fixed codec-work budget across its delta and a
+  possible full replay. A retained session fits its delta first; full history is fitted only if resume actually falls
+  back to `session/new`. Pending full-replay fitting is cancelled when its continuation settles, including while it
+  waits for a shared codec slot. An in-flight codec attempt may finish, then fitting stops before another quality
+  or tier attempt. Session keys keep using the raw request.
   Inline user and tool-result images require ACP image capability and enforce per-image and aggregate
-  encoded byte limits before sending `session/prompt`. Text replay under pressure keeps
-  the latest request, preceding proposal and paired tool result within the prompt limit.
+  encoded byte limits before sending `session/prompt`. System and client-tool instructions travel on
+  `session/new` when the server advertises either `sessionCapabilities.systemPrompt` or
+  `_meta.antigravity.systemPrompt.append`. Text replay under pressure bounds total prompt text
+  (including any fallback tool-instruction prefix) to 180,000 UTF-8 bytes without splitting surrogate
+  pairs, keeps the latest substantive user request (skipping pure Codex metadata envelopes and empty
+  user turns for anchor selection, falling back to the last nonblank user message—including a
+  metadata envelope—when no substantive user message exists), preceding proposal and paired tool result,
+  reports bounded byte, block-count, image-count and latest-user-preservation facts with the `full-replay` or
+  `resume-delta` mode as `prompt-delivery` on every translated prompt, reports pre-clip `ingressBytes` alongside
+  post-clip budget stats as `prompt-budget` on debug clipping diagnostics, and fills older turns
+  contiguously from newest backwards without leaving orphan tool calls.
+  Every nonblank user block newer than the latest substantive request also stays a priority block even when it looks
+  like a metadata envelope, because text alone cannot prove provenance (a real request may consist solely of a supported
+  tag); only the substantive request receives the latest-request allowance, so a very long tag-only request can still be
+  clipped. Byte counts measure flattened prompt text with image placeholders; image payloads travel as separate blocks
+  under their own caps.
+  Unusable config options received while idle or during cancellation prevent live reuse; the next turn cold-resumes with fresh options.
   Selection errors use fixed text. Answer and reasoning
   deltas each pass through a bounded streaming redactor for minted OpenCodex credentials, Bearer values,
   OAuth token fields, and token-shaped JWT and API-key strings. Long values stay masked across frames.
@@ -113,12 +150,15 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   The redactor publishes safe prefixes on each update and reports buffered activity to the streaming
   watchdog. It preserves ACP arrival order across channels. If an uncertain suffix holds up a full queue,
   it masks that suffix and continues scanning for its continuation in the original channel. Protocol errors may include a numeric
-  code. Probe and turn workspaces are created under the
+  code. `src/adapters/agy-acp/env.ts` keeps `agy --version` strictly offline while forwarding proxy
+  and CA trust variables (`HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` and `SSL_CERT_FILE`/`SSL_CERT_DIR`/`AGY_CA_CERT`/`NODE_EXTRA_CA_CERTS`)
+  — or the provider row's `proxy`/`noProxy` override — to networked `agy acp` subprocesses with loopback bypass and fixed-text refusal on malformed proxy settings. Probe and turn workspaces are created under the
   system temporary directory outside the OpenCodex home. Windows requires a private NTFS ACL before either
   child can start. Retained workspaces can accumulate when cleanup repeatedly cannot be confirmed.
   A confirmed spawn failure without an assigned PID leaves no process to reap. Deferred startup errors
   are handled even if the child has no pipes. The adapter parses a final stdout reply without a trailing newline and fails an unanswered turn at EOF.
-  The probe and turn workspaces start empty. A turn with caller tools stages a private catalog in its temp directory.
+  The probe and turn workspaces start empty when created, and a turn workspace may persist across matched follow-ups of the same session. A turn with caller tools stages a private catalog in its temp directory and captures both direct `mcp_opencodex_*` calls and lazy `call_mcp_tool` envelopes scoped to the `opencodex` server.
+  Before a retained workspace is removed or handed to a new child, cleanup waits for the previous child's process tree exit to be confirmed; when it cannot be confirmed, the workspace is retained.
   On POSIX, workspace removal follows confirmed leader exit and a group check returning ESRCH after SIGKILL or
   ESRCH. Descendants that deliberately leave the process group are outside that check. Removing the workspace
   exposes no pre-existing user files. Windows requires successful
@@ -127,10 +167,15 @@ The shared `src/adapters/coding-agent/turn.ts` calls the synchronous `IncomingMe
   If directory removal fails after reaping, cleanup reports a fixed error and keeps its ACL bookkeeping.
   A completed Windows version probe can supply its version when the exited leader prevents taskkill from confirming
   cleanup. A POSIX probe requires group cleanup confirmation before supplying a version.
+  `mapAcpUsage` and `mapAcpUsageUpdate` in `src/adapters/agy-acp/acp.ts` map ACP prompt usage (`inputTokens`, `outputTokens`, `cachedReadTokens`, `cachedWriteTokens`, `thoughtTokens`) and mid-turn `usage_update` snapshots (`used`/`usage`) onto `OcxUsage`, folding Antigravity CLI's exclusive `inputTokens` with `cachedReadTokens` and `cachedWriteTokens` into the canonical inclusive `OcxUsage.inputTokens` contract so tool-use turns keep mid-turn context counts, final prompt replies supersede provisional updates, and downstream cache-hit, cost, and Responses accounting stay aligned. `src/adapters/agy-acp/transcript-usage.ts` then raises only the terminal `contextTotalTokens` checkpoint to an estimate of the whole client request (plus this turn's output) when a resumed or clipped ACP session reports less; `inputTokens` and cache counters stay the CLI's own, so request logs, cost and quota are unchanged. An automatic compaction refusal (not delegated) names `/compact` and `compactionRouting` with `"auto"` in its `triggers` instead of the API-key advice.
+  Headless browser-unavailable authentication failures map to the fixed login-required response; child error text is discarded. `src/adapters/agy-acp/recovery.ts` classifies mid-turn RPC errors (and error/fatal stderr lines via `src/adapters/agy-acp/stderr.ts`) without exposing child text: transient transport refusals and overloads can retry before output on the same login in a fresh child; RPC quota exhaustion maps to fixed HTTP 429 `agy_acp_quota_exhausted` carrying only a strictly validated RFC 3339 reset timestamp when present; corrupted thinking/thought signatures retire the poisoned session ID in a bounded FIFO registry so subsequent turns open `session/new` instead of looping on `session/resume`. `src/adapters/agy-acp/idle-resume.ts` tracks cleanly idle-reclaimed live sessions (live timeout or `MAX_LIVE` eviction) in a bounded in-memory registry so a cold `session/resume` suppresses `agy`'s false `"stopped due to server restart"` notice and prepends a neutral one-shot clarification on that resumed turn only without masking crashes or forced stops. A bounded stderr line scanner detects known harness failures without exposing child output, fails the turn and retires the child; an idle failure forces a cold resume. Prompt errors, timeouts and caller cancellation do not retain the affected child. Caller cancellation waits up to 1.5 seconds for prompt settlement before forced process-tree cleanup. Tracked child process trees also have a synchronous best-effort force-kill fallback (`src/adapters/agy-acp/shutdown.ts`): it is the `agy-acp-sessions` async cleanup's incomplete handler and a process-exit handler, never ahead of that cleanup. A tracked id is forgotten when its leader exits or its reap is confirmed, so the fallback never signals a group or PID number the system could have recycled.
   The terminal event is published after cleanup settles. Coverage:
   `tests/adapters/agy-acp-adapter.test.ts`, `tests/adapters/agy-acp-protocol.test.ts`,
-  `tests/adapters/agy-acp-policy.test.ts`, `tests/config/agy-acp-config.test.ts`,
+  `tests/adapters/agy-acp-policy.test.ts`, `tests/adapters/agy-acp-builtin-permission.test.ts`,
+  `tests/adapters/agy-acp-recovery.test.ts`, `tests/adapters/agy-acp-idle-resume.test.ts`,
+  `tests/config/agy-acp-config.test.ts`,
   `tests/server/server-agy-acp.test.ts` covers all three HTTP surfaces and frame-local automatic compaction.
+  Explicit local task delegation (`src/agy-delegation/`, `ocx agy-task`) reuses the leaf binary, env, process, redaction, and ACP framing modules separately from `adapter.ts` and leaves these provider routing restrictions unchanged; see [Explicit Antigravity Task Delegation](../agy-delegation.md).
 - `devin` is direct for a related reason. It streams Cognition's
   `ApiServerService/GetChatMessage` over Connect-RPC from `runTurn` with hand-written protobuf
   framing, so like Cursor it never travels the `buildRequest`/`parseStream` path. Login is
@@ -293,7 +338,7 @@ The bridge keeps an open function, custom, or tool-search call incomplete when a
 
 A provider web search still in flight at that truncated terminal is finalized as `failed`, the same status it already receives from the error and explicit-incomplete terminals. It never returned results, so reporting it as `completed` would leave the client showing a finished search for a turn the provider cut short.
 
-`src/adapters/anthropic.ts` maps a `refusal` or `content_filter` stop reason to an explicit `incomplete` adapter event with `reason: "content_filter"` and `retryable: false` instead of `done` with that stopReason (#4312). A `done` with that stopReason would reach the client as an incomplete with no verdict at all. `src/adapters/kiro/stream.ts` emits the same event for a `CONTENT_FILTERED` or `GUARDRAIL_INTERVENED` stop. `src/adapters/agy-acp/adapter.ts` emits it for an ACP `refusal`. The verdict alone does not stop Codex, which retries every `response.incomplete`; the Responses bridge turns the Anthropic, Kiro and ACP event into a terminal `response.failed` for a Responses client ([Adapter-to-Responses bridge](../transports/responses.md#adapter-to-responses-bridge)). Partial output, tool-call integrity, and usage are preserved; `max_tokens` remains a `done` so a legitimate truncation can continue.
+`src/adapters/anthropic.ts` maps a `refusal` or `content_filter` stop reason to an explicit `incomplete` adapter event with `reason: "content_filter"` and `retryable: false` instead of `done` with that stopReason (#4312). A `done` with that stopReason would reach the client as an incomplete with no verdict at all. `src/adapters/kiro/stream.ts` emits the same event for a `CONTENT_FILTERED` or `GUARDRAIL_INTERVENED` stop. `src/adapters/agy-acp/adapter.ts` emits it for an ACP `refusal`, and `src/adapters/agy-acp/quota-banner.ts` intercepts a standalone leading `⚠` quota-exhaustion banner returned on `end_turn` (with no thinking or tool calls) and maps it to a fixed HTTP 429 `agy_acp_quota_exhausted` `rate_limit_error` without echoing child-authored text. The verdict alone does not stop Codex, which retries every `response.incomplete`; the Responses bridge turns the Anthropic, Kiro and ACP event into a terminal `response.failed` for a Responses client ([Adapter-to-Responses bridge](../transports/responses.md#adapter-to-responses-bridge)). Partial output, tool-call integrity, and usage are preserved; `max_tokens` remains a `done` so a legitimate truncation can continue.
 
 The translated Anthropic stream ends at `message_stop` after emitting its existing terminal
 classification and usage. The parser does not inspect later records in that response body;
@@ -301,6 +346,7 @@ pre-terminal named pings, data-only pings and SSE comments remain heartbeats. It
 releases decoder reservations, attempts reader cancellation and unlocking on a best-effort basis,
 and closes any remaining tool-call budget entry. A never-settling cancellation can delay direct-parser
 cleanup. `src/web-search/progress-stream.ts` continues to reject post-terminal adapter events.
+Buffered Anthropic `parseResponse` also fails closed on any 2xx error envelope (`type: "error"`, `error`, or `last_error`) by emitting a terminal `error` event mirroring the streaming `error` frame rather than falling through to an empty `done`. In `src/adapters/zed.ts`, `zedEventStream` appends a synthetic provider terminal payload on `stream_ended`, `completed`, or `[DONE]` only when no provider-matched non-empty native terminal event was already forwarded, preserving native `length`, `content_filter`, and `MAX_TOKENS` finish reasons for last-wins delegate parsers; clean EOF closes cleanly when such a native terminal was already forwarded and fails closed otherwise.
 
 Chat helper admission in `src/server/responses/core.ts` follows the
 [deferred stored-main contract](../providers/openai-tiers.md): only a needed Direct OpenAI helper
@@ -354,18 +400,26 @@ an input-kind name, never client content. For the Chat audio path it calls the s
 `audioContentFromRaw` predicate as the parser to decide whether an inline attachment has a
 lossless carrier; the payload is not returned, logged, or included in an error.
 
-Inline WAV/MP3 audio is supported only on the effective `openai-chat` wire, in user message
-content and tool output. `src/responses/audio.ts` accepts a data URL, or raw base64 with an
+Inline WAV/MP3 audio is supported on the effective `openai-chat` wire, in user message content and
+tool output, and on the `codex-app-server` wire in user message content only (see
+[native turn input](../providers/codex-app-server.md#native-turn-input-options-and-limits)). `src/responses/audio.ts` accepts a data URL, or raw base64 with an
 explicit `wav`/`mp3` format, and produces an `OcxAudioContent` part. The parser in
 `src/responses/parser-content.ts` preserves that part, and
 `src/adapters/openai-chat/messages.ts` emits it as an `input_audio` content part. A tool-result
 audio part cannot ride the text-only `role:"tool"` message; the adapter promotes it into a
 follow-up user message after the paired tool results, including audio from orphan tool results.
-Remote audio, unsupported formats, the
+
+The effective `anthropic` wire cannot carry audio, but `input_audio` in tool output is not refused
+there. The client replays that output on every later turn, so a refusal would lock the whole
+conversation. The parser's text marker is sent instead, and `src/adapters/anthropic-wire.ts` adds
+that an inline clip was not delivered. Audio in user content is still refused on this wire.
+
+Apart from that marker, remote audio, unsupported formats, the
 top-level `audio` spelling, developer audio, and audio in system or assistant content are
 refused. Native Responses, including both Azure aliases, forwards the original body; native Chat
 keeps its existing wire; the separate Chat-to-Responses projection still rejects audio/file
-parts, as described in the inbound compatibility contract.
+parts, as described in the inbound compatibility contract, except user audio for a union combo or
+a route that is and stays `codex-app-server`.
 
 A document that carries its own base64 bytes is the other lossless carrier, and only in user or
 developer message content: `src/responses/inline-document.ts` decodes it into the
@@ -380,6 +434,8 @@ Video is the one kind whose carrier depends on the model. `src/adapters/video-in
 checks the normalized request's `video` parts (`src/responses/video-input.ts`) after the typed
 scan, which refuses an `input_video` block outside user or developer content because no
 converter there builds a part.
+
+OpenAI video understanding (#9564) has no translated carrier on any wire: the typed scan classifies an `input_video_reference` part and the `video_metadata_call`, `video_read_call` and matching `*_output` items as video, including inside `agent_message` content and shell outputs whose unknown parts the parser would drop, so every translated adapter refuses them with `unsupported_input_modality`, while native Responses passthrough forwards them and the hosted `video_read` declaration verbatim from the raw body (deniable per provider through `unsupportedHostedTools`; the two call types keep their ids under `store: false`). A `video_read` declaration is a nameless hosted tool for the undeclared-tool guard, and either video call satisfies a combo `tool_choice: "required"` contract.
 
 Every inline video goes through one decoder, `parseMediaDataUrl` in `src/lib/media-data-url.ts`,
 called as `parseInlineVideo` with the `MAX_INLINE_VIDEO_BYTES` (50 MiB decoded) cap. It accepts
@@ -415,7 +471,8 @@ code (`tests/responses/responses-combo-video-hop.test.ts`). The Gemini and Chat 
 write a video text marker.
 
 `src/adapters/input-media-guard.ts` guards adapters created by the registry after effective
-wire selection. It enables the audio exemption only for `openai-chat`. A translated
+wire selection. It enables the user-audio exemption for `openai-chat` and `codex-app-server`, and the
+tool-output exemption for `openai-chat` alone. A translated
 `buildRequest` refuses unsupported inputs through the existing 400 error path; `runTurn` emits
 one nonretryable `unsupported_input_modality` error without starting its underlying transport.
 `localTerminal` declines a success shortcut for such a request, letting the guarded builder
@@ -432,7 +489,8 @@ implement legacy call/result pairing. Modern tool-image carriers are unchanged.
 `src/server/responses/input-admission.ts` charges supported inline audio by decoded payload
 size at a conservative 256-bytes-per-token proxy. That is an admission estimate, not an
 upstream token formula; base64 inflation is not charged, and the scanner and guard never log
-the payload.
+the payload. The combo checks charge tool-result audio for an `anthropic` wire as its text marker,
+because that adapter does not send the clip.
 
 `tests/adapters/openai/openai-chat-audio.test.ts` covers user and tool-result audio mapping;
 `tests/adapters/video-input-guard.test.ts` covers each video carrier and refusal through registered

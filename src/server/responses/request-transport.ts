@@ -11,7 +11,8 @@ import { buildResponsesTransport } from "../../adapters/openai-responses/transpo
 import { anthropicBillingPhysicalFetch } from "../../providers/anthropic-billing-ownership";
 import { passiveKeyPhysicalFetch } from "../../providers/passive-key-observation";
 import { captureCurrentPhysicalSendUsage, rebindPhysicalSend, recordCurrentPhysicalSendUsage } from "../../lib/request-execution-budget";
-import { withMissingCreditReading } from "../../usage/credit-billing";
+import { withIncompleteCharges, withoutProviderCost } from "../../usage/provider-cost";
+import { completeParsedAttemptCharge, noteMissingAttemptCharge, noteParsedAttemptUsage } from "../request-log-attempt-usage";
 import { anthropicModelQuotaFor } from "../../oauth/anthropic-model-quota";
 import { anthropicRatePolicyFor } from "../../oauth/anthropic-rate-limit-policy";
 import { configuredAnthropicInstance } from "../../providers/anthropic-instance";
@@ -23,19 +24,20 @@ import { responsesTimeoutProvider, type ResponsesRequestContext, type ResponsesA
 import type { PreparedResponsesRequest } from "./request-prepare";
 import type { OAuthAccessSnapshot } from "../../oauth";
 import {
-  captureOAuthAccountSelection,
+  captureOAuthAccountSelection, sameAutomaticSelectionLine,
   commitOAuthAccountSelection,
   getAccountCredentialWithStatus,
   credentialGeneration,
   getAccountSet,
 } from "../../oauth/store";
 import { refreshKiroAccountModelsDetached } from "../../providers/kiro-model-catalog";
+import { bindCodexDaybreakWire, isCodexDaybreakAlias, requestsNativeDaybreak } from "./codex-daybreak-wire";
 import type { ProviderAdapter, AdapterRequest } from "../../adapters/base";
 import { copyVertexRequestAuthority, hasVertexRequestAuthority, vertexRequestAuthorityIsCurrent } from "../../lib/gcp-adc";
 import { registerProviderResponseProvenance, releaseProviderRequestSlot, waitForProviderRequestSlot, type ProviderRequestSlot } from "../../providers/request-pacing";
 import type { AnthropicImageRecoveryPin } from "./anthropic-image-context";
 import type { AdapterEvent, OcxParsedRequest, OcxProviderConfig, OcxUsage } from "../../types";
-import type { AnthropicAccountSelectionReason } from "../../oauth/anthropic-routing";
+import type { AnthropicAccountSelection, AnthropicAccountSelectionReason } from "../../oauth/anthropic-routing";
 import { resolveAnthropicModelRouteForInstance, routeCandidates, type AnthropicRouteDecision } from "../../oauth/anthropic-model-routes";
 import {
   anthropicRoutingFor,
@@ -43,9 +45,10 @@ import {
   AnthropicAccountCooldownError,
   formatAnthropicProviderForLog,
 } from "../../oauth/anthropic-routing";
+import { anthropicProvenWindowFailoverLimit as computeAnthropicProvenWindowFailoverLimit } from "../../oauth/anthropic-rate-limit-policy";
 import {
   OAuthAccountPausedError,
-  OAuthTokenRefreshBusyError,
+  isRetryableOAuthRefreshRefusal,
   getValidAccessSnapshotForAccount,
   forceRefreshOAuthAccessSnapshot,
   getValidAccessTokenSnapshot,
@@ -78,8 +81,10 @@ import { bindResponsesHostedAdvisorSpendTarget, bindResponsesSpendTarget, respon
 import { isXaiResponsesDestination, resolveProviderTransport } from "../../providers/xai-transport";
 import { captureRouteStaticPolicy } from "../../router";
 import { CopilotAutoHttpError, resolveCopilotAuto } from "../../providers/github-copilot-auto";
-import { HostedAdvisorSpendRefusal, PolicyCandidateUnavailableError, MandatoryToolChoiceUnavailableError, mandatoryToolChoiceUnavailableResponse, policyCandidateRefusalResponse } from "./policy-request-scope";
-import { chatCanPreserveMandatoryToolChoice } from "./combo-required-tool-contract";
+import { assertModelNotDenied, ModelDeniedError, modelDeniedResponse, projectModelDeniedLog } from "../../lib/denied-models";
+import { clientFacingModelText } from "../../lib/error-destination";
+import { HostedAdvisorSpendRefusal, PolicyCandidateUnavailableError, MandatoryToolChoiceUnavailableError, policyCandidateRefusalResponse } from "./policy-request-scope";
+import { assertMandatoryToolChoice, refuseMandatoryToolChoice } from "./mandatory-tool-choice";
 import {
   AdmissionModelDeniedError,
   admissionModelDeniedResponse, projectAdmissionModelDeniedLog,
@@ -108,7 +113,7 @@ import { bindRouteReasoningReplayScope } from "./core-replay";
 import { affinityLaneFromRequest, assignNativeLogConversationId, normalizeLogConversationId, sessionIdHeaderFromRequest } from "../request-log-conversation";
 import { redactSecretString } from "../../lib/redact";
 import { captureAccountAutoPauseAttempt } from "../../oauth/account-auto-pause";
-import { selectProactiveApiKeyTransport, transientRetryPolicyFor } from "../../providers/key-failover";
+import { reselectQueuedMistralKey, selectProactiveApiKeyTransport, transientRetryPolicyFor } from "../../providers/key-failover";
 import { distributedKeyPhysicalFetch, hasConflictingApiKeyHeaders } from "../../providers/api-key-response-ownership";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { providerConsumesCallerAuthorization } from "../../providers/caller-authorization";
@@ -129,11 +134,13 @@ import {
 import { recordKeyAttemptFailure } from "../request-log-key-failure";
 import { sealCredentialRefusal } from "../credential-recovery-attempt";
 import { sealedCredentialRefusals } from "../request-log-attempt-recovery";
-import type { AttemptRecoveryKind } from "../../usage/log";
+import { recordObservedServedModel, type AttemptRecoveryKind } from "../../usage/log";
 import { bindAttemptDeliveryRecorder } from "../../usage/attempt-delivery";
 import { observeResponseSendReadings } from "../../lib/response-send-readings";
+import { observeResponseServedModel } from "../../lib/response-served-model";
 import { resolvePassiveRouteSubjectId } from "../passive-route-linker";
 import { anthropicPoolCooldownResponse, clientCancelledResponse } from "./core-errors";
+import { attachInheritedConfigurationUpdateReasoning } from "./configuration-update-effort";
 import { acquireAccountLease, KIRO_ACCOUNT_WAIT_MS } from "../../oauth/kiro-account-load";
 
 type CopilotInferenceReceipt = {
@@ -165,6 +172,7 @@ export async function prepareResponsesTransport(
     | "parsed"
     | "inboundWire"
     | "selectedForwardHeaders"
+    | "substituteMainCredential"
     | "translatorBudget"
     | "completedToolBlocks"
     | "inboundSelector"
@@ -215,7 +223,7 @@ export async function prepareResponsesTransport(
   const kiroCap = typeof rawKiroCap === "number" && Number.isInteger(rawKiroCap)
     && rawKiroCap >= 1 && rawKiroCap <= 100 ? rawKiroCap : undefined;
   const kiroLoadEnabled = route.providerName === "kiro" && route.provider.authMode === "oauth"
-    && (kiroCap !== undefined || (config.pool?.kernel === true
+    && (kiroCap !== undefined || (config.pool?.kernel !== false
       && config.providers.kiro?.oauthAccountFailover?.strategy === "least-loaded"
       && isProactivePreferenceEnabled(config, "kiro", Date.now())));
   const capacityResponse = () => markProxyError(new Response(JSON.stringify({ error: {
@@ -227,12 +235,12 @@ export async function prepareResponsesTransport(
   // existing openai-chat / anthropic adapters authenticate with no change.
   const isOAuth401ReplayProvider = (
     route.providerName === "xai"
+    || route.providerName === "grok-legacy-oauth"
     || route.providerName === "github-copilot"
     || route.providerName === "kiro"
     || route.providerName === "google-antigravity"
     || route.providerName === "cursor"
     || route.providerName === "orcarouter-oauth"
-    // runTurn transport: the replay runs on the first-event preflight in run-turn-execution.
     || route.providerName === "devin"
     || route.providerName === "workbuddy-ai"
     || route.providerName === "dsh-account"
@@ -293,10 +301,14 @@ export async function prepareResponsesTransport(
   }>();
   const adapterBindings = new WeakMap<ProviderAdapter, DispatchBinding>();
   const rawRunTurns = new WeakMap<ProviderAdapter, NonNullable<ProviderAdapter["runTurn"]>>();
+  const placeOnAnthropicAccount = (): AnthropicAccountSelection => anthropicRouting!.takeAnthropicRotationTurn(
+    anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId),
+    { config, sessionKey: anthropicSessionKey, routeDecision: anthropicRouteDecision, model: route.modelId });
   const commitResolvedOAuthSelection = async (
     candidate: OAuthAccessSnapshot,
     proactive = false,
     anthropicReason?: AnthropicAccountSelectionReason,
+    preserveSessionAffinity = false,
   ): Promise<OAuthAccessSnapshot | null> => {
     const maxSelectionAttempts = 3;
     for (let attempt = 0; attempt < maxSelectionAttempts; attempt++) {
@@ -329,6 +341,10 @@ export async function prepareResponsesTransport(
         ? admitGenericSessionAccount(config, route.providerName, oauthSelection, candidate, route.modelId, genericAffinityMode)
         : await commitOAuthAccountSelection(route.providerName, candidate.accountId, {
         expectedSelection: oauthSelection,
+        // Another conversation's placement does not outdate this one. A replacement after a refusal has
+        // no reason: when it is outrun, choose again, so that one conversation's requests stay together.
+        allowAutomaticMoves: anthropicReason !== undefined && anthropicInstance !== undefined && anthropicRouting!.isAnthropicAccountPoolEnabled(config)
+          && anthropicRouting!.getEligibleAnthropicAccounts(Date.now(), route.modelId).includes(candidate.accountId),
         expectedCredentialGeneration: candidate.generation,
         requireUsableAccount: true,
       });
@@ -339,7 +355,7 @@ export async function prepareResponsesTransport(
         if (anthropicInstance) anthropicRouteDecision = currentAnthropicRouteDecision();
         if (anthropicInstance !== undefined && !anthropicRouting!.commitAnthropicSelectionRouting(
           candidate.accountId, oauthSelection, committed,
-          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId },
+          { config, sessionKey: anthropicSessionKey, reason: anthropicReason, expectedCredentialGeneration: candidate.generation, routeDecision: anthropicRouteDecision, model: route.modelId, rotationTurnTaken: anthropicReason !== undefined, preserveSessionAffinity },
         )) return null;
         oauthSelection = committed;
         servingOAuthSnapshot = candidate;
@@ -358,7 +374,7 @@ export async function prepareResponsesTransport(
       // A revision also changes on per-account policy edits. Re-evaluate the selector
       // after credential waits even without a model route, rather than reusing stale active.
       const revisedAnthropic = anthropicInstance !== undefined
-        ? anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId) : null;
+        ? placeOnAnthropicAccount() : null;
       const revisedAnthropicId = revisedAnthropic?.accountId;
       if (anthropicInstance !== undefined && !revisedAnthropicId) return null;
       if (revisedAnthropic) anthropicReason = revisedAnthropic.reason;
@@ -414,10 +430,11 @@ export async function prepareResponsesTransport(
   const copilotRequestedModel = route.modelId;
   /** Project only bounded Copilot refusal metadata; upstream bodies and session tokens never reach the client. */
   const copilotRefusalResponse = (error: unknown): Response | undefined => {
+    if (error instanceof ModelDeniedError) return modelDeniedResponse(projectModelDeniedLog(error, logCtx));
     if (error instanceof AdmissionModelDeniedError) return admissionModelDeniedResponse(projectAdmissionModelDeniedLog(error, logCtx));
     if (error instanceof PolicyCandidateUnavailableError) {
       if (options.comboAttempt || options.policyRequestScope?.eligibility) return policyCandidateRefusalResponse(error);
-      return mandatoryToolChoiceUnavailableResponse();
+      return refuseMandatoryToolChoice(logCtx, options, error instanceof MandatoryToolChoiceUnavailableError ? error.claudeModel : undefined);
     }
     if (!(error instanceof CopilotAutoHttpError) || ![401, 403, 429].includes(error.status)) return;
     const response = markProxyError(formatErrorResponse(error.status, error.status === 429 ? "rate_limit_error" : "authentication_error",
@@ -486,16 +503,14 @@ export async function prepareResponsesTransport(
       requestState.inboundSelector,
       { providerName: route.providerName, modelId: selected.modelId },
     );
+    assertModelNotDenied(config.deniedModels, clientFacingModelText(requestState.inboundSelector), { providerName: route.providerName, modelId: selected.modelId });
     const staticPolicy = captureRouteStaticPolicy(route.providerName, selected.modelId, selected.provider,
       route.staticPolicy.effectiveAlias, inboundWire);
     const autoAdapter = selected.auto ? selected.provider.adapter : undefined;
     const negotiatedWire = autoAdapter === undefined
       ? resolveWireProtocolOverride(route.providerName, selected.modelId, selected.provider, inboundWire, staticPolicy)
       : { ...selected.provider, adapter: autoAdapter };
-    if (negotiatedWire.adapter === "openai-chat"
-      && !chatCanPreserveMandatoryToolChoice(requestParsed._rawBody, negotiatedWire, selected.modelId, requestParsed.context.tools ?? [])) {
-      throw new MandatoryToolChoiceUnavailableError();
-    }
+    assertMandatoryToolChoice({ parsed: requestParsed, provider: negotiatedWire, modelId: selected.modelId, config, req, options, logCtx });
     // Credential admission may persist a refresh or newer manual selection. Publish request-local
     // routing and accepted attribution only after this candidate's wire and scope both pass.
     copilotSessionExpiresAt = selected.expiresAt ?? Infinity;
@@ -522,28 +537,7 @@ export async function prepareResponsesTransport(
       replayOAuthCredentialSnapshot = { accountId: servingOAuthSnapshot.accountId, generation: servingOAuthSnapshot.generation };
     }
   };
-  /**
-   * Apply a rotated account's FULL credential snapshot to the live route (#2568d).
-   *
-   * One helper for all three rotation sites on purpose. Each site used to inline the same four
-   * lines, and the divergence that produced was the bug: `apiKey` was swapped while the routing
-   * metadata paired with it stayed behind.
-   *
-   * Returns the admitted snapshot, which can differ when a newer manual selection wins the
-   * proposal race. Returns null when the snapshot cannot be used safely, and the caller must then
-   * abandon the rotation rather than send a half-applied identity:
-   *
-   * - Copilot pins its bearer to an account-scoped regional origin, so transport is re-resolved
-   *   with the new account's `apiBaseUrl` instead of inheriting the previous account's host. The
-   *   snapshot value is RESOLVED first: `rotatedProvider` is a clone of the FAILED account's
-   *   provider, so passing a bare `undefined` origin let the transport resolver fall through its
-   *   own `?? validateCopilotApiBaseUrl(provider.baseUrl)` step to the previous account's host —
-   *   pairing B's bearer with A's accepted origin. Login and refresh always persist a resolved
-   *   origin, so this fallback protects malformed or manually seeded credentials.
-   * - A Cloud Code Assist provider needs an account-matched project. Antigravity's refresh path
-   *   tolerates project discovery failing, so a stored account can legitimately have no project;
-   *   sending that account's bearer with the FAILED account's project is worse than not rotating.
-   */
+  /** Apply a rotated account's FULL credential snapshot to the live route. */
   const applyFailoverSnapshot = async (
     snapshot: OAuthAccessSnapshot,
     retryParsed: OcxParsedRequest = parsed,
@@ -552,6 +546,7 @@ export async function prepareResponsesTransport(
     requireAnthropicAdmission();
     if (snapshot.provider !== route.providerName) return null;
     if (route.provider.googleMode === "cloud-code-assist" && !snapshot.projectId) return null;
+    if (route.providerName === "github-copilot" && !snapshot.apiBaseUrl) return null;
     const signal = options.abortSignal ?? req.signal;
     let speculative = kiroLoadEnabled && options.accountLoad?.lease?.accountId !== snapshot.accountId
       ? await acquireAccountLease("kiro", snapshot.accountId, { maxConcurrentPerAccount: kiroCap, signal }) : null;
@@ -669,6 +664,7 @@ export async function prepareResponsesTransport(
     commitRoutedAttemptSend(estimate, recovery, identity);
     logCtx.providerAdapter = identity.adapter;
     logCtx.usageLogInputTokens = estimate;
+    attachInheritedConfigurationUpdateReasoning(logCtx, request);
     recordAdapterReasoning(logCtx, request);
     recordAdapterTier(logCtx, request);
   };
@@ -684,6 +680,7 @@ export async function prepareResponsesTransport(
       logCtx.providerAdapter = identity.adapter;
       logCtx.usageLogInputTokens = estimate;
       bindPassiveSubject(identity.adapter, identity.model);
+      attachInheritedConfigurationUpdateReasoning(logCtx, request);
       recordAdapterReasoning(logCtx, request);
       recordAdapterTier(logCtx, request);
       dispatched = true;
@@ -701,27 +698,37 @@ export async function prepareResponsesTransport(
   const trackGuardedOAuthAttemptUsage = (): void => {
     if (route.provider.authMode === "oauth") guardedOAuthAttemptOrdinal = logCtx.activeAttempt?.ordinal;
   };
-  // Attempt ordinals that dispatched a parsed leg with no usage: their parser-built credit total
-  // is incomplete however many other legs reported one (#8452). Keyed by ordinal, never by the
+  // Attempt ordinals that dispatched a parsed leg with no usage: their parser-built charges
+  // are incomplete however many other legs reported one (#8452). Keyed by ordinal, never by the
   // attempt object: a rotation reuses the live object for the next attempt.
-  const attemptsMissingCredit = new Set<number>();
-  const markMissingCredit = (attempt: typeof logCtx.activeAttempt): void => {
-    if (attempt?.usage && attemptsMissingCredit.has(attempt.ordinal)) attempt.usage = withMissingCreditReading(attempt.usage);
+  const attemptsMissingUsage = new Set<number>();
+  const markMissingUsage = (attempt: typeof logCtx.activeAttempt): void => {
+    if (attempt?.usage && attemptsMissingUsage.has(attempt.ordinal)) attempt.usage = withIncompleteCharges(attempt.usage);
   };
-  const bindKeyUsageFromBridge = (usage: OcxUsage | undefined): void => {
+  const noteAttemptMissingCharge = (): void => {
+    if (logCtx.activeAttempt) noteMissingAttemptCharge(logCtx.activeAttempt);
+    if (logCtx.usage?.providerCost !== undefined) logCtx.usage = withoutProviderCost(logCtx.usage);
+  };
+  const bindKeyUsageFromBridge = (usage: OcxUsage | undefined, sidecarUsage = false): void => {
     logCtx.usageFromBridge = true;
     if (logCtx.activeAttempt && sealedCredentialRefusals.has(logCtx.activeAttempt)) return;
     if (usesApiKeyAccount(route.provider)) {
       if (!logCtx.activeAttempt?.usage && usage) recordKeyAttemptUsage(logCtx, usage);
-      markMissingCredit(logCtx.activeAttempt);
-      logCtx.usage = logCtx.activeAttempt?.usage;
+      markMissingUsage(logCtx.activeAttempt);
+      const parsedUsage = logCtx.activeAttempt?.usage;
+      // The sidecar sees adapter-owned header retries that never reach the parser.
+      const metered = sidecarUsage && usage && usage.providerCost === undefined
+        ? withoutProviderCost(parsedUsage)
+        : parsedUsage;
+      logCtx.usage = completeParsedAttemptCharge(logCtx.activeAttempt, metered);
+      if (logCtx.activeAttempt) logCtx.activeAttempt.usage = logCtx.usage;
     } else if (guardedOAuthAttemptOrdinal !== undefined && logCtx.activeAttempt?.ordinal !== guardedOAuthAttemptOrdinal) {
       // The bridge can sum across accounts. The parser already bound each response before rotation.
-      markMissingCredit(logCtx.activeAttempt);
-      logCtx.usage = logCtx.activeAttempt?.usage;
+      markMissingUsage(logCtx.activeAttempt);
+      logCtx.usage = completeParsedAttemptCharge(logCtx.activeAttempt, logCtx.activeAttempt?.usage);
     } else if (usage) {
-      logCtx.usage = usage;
-      if (logCtx.activeAttempt) logCtx.activeAttempt.usage = usage;
+      logCtx.usage = completeParsedAttemptCharge(logCtx.activeAttempt, usage);
+      if (logCtx.activeAttempt) logCtx.activeAttempt.usage = logCtx.usage;
     }
     options.onBridgeUsageBound?.();
   };
@@ -737,7 +744,10 @@ export async function prepareResponsesTransport(
     }
     const selected = captureOAuthAccountSelection(route.providerName);
     const row = getAccountCredentialWithStatus(route.providerName, binding.snapshot.accountId);
-    return selected?.accountId === binding.selection.accountId && selected?.revision === binding.selection.revision
+    // Another conversation may move the automatic active pointer without revoking this account.
+    return (selected?.accountId === binding.selection.accountId && selected?.revision === binding.selection.revision
+      || anthropicInstance !== undefined && !!selected && anthropicRouting!.isAnthropicAccountPoolEnabled(config)
+        && sameAutomaticSelectionLine(route.providerName, binding.selection, selected))
       && !!row && !row.paused && !row.needsReauth && row.credential.expires > Date.now()
       && (anthropicInstance === undefined || !anthropicRouting!.getAnthropicAccountHealthSnapshot(binding.snapshot.accountId) && !anthropicRatePolicy!.anthropicRatePauseUntil(binding.snapshot.accountId) && !anthropicQuota!.anthropicFamilyRejected(binding.snapshot.accountId, route.modelId))
       && (!genericAffinityMode
@@ -748,6 +758,8 @@ export async function prepareResponsesTransport(
   const resolveSelectionAdapter = (provider: OcxProviderConfig, retention = config.cacheRetention): ProviderAdapter => {
     if (copilotAutoAdapter) provider = { ...provider, adapter: copilotAutoAdapter };
     const resolved = resolveAdapter(provider, retention, route.providerName);
+    bindCodexDaybreakWire(resolved, provider, route.modelId, admissionState.authCtx, requestState.substituteMainCredential,
+      !isCodexDaybreakAlias(route.modelId) && requestsNativeDaybreak(provider, parsed._rawBody));
     // Capture this physical adapter's destination. A retry/rebind gets a fresh decision, and
     // each build projects a copy so unselected fallbacks retain the original tool catalog.
     const discovery = options.anthropicToolLoadingSource;
@@ -800,6 +812,18 @@ export async function prepareResponsesTransport(
         return request;
       });
     };
+    // The model an adapter parser reads from the upstream body (Anthropic `message.model`) reaches the
+    // log through the same validation as a Responses body: known ids only, never the client's echo.
+    // Registered before the forward-mode return so a caller-forwarded credential is observed too.
+    const bindServedModel = (response: object): void => { observeResponseServedModel(response, model => recordObservedServedModel(logCtx, model)); };
+    if (resolved.parseStream) {
+      const parseStreamServed = resolved.parseStream.bind(resolved);
+      resolved.parseStream = (...args) => { bindServedModel(args[0]); return parseStreamServed(...args); };
+    }
+    if (resolved.parseResponse) {
+      const parseResponseServed = resolved.parseResponse.bind(resolved);
+      resolved.parseResponse = (...args) => { bindServedModel(args[0]); return parseResponseServed(...args); };
+    }
     if (route.provider.authMode === "forward") return resolved;
     const binding: DispatchBinding | undefined = route.provider.authMode === "oauth"
       ? oauthSelection && servingOAuthSnapshot
@@ -811,11 +835,20 @@ export async function prepareResponsesTransport(
     // Each adapter parser is called once per physical response; bridge totals are client-only.
     const observedResponses = new WeakSet<object>();
     const parserOwnsUsage = (): boolean => usesApiKeyAccount(provider) || guardedOAuthAttemptOrdinal !== undefined;
+    const countedReadings = new WeakSet<object>();
     const observeUsage = (event: AdapterEvent, response: object): void => {
-      if (parserOwnsUsage() && "usage" in event && event.usage && !observedResponses.has(response)) {
+      if (!("usage" in event) || !event.usage) return;
+      const attempt = logCtx.activeAttempt;
+      // Charge completeness compares readings with sends for every auth mode. Only a
+      // parser-owned attempt accumulates its token usage here.
+      if (!countedReadings.has(response)) {
+        countedReadings.add(response);
+        if (attempt && !sealedCredentialRefusals.has(attempt)) noteParsedAttemptUsage(attempt);
+      }
+      if (parserOwnsUsage() && !observedResponses.has(response)) {
         observedResponses.add(response);
         recordKeyAttemptUsage(logCtx, event.usage);
-        markMissingCredit(logCtx.activeAttempt);
+        markMissingUsage(attempt);
       }
     };
     // One parse is one physical response. Its usage settles the send that produced it (#8902),
@@ -835,11 +868,10 @@ export async function prepareResponsesTransport(
       const end = (): void => {
         releaseReadings();
         if (reported || ordinal === undefined || !parserOwnsUsage()) return;
-        attemptsMissingCredit.add(ordinal);
-        // A rotation during this parse sealed the issuing attempt into its own row; a row with no
-        // usage already leaves the request-wide credit sum incomplete.
+        attemptsMissingUsage.add(ordinal);
+        // A rotation seals the issuing attempt. The replacement keeps its own reading.
         const live = logCtx.activeAttempt;
-        markMissingCredit(live?.ordinal === ordinal ? live
+        markMissingUsage(live?.ordinal === ordinal ? live
           : logCtx.attempts?.find(attempt => attempt !== live && attempt.ordinal === ordinal));
       };
       return {
@@ -959,6 +991,7 @@ export async function prepareResponsesTransport(
     }
     return resolved;
   };
+  const triedKeyPoolKeys = new Set<string>();
   /** Rebuild a stale queued selection while retaining the caller's dispatch lease and renewing Auto metadata. */
   const refreshDispatchAdapter = async (requestParsed: OcxParsedRequest): Promise<ProviderAdapter> => {
     requireAnthropicAdmission();
@@ -987,8 +1020,11 @@ export async function prepareResponsesTransport(
       }
     } else {
       if (!providerAffinityGenerationIsCurrent(config, route.providerName, route.provider)) throw new Error("Provider affinity selection is no longer available");
-      let current = resolveCurrentProviderApiKeyTransport(config, route.providerName, route.provider);
-      if (!current && (route.provider._apiKeyAttempt?.distributed || (route.provider.requestPacing?.enabled
+      const local = route.provider._apiKeyAttempt?.requestLocal;
+      let current = local
+        ? reselectQueuedMistralKey(config, route.providerName, route.provider, triedKeyPoolKeys, requestParsed.options.promptCacheKey)
+        : resolveCurrentProviderApiKeyTransport(config, route.providerName, route.provider);
+      if (!local && !current && (route.provider._apiKeyAttempt?.distributed || (route.provider.requestPacing?.enabled
         && (route.provider.requestPacing.keys || route.provider.requestPacing.keySelection === "round-robin")))) {
         const fresh = resolveCurrentProviderApiKeyTransport(config, route.providerName, { ...route.provider, _apiKeyAttempt: undefined });
         if (fresh) current = selectProactiveApiKeyTransport(config, route.providerName, fresh) ?? fresh;
@@ -1018,8 +1054,6 @@ export async function prepareResponsesTransport(
       : !isProviderApiKeyPaused(config.providers[route.providerName]) && !!config.providers[route.providerName]?.apiKey;
     if (!available) return false;
     await refreshDispatchAdapter(requestParsed);
-    // Bind before the recovery caller rebuilds. A terminal retry can be a clone;
-    // the outer request also owns continuation persistence and replay publication.
     for (const replayParsed of new Set([parsed, requestParsed])) {
       bindRouteReasoningReplayScope({
         parsed: replayParsed, providerName: route.providerName, provider: route.provider,
@@ -1109,8 +1143,6 @@ export async function prepareResponsesTransport(
         releaseProviderRequestSlot(attemptSlot);
       }
       if (!refused) return;
-      // The adapter may map the guard's exception to an error event. Neither that
-      // event nor a refused send may escape before retrying the newly selected account.
       if (attempt < 2) selectedAdapter = await refreshRunTurnAdapter(requestParsed);
     }
     throw new Error("Account selection changed repeatedly before turn dispatch");
@@ -1224,7 +1256,6 @@ export async function prepareResponsesTransport(
               input,
               { ...physicalInit, redirect: "manual",
                 ...physicalSendObserverInit(observeAutoPause, target, (!explicitAttemptCommit && deferAttemptNote) || pinned ? () => {
-                  // An explicit caller commit has already published this attempt at dispatch.
                   if (!explicitAttemptCommit) commitKeyAttemptSend();
                   // A pinned receipt keeps its estimate until this send reports usage.
                   if (pinned) recordCurrentPhysicalSendUsage(null);
@@ -1309,7 +1340,6 @@ export async function prepareResponsesTransport(
         }
         let rebuilt: AdapterRequest;
         if (rebuildHostedAdvisor) {
-          // The guard fired before the receipt. Keep this send's lease and exact serializer inputs.
           rebuilt = await rebuildHostedAdvisor();
           advisorRebuilt = true;
         } else {
@@ -1395,7 +1425,7 @@ export async function prepareResponsesTransport(
         const routeResult = resolveAnthropicModelRouteForInstance(anthropicInstance, config, route.modelId);
         if (routeResult.error) return markProxyError(formatErrorResponse(400, "invalid_request_error", "Invalid Anthropic model routes"));
         anthropicRouteDecision = routeResult.decision;
-        const selection = anthropicRouting!.resolveAnthropicAccountForSession(anthropicSessionKey, config, Date.now(), anthropicRouteDecision, route.modelId);
+        const selection = placeOnAnthropicAccount();
         if (!selection.accountId) {
           if (selection.reason === "paused") return markProxyError(formatErrorResponse(403, "permission_error", "Anthropic OAuth accounts are paused. Resume an account in account settings and retry."));
           // Route names may resemble account IDs; log only the matched rule position.
@@ -1415,10 +1445,6 @@ export async function prepareResponsesTransport(
         route.provider = { ...route.provider, apiKey: admitted.accessToken };
         logCtx.provider = formatAnthropicProviderForLog(anthropicInstance!, admitted.accountId, config);
       } else {
-        // Prefer the account with known headroom BEFORE the first attempt. Rotation alone
-        // only reacts to a 429, so a turn could open on an account a previous probe already
-        // measured as spent. A null answer means "use the active account", so every provider
-        // without quota evidence keeps the resolution it has today.
         const refusalAwareId = route.providerName === "kiro" && oauthSelection?.accountId
           ? refusalAwareInitialKiroAccount(config, oauthSelection.accountId, Date.now(), route.modelId) : null;
         const affinityAccountId = genericSessionAccount(config, route.providerName, genericSessionKey, route.modelId);
@@ -1511,8 +1537,6 @@ export async function prepareResponsesTransport(
           });
           if (!lease) return transportSignal.aborted
             ? clientCancelledResponse() : capacityResponse();
-          // The lease may be granted between the holder's cleanup and this install;
-          // re-check cancellation before the holder can no longer reach it.
           if (options.accountLoad?.cancelled || transportSignal.aborted) {
             lease.release();
             return clientCancelledResponse();
@@ -1581,9 +1605,9 @@ export async function prepareResponsesTransport(
           `${redactSecretString(err.message)}. Remove or reconfigure provider '${safeProviderName}' in the OpenCodex configuration.`,
         ), "config");
       }
-      if (err instanceof OAuthTokenRefreshBusyError) {
+      if (isRetryableOAuthRefreshRefusal(err, route.providerName)) {
         return options.abortSignal?.aborted || req.signal.aborted ? clientCancelledResponse()
-          : markProxyError(formatErrorResponse(503, "server_error", err.message, { retryAfter: "1" }));
+          : markProxyError(formatErrorResponse(503, "server_error", publicOAuthAuthenticationErrorMessage(err), { retryAfter: "1" }));
       }
       if (err instanceof OAuthAccountPausedError) {
         return markProxyError(formatErrorResponse(403, "permission_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
@@ -1591,19 +1615,9 @@ export async function prepareResponsesTransport(
       return markProxyError(formatErrorResponse(401, "authentication_error", publicOAuthAuthenticationErrorMessage(err)), publicOAuthErrorPresentation(err));
     }
   }
-  // Key-auth twin of the OAuth preference above: pick a warm key BEFORE the first attempt when
-  // the committed one is already cooling, instead of spending the request earning a 429 the
-  // runtime could already predict. The picker refuses to override a healthy committed key and
-  // returns null without a configured strategy, so an ordinary install evaluates one predicate.
-  //
-  // It RETURNS a rebuilt route rather than mutating one, and the assignment has to land here --
-  // ahead of the transport pin below, the adapterProvider copy that follows it, and the request
-  // the HTTP path bakes later. The image bridge and web search read route.provider directly and
-  // have no stale-selection re-read to save them, so ordering is the whole correctness argument.
-  //
-  // The Transport variant, not the bare picker: the picker answers with the PERSISTED row, and
-  // a built-in provider stored in its valid minimal form would lose the adapter id, base URL
-  // and static headers registry backfill supplies, throwing `Unknown adapter: undefined`.
+  // Key-auth twin of the OAuth preference above: pick a warm key BEFORE the first attempt when the
+  // committed one is already cooling, instead of spending the request earning a 429 the runtime
+  // could already predict.
   const affinityLane = affinityLaneFromRequest(req, logCtx, config, options.admission, options.replayPrincipal);
   if (affinityLane) logCtx.affinityLane = affinityLane;
   let proactiveKeyProvider: OcxProviderConfig | null;
@@ -1640,6 +1654,8 @@ export async function prepareResponsesTransport(
     if ((options.abortSignal ?? req.signal).aborted) return clientCancelledResponse();
     const refusal = copilotRefusalResponse(error);
     if (refusal) return refusal;
+    if (isRetryableOAuthRefreshRefusal(error, route.providerName))
+      return markProxyError(formatErrorResponse(503, "server_error", publicOAuthAuthenticationErrorMessage(error), { retryAfter: "1" }));
     return markProxyError(formatErrorResponse(502, "provider_error", "GitHub Copilot Auto negotiation failed; retry or check your Copilot account permissions."));
   }
   let adapterProvider = resolveWireProtocolOverride(route.providerName, route.modelId, route.provider, inboundWire, route.staticPolicy);
@@ -1693,10 +1709,6 @@ export async function prepareResponsesTransport(
   if (adapter.runTurn) {
     recordAdapterTierMetadata(logCtx, adapter.tierLogForRunTurn?.(parsed));
   }
-  // Optional route-identity linkage for attempt correlation (CL-09 consumes it). The slot
-  // resolves to null unless an opt-in subsystem registered a linker, so an install without
-  // routing profiles does no work here and loads no additional module. The non-throwing
-  // guarantee lives in the slot helper.
   if (logCtx.activeAttempt && !logCtx.activeAttempt.labRouteSubjectId) {
     const passiveSubjectId = resolvePassiveRouteSubjectId(
       config,
@@ -1738,6 +1750,7 @@ export async function prepareResponsesTransport(
   ]).size : 0;
   const anthropicFundedAccounts = Math.min(anthropicRosterSize, GENERIC_OAUTH_MAX_ACCOUNTS_PER_REQUEST);
   const anthropicFailoverLimit = Math.max(ANTHROPIC_POOL_MAX_FAILOVERS_PER_REQUEST, anthropicFundedAccounts - 1);
+  const anthropicProvenWindowFailoverLimit = computeAnthropicProvenWindowFailoverLimit(anthropicRosterSize, anthropicFailoverLimit);
   if (fundingAccountId || anthropicPoolAccountId) {
     expandInferenceOAuthSendBudget(options.sendBudget, Math.max(fundedAccounts, anthropicFundedAccounts));
   } else if (isPassthrough && !options.comboAttempt && isCanonicalOpenAiForwardProvider(route.provider)) {
@@ -1745,8 +1758,11 @@ export async function prepareResponsesTransport(
     if (policy) fundChatGptRetryAttempts(options.sendBudget, policy.attempts);
   }
 
+  const triedAnthropicAccountIds = new Set<string>();
   return {
-    genericFailoverLimit, anthropicFailoverLimit,
+    genericFailoverLimit, anthropicFailoverLimit, anthropicProvenWindowFailoverLimit,
+    get triedKeyPoolKeys() { return triedKeyPoolKeys; },
+    get triedAnthropicAccountIds() { return triedAnthropicAccountIds; },
     isOAuth401ReplayProvider,
     get sentOAuthSnapshot(): OAuthAccessSnapshot | undefined {
       return sentOAuthSnapshot;
@@ -1870,6 +1886,7 @@ export async function prepareResponsesTransport(
     commitKeyAttemptSend,
     recoverAutoPausedSelection,
     bindKeyUsageFromBridge,
+    noteAttemptMissingCharge,
     trackGuardedOAuthAttemptUsage,
     anthropicSessionKey,
     isPassthrough,

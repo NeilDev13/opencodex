@@ -1,16 +1,3 @@
-/**
- * Claude Code custom-agent definition injection (devlog 260712 070).
- *
- * The Agent tool's `model` argument is a hard 4-alias enum (2.1.207 binary), but an
- * agent DEFINITION's frontmatter `model:` is a free string ("Model alias this agent
- * uses. If omitted, inherits the parent's model"). So we sync the featured
- * subagent roster (config.subagentModels, <=5) plus the main model (when not
- * already covered) into ~/.claude/agents/ocx-*.md — one dispatchable
- * `subagent_type` per routed model, loaded at the next session start.
- *
- * Ownership contract: this module only creates/overwrites/deletes files matching
- * `ocx-*.md` inside the agents dir. User-authored agents are never touched.
- */
 import { lstatSync, mkdirSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { OcxConfig } from "../types";
@@ -20,9 +7,12 @@ import { accountsAt200k, entryParts, SAFE_AGENT_MODEL_ID, withSubagentContextMar
 import { stripOneMillionMarker } from "./context-windows";
 import { claudeConfigDir } from "./gateway-cache";
 import { DEFAULT_SUBAGENT_MODELS } from "../config";
+import { MAX_SUBAGENT_MODELS } from "../config/subagent-models";
 import { effectiveBlockedSkillNames, resolveInboundModel } from "./inbound";
 import { AnthropicRequestError } from "./inbound-records";
 import { siblingOfLivePort } from "../codex/sibling-start";
+import { PERSISTENT_REASONING_EFFORT } from "../reasoning-effort";
+import { clientWriteRefusal } from "../features/kill-switches";
 
 export interface ClaudeAgentDef {
   file: string;
@@ -43,12 +33,6 @@ function sanitizeName(value: string): string {
   return cleaned.length > 0 ? cleaned : "model";
 }
 
-/**
- * The user's default model as saved by the /model picker (settings.json `model`).
- * `model: "inherit"` in agent frontmatter is DISPROVEN on 2.1.207 (live: a
- * no-model ocx-self dispatch fell back to claude-fable-5 — devlog 072), so the
- * self-clone pins this value instead, refreshed at every launch-time sync.
- */
 function pickerDefaultModel(configDir: string): string | null {
   try {
     const parsed = JSON.parse(readFileSync(join(configDir, "settings.json"), "utf8")) as Record<string, unknown>;
@@ -62,17 +46,7 @@ export function buildClaudeAgentDefs(
   config: OcxConfig,
   windows: Record<string, number>,
   configDir = claudeConfigDir(),
-  /**
-   * The roster to generate defs from, overriding local `config.subagentModels` (#4236).
-   *
-   * A connected client's local roster is whatever it had before it joined the hub — on a fresh
-   * client, the five native defaults — while the hub's featured roster is the list that
-   * actually routes. Passing it in keeps this function pure and keeps the override visible at
-   * the call site instead of hidden behind a config read.
-   *
-   * Undefined preserves today's behaviour exactly, including "unset means the defaults, an
-   * explicit `[]` means none".
-   */
+  /** The roster to generate defs from, overriding local `config.subagentModels`. */
   rosterOverride?: readonly string[],
 ): ClaudeAgentDef[] {
   const blockedSkills = effectiveBlockedSkillNames(config.claudeCode);
@@ -99,9 +73,11 @@ export function buildClaudeAgentDefs(
     // main-session auto-context predicate (a 372K route marked [1m] would be
     // accounted at 1M with no compaction safety net in the subagent).
     const model = withSubagentContextMarker(alias, windows, accountsAt200k(config));
-    const bare = alias.toLowerCase();
-    if (coveredModels.has(bare)) return;
-    coveredModels.add(bare);
+    // Keyed by name and route: a repeated entry is one agent, but two spellings of one combo
+    // (`combo/old` and its alias) keep the distinct agents users already reference.
+    const covered = `${name}\n${alias.toLowerCase()}`;
+    if (coveredModels.has(covered)) return;
+    coveredModels.add(covered);
     let unique = name;
     for (let i = 2; usedNames.has(unique); i++) unique = `${name}-${i}`;
     usedNames.add(unique);
@@ -116,19 +92,15 @@ export function buildClaudeAgentDefs(
   };
 
   // Default roster applies only when the field is UNSET — an explicit [] is
-  // respected (audit 071 #6: an upgraded config must not lose the default five).
+  // respected (audit 071 #6: an upgraded config must not lose the defaults).
   const roster = rosterOverride
     ?? (config.subagentModels === undefined ? DEFAULT_SUBAGENT_MODELS : config.subagentModels);
-  for (const entry of roster.slice(0, 5)) {
+  for (const entry of roster.slice(0, MAX_SUBAGENT_MODELS)) {
     if (typeof entry !== "string" || !SAFE_AGENT_MODEL_ID.test(entry.trim())) continue;
     const { alias, id, provider } = entryParts(entry.trim(), config);
     push(sanitizeName(id), alias, `Delegate work to ${id} (${provider}) via opencodex routing. General-purpose worker/explorer on that model. ${NO_MODEL_ARG}`);
   }
 
-  // Self-clone slot: pin the picker-saved default (settings.json), falling back to
-  // config.claudeCode.model. `inherit` is NOT honored by 2.1.207 (live-disproven,
-  // devlog 072); a session started with a divergent --model stays divergent until
-  // the next launch sync — documented limit. No resolvable default -> no self def.
   const selfModel = pickerDefaultModel(configDir) ?? (config.claudeCode?.model?.trim() || null);
   if (selfModel) {
     const marked = withSubagentContextMarker(selfModel, windows, accountsAt200k(config));
@@ -163,14 +135,10 @@ function renderAgentDef(def: ClaudeAgentDef): string {
     `name: ${JSON.stringify(def.name)}`,
     `description: ${JSON.stringify(def.description)}`,
     `model: ${JSON.stringify(def.model)}`,
-    ...(def.effort ? [`effort: ${JSON.stringify(def.effort)}`] : []),
+    ...(def.effort && def.effort !== PERSISTENT_REASONING_EFFORT ? [`effort: ${JSON.stringify(def.effort)}`] : []),
     "---",
     "",
     `<!-- ${GENERATED_MARKER} -->`,
-    // Proxy routing directive (devlog 072): 2.1.207 does not honor custom gateway
-    // ids in agent frontmatter (falls back to sonnet — live-proven), but the agent
-    // BODY rides the subagent's system prompt verbatim. The proxy detects this
-    // directive and overrides the request model before routing/passthrough.
     `<!-- ocx-route: ${def.model} -->`,
     ...(def.effort ? [`<!-- ocx-effort: ${def.effort} -->`] : []),
     "",
@@ -267,15 +235,8 @@ export function injectClaudeAgentDefs(
     // construction: there is nothing to build.
     return syncClaudeAgentDefs([], configDir);
   }
+  if (clientWriteRefusal() !== null) return null;
   return syncClaudeAgentDefs(buildClaudeAgentDefs(config, windows, configDir, rosterOverride), configDir);
 }
-/**
- * Dispatcher directive appended to every ocx-* description. The ocx-route body
- * directive makes the Agent tool's `model` argument INERT (the proxy overrides
- * the request model before routing — live-proven), so instead of asking the
- * dispatcher to omit it (which caused schema-anxiety loops), we hand it a fixed
- * placeholder: any value works; "haiku" is canonical because a haiku-labeled call
- * is visibly a placeholder in the Claude Code UI, while "sonnet" was
- * indistinguishable from a genuine Sonnet call (issue #252).
- */
+/** Dispatcher directive appended to every ocx-* description. */
 const NO_MODEL_ARG = "NOTE: this agent's real model is pinned by the opencodex proxy — the `model` argument is ignored. Pass model: \"haiku\" as a placeholder (or omit it); routing is unaffected either way.";

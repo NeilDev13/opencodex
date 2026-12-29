@@ -20,10 +20,14 @@ import { claudeInterceptCaCertPath } from "../../src/claude/intercept/local-ca";
 import { claudeInterceptProxyTokenPath, readClaudeInterceptProxyToken } from "../../src/claude/intercept/proxy-auth";
 import { claudeInterceptProxyUrl } from "../../src/claude/intercept/settings";
 import { handleManagementAPI } from "../../src/server/management-api";
+import * as desktopWriters from "../../src/server/management/claude-desktop-config-writers";
 import { setIntegrationEnabled } from "../../src/codex/desired-state";
 import { firstPartyDesired } from "../../src/claude/first-party-settings";
+import { materializeLocalRouteIntent } from "../../src/client/route-intent-apply";
+import { ROUTE_CLIENT_IDS, type HomeRouteIntentDocument } from "../../src/link/route-intent";
 import type { OcxConfig } from "../../src/types";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { releaseWriterLockSync, tryHoldWriterLockSync } from "../../src/integrations/writer-lock";
 import { flushConfigDirHardeningAndReaps } from "../../src/config/paths";
 import { setLocalCaWindowsAclRunnerForTests } from "../../src/claude/intercept/local-ca-windows";
 import { resolveCurrentWindowsPrincipal } from "../../src/lib/windows-user-principal";
@@ -103,9 +107,7 @@ test("mode resolution: explicit wins, owned disk state keeps what runs, otherwis
   expect(resolveClaudeDesktopMode(config())).toBe("gateway");
   expect(resolveClaudeDesktopMode(config({ claudeCode: { desktopMode: "first-party" } }))).toBe("first-party");
   expect(resolveClaudeDesktopMode(config({ claudeCode: { desktopMode: "gateway" } }))).toBe("gateway");
-  // An install that predates the field keeps the first-party env opencodex wrote for it...
   expect(resolveClaudeDesktopMode(config(), { ownedFirstPartySettings: true })).toBe("first-party");
-  // ...unless Desktop has our gateway row selected, which is what the app actually runs.
   expect(resolveClaudeDesktopMode(config(), { ownedGatewaySelected: true, ownedFirstPartySettings: true })).toBe("gateway");
   expect(resolveClaudeDesktopMode(config({ claudeCode: { desktopMode: "gateway" } }), { ownedFirstPartySettings: true })).toBe("gateway");
   expect(resolveClaudeDesktopMode(config({
@@ -123,7 +125,6 @@ test("implied apply mode is gateway and never rewrites an explicit or observed f
   expect(resolveClaudeDesktopApplyMode(config())).toBe("gateway");
   expect(resolveClaudeDesktopApplyMode(config({ runtimeRole: "client" }))).toBe("gateway");
   expect(resolveClaudeDesktopApplyMode(config({ claudeCode: { intercept: { enabled: false } } }))).toBe("gateway");
-  // An explicit choice is never silently rewritten.
   expect(resolveClaudeDesktopApplyMode(config({ runtimeRole: "client", claudeCode: { desktopMode: "first-party" } }))).toBe("first-party");
   expect(resolveClaudeDesktopApplyMode(config({ claudeCode: { intercept: { enabled: false } } }), { ownedFirstPartySettings: true })).toBe("first-party");
 });
@@ -167,7 +168,6 @@ test("first-party apply writes only the proxy env, creates the CA, and removes c
     NO_PROXY: "127.0.0.1,localhost,::1,0.0.0.0",
   });
   expect(inspectDesktopFirstParty(config()).applied).toBe(true);
-  // Desktop's own library is untouched: first-party never installs a gateway profile.
   expect(existsSync(library)).toBe(false);
 
   // A port change makes the env stale; re-apply refreshes it.
@@ -179,6 +179,60 @@ test("first-party apply writes only the proxy env, creates the CA, and removes c
   const removed = removeDesktopFirstParty(config());
   expect(removed).toMatchObject({ ok: true, changed: true });
   expect(settings()).toEqual({ theme: "dark", env: { FOO: "bar" } });
+});
+
+test("an unavailable default intercept port leaves first-party settings and secrets untouched", () => {
+  const high = config({ port: 65475 });
+  expect(applyDesktopFirstParty(high)).toMatchObject({ ok: false, reason: "intercept_disabled" });
+  expect(existsSync(claudeInterceptProxyTokenPath(root))).toBe(false);
+  expect(existsSync(claudeInterceptCaCertPath(root))).toBe(false);
+  expect(existsSync(join(claudeDir, "settings.json"))).toBe(false);
+  expect(inspectDesktopFirstParty(high)).toMatchObject({ proxyPort: null, applied: false, settings: { kind: "absent" } });
+
+  expect(applyDesktopFirstParty(config()).ok).toBe(true);
+  const before = settings();
+  expect(inspectDesktopFirstParty(high)).toMatchObject({ proxyPort: null, applied: false, stale: true });
+  expect(applyDesktopFirstParty(high).ok).toBe(false);
+  expect(settings()).toEqual(before);
+  expect(removeDesktopFirstParty(high)).toMatchObject({ ok: true, changed: true });
+});
+
+test("a high public port keeps gateway status readable and blocks first-party apply before startup", async () => {
+  const high = config({ port: 65475, claudeCode: { desktopMode: "gateway" } });
+  writeFileSync(join(root, "config.json"), JSON.stringify(high));
+  const status = await dispatch("/api/claude-desktop/status", {}, high);
+  expectStatus(status, 200);
+  expect(status.body).toMatchObject({ mode: "gateway", firstParty: {
+    proxyPort: 0, applied: false, interceptEnabled: false, interceptRunning: false, interceptReason: "disabled",
+  } });
+  let starts = 0;
+  const apply = await dispatch("/api/claude-code", {
+    method: "PUT", body: JSON.stringify({ cliFirstParty: true }),
+  }, high, { ensureClaudeIntercept: async () => { starts++; return { ok: false, reason: "failed" }; } });
+  expectStatus(apply, 409);
+  expect(apply.body.code).toBe("disabled");
+  expect(starts).toBe(0);
+  expect(existsSync(join(claudeDir, "settings.json"))).toBe(false);
+});
+
+test("removing a port override does not report an active intercept as stopped", async () => {
+  const high = config({ port: 65475, claudeCode: { cliFirstParty: true, intercept: { port: 17421 } } });
+  expect(applyDesktopFirstParty(high).ok).toBe(true);
+  delete high.claudeCode!.intercept!.port;
+  writeFileSync(join(root, "config.json"), JSON.stringify(high));
+  const read = (path = "/api/claude-code", port = 17421) => dispatch(path, {}, high, {
+    getClaudeInterceptState: () => ({ proxyPort: port, caCertPath: claudeInterceptCaCertPath(root), pickerProxyPort: null }),
+  });
+  expect((await read()).body).toMatchObject({ interceptRunning: true, interceptEligible: true, sharedProxy: "live" });
+  expect((await read(undefined, 17422)).body.sharedProxy).toBe("broken");
+  const desktop = await read("/api/claude-desktop/status");
+  expect(desktop.body.firstParty).toMatchObject({ proxyPort: 17421, interceptRunning: true, applied: true });
+  const { connections } = (await read("/api/connections")).body;
+  expect(connections).toContainEqual(expect.objectContaining({ client: "claude-code", observed: "proxy", driftReasons: [] }));
+  // A bound port is evidence for status only. It never authorizes a fresh apply.
+  expect(applyDesktopFirstParty(high).ok).toBe(false);
+  high.claudeCode!.enabled = false;
+  expect((await read()).body).toMatchObject({ interceptRunning: false, interceptEligible: false, sharedProxy: "disabled" });
 });
 
 test("first-party apply refuses foreign proxy env and disabled intercept", () => {
@@ -252,7 +306,6 @@ test("POST /api/claude-desktop/apply defaults to gateway; first-party is explici
   expect(savedBack.claudeCode?.desktopProfile?.appliedFingerprint).toBeUndefined();
   expect(savedBack.claudeCode?.desktopProfile?.appliedAt).toBeUndefined();
   expect(savedBack.claudeCode?.desktopProfile?.assignments).toBeDefined();
-  // With the gateway default, only the owned first-party env on disk keeps it first-party.
   expect(resolveClaudeDesktopMode({ claudeCode: { ...savedBack.claudeCode, desktopMode: undefined } })).toBe("gateway");
   expect(resolveClaudeDesktopMode({ claudeCode: { ...savedBack.claudeCode, desktopMode: undefined } }, { ownedFirstPartySettings: true })).toBe("first-party");
 });
@@ -355,6 +408,38 @@ test("native toggle: enabling into gateway saves the gateway mode marker like th
   expect(resolveClaudeDesktopMode(saved)).toBe("gateway");
 });
 
+test("native toggle: gateway apply reports a warning when its profile state cannot be saved", async () => {
+  const path = join(root, "config.json");
+  const enabled = await dispatch("/api/native-integrations/claude-desktop", { method: "PUT", body: JSON.stringify({ enabled: true }) }, config(), {
+    writeDesktop3pConfig: () => {
+      rmSync(path);
+      return { written: true, path: join(library, "applied.json"), fingerprint: "gateway-fingerprint" };
+    },
+  });
+  expectStatus(enabled, 200);
+  expect(enabled.body).toMatchObject({ ok: true, changed: true, reason: "gateway_state_unsaved" });
+  expect(enabled.body.message).toContain("gateway mode/profile state was not saved");
+});
+
+test("native toggle: first-party apply reports a warning when its mode marker cannot be saved", async () => {
+  const gateway = await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode: "gateway" }) });
+  expectStatus(gateway, 200);
+  const path = join(root, "config.json");
+  const saved = JSON.parse(readFileSync(path, "utf8")) as OcxConfig;
+  const chosen: OcxConfig = { ...saved, claudeCode: { ...saved.claudeCode, desktopMode: "first-party" } };
+  writeFileSync(path, JSON.stringify(chosen));
+  const enabled = await dispatch("/api/native-integrations/claude-desktop", { method: "PUT", body: JSON.stringify({ enabled: true }) }, chosen, {
+    removeDesktop3pStandardPivot: opts => {
+      const result = removeDesktop3pStandardPivot(opts);
+      rmSync(path);
+      return result;
+    },
+  });
+  expectStatus(enabled, 200);
+  expect(enabled.body).toMatchObject({ ok: true, changed: true, reason: "first_party_mode_unsaved" });
+  expect(enabled.body.message).toContain("first-party mode marker could not be saved");
+});
+
 test("ensure warns instead of touching a gateway profile that contradicts an explicit first-party marker", async () => {
   const logs: string[] = [];
   const deps = {
@@ -372,9 +457,6 @@ test("ensure warns instead of touching a gateway profile that contradicts an exp
 });
 
 test("first-party apply rebases the Claude hand-edit guard after its scoped mode save", async () => {
-  // First-party apply ends at the mode-marker write — no profile-marker save
-  // follows — so unless that write adopts its committed subtree, live diverges
-  // from the armed baseline and the next whole-config save stomps a hand edit.
   const snapshot = config({ claudeCode: { authMode: "subscription" } });
   writeFileSync(join(root, "config.json"), JSON.stringify(snapshot));
   armClaudeCodeBaseline(snapshot);
@@ -711,4 +793,79 @@ test("first-party apply and native enable refuse a changed configured port befor
     expect(result.body.configured).toBe(10300);
     expect(existsSync(join(claudeDir, "settings.json"))).toBe(false);
   }
+});
+
+const stored = () => JSON.parse(readFileSync(join(root, "config.json"), "utf8")) as OcxConfig;
+const cliFirstParty = (on: boolean, live: OcxConfig) => dispatch("/api/claude-code", { method: "PUT", body: JSON.stringify({ cliFirstParty: on }) }, live, {
+  getClaudeInterceptState: () => ({ proxyPort: 10200, caCertPath: join(root, "claude-intercept", "ca.pem"), pickerProxyPort: null }),
+});
+
+test("a CLI change that fails does not take back the Desktop mode that was chosen while it waited", async () => {
+  mkdirSync(claudeDir, { recursive: true });
+  const other = tryHoldWriterLockSync(join(claudeDir, "settings.json"), "claude-settings");
+  if (other.kind !== "held") throw new Error(other.kind);
+  try {
+    const live = config();
+    armClaudeCodeBaseline(live); // as startServer does
+    const cli = cliFirstParty(true, live);
+    while (stored().claudeCode?.cliFirstParty !== true) await Bun.sleep(5);
+    // The CLI change has saved its choice and waits for the other writer.
+    const desktop = dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode: "gateway" }) }, live);
+    expectStatus(await cli, 409);
+    releaseWriterLockSync(other.lock);
+    expectStatus(await desktop, 200);
+    expect(stored().claudeCode?.desktopMode).toBe("gateway");
+    expect(stored().claudeCode?.cliFirstParty).toBeUndefined();
+  } finally { releaseWriterLockSync(other.lock); }
+});
+
+test("switching the CLI off while Desktop goes to first-party leaves Desktop the env it needs", async () => {
+  const live = config();
+  armClaudeCodeBaseline(live); // as startServer does
+  expectStatus(await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode: "gateway" }) }, live), 200);
+  let cli: ReturnType<typeof cliFirstParty> | undefined;
+  const save = desktopWriters.persistDesktopModeField;
+  const saving = spyOn(desktopWriters, "persistDesktopModeField").mockImplementation(async (...args) => {
+    // settings.json is written by now, and desktopMode is not. The CLI change gets the time to go first, but has to wait for this one.
+    cli = cliFirstParty(false, live);
+    await Promise.race([cli, Bun.sleep(500)]);
+    return save(...args);
+  });
+  try {
+    expectStatus(await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode: "first-party" }) }, live), 200);
+    expectStatus(await cli!, 200);
+  } finally { saving.mockRestore(); }
+  expect(stored().claudeCode?.desktopMode).toBe("first-party");
+  expect(settings().env?.HTTPS_PROXY).toBe(expectedProxyUrl(10200));
+});
+
+test("a Desktop switch to first-party reaches a server config without a baseline as well", async () => {
+  const live = config();
+  for (const mode of ["gateway", "first-party"] as const) {
+    expectStatus(await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode }) }, live), 200);
+    expect(live.claudeCode?.desktopMode).toBe(mode);
+  }
+  expectStatus(await cliFirstParty(false, live), 200);
+  expect(settings().env?.HTTPS_PROXY).toBe(expectedProxyUrl(10200));
+});
+
+test("a route change for Desktop waits for a CLI change, so that one does not take its mode back", async () => {
+  mkdirSync(claudeDir, { recursive: true });
+  mkdirSync(library, { recursive: true });
+  writeFileSync(join(library, "_meta.json"), JSON.stringify({ entries: [] }));
+  const all = Object.fromEntries(ROUTE_CLIENT_IDS.map(id => [id, { enabled: true }]));
+  const document = { version: 1, home: { name: "home", version: "test" }, clients: all, sources: Object.fromEntries(ROUTE_CLIENT_IDS.map(id => [id, "default"])) } as unknown as HomeRouteIntentDocument;
+  const models = [{ provider: "openai", id: "gpt-5.5", namespaced: "gpt-5.5", native: true }] as unknown as Parameters<typeof materializeLocalRouteIntent>[2];
+  const other = tryHoldWriterLockSync(join(claudeDir, "settings.json"), "claude-settings");
+  if (other.kind !== "held") throw new Error(other.kind);
+  try {
+    const live = config();
+    armClaudeCodeBaseline(live);
+    const cli = cliFirstParty(true, live);
+    while (stored().claudeCode?.cliFirstParty !== true) await Bun.sleep(5);
+    const route = materializeLocalRouteIntent(stored(), document, models, { onlyClients: ["claude-desktop"], decidedClient: "claude-desktop", overwriteConflict: true });
+    expectStatus(await cli, 409);
+    expect((await route).outcomes.find(row => row.client === "claude-desktop")).toMatchObject({ outcome: "current" });
+    expect(stored().claudeCode?.desktopMode).toBe("gateway");
+  } finally { releaseWriterLockSync(other.lock); }
 });

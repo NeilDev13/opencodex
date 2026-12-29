@@ -752,12 +752,6 @@ describe("registry-owned provider model discovery", () => {
     expect(gateway.liveModels).toBeUndefined();
   });
 
-  // CodeRabbit round 2 on PR #3489 (parity): `resolveProviderModelDiscoveryUrl`
-  // and `isRegistryModelDiscoveryUrl` resolve `url`/`path`/fixed-query
-  // independently, so drift between them would silently drop the TUN fake-IP
-  // exception for a canonical entry (blocked catalog) without any test naming
-  // the pair. Loop every registry entry that declares `modelDiscovery`:
-  // resolving its canonical discovery URL must always satisfy the proof.
   test("every canonical registry discovery URL satisfies the canonical proof", () => {
     const entries = PROVIDER_REGISTRY.filter(entry => entry.modelDiscovery);
     expect(entries.length).toBeGreaterThan(0);
@@ -773,12 +767,6 @@ describe("registry-owned provider model discovery", () => {
     }
   });
 
-  // #4261: Antigravity is the one live-discovery row that never declared its own
-  // discovery spec, so the loop above did not cover it and the proof returned
-  // false for Antigravity's OWN canonical URL. Under a Clash/Surge/Mihomo TUN the
-  // benchmark fake-IP answer was then rejected and the model list came back empty.
-  // Pin all three halves: the declared spec is valid, the URL the adapter already
-  // sends is unchanged, and a custom base still fails the proof.
   test("google-antigravity proves its own canonical CCA discovery RPC (#4261)", () => {
     const entry = PROVIDER_REGISTRY.find(row => row.id === "google-antigravity");
     if (!entry?.modelDiscovery) throw new Error("google-antigravity must declare modelDiscovery");
@@ -788,7 +776,6 @@ describe("registry-owned provider model discovery", () => {
     const canonical = "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels";
     expect(resolveProviderModelDiscoveryUrl(entry.id, seed, entry.baseUrl, canonical)).toBe(canonical);
     expect(isRegistryModelDiscoveryUrl(entry.id, canonical)).toBe(true);
-    // Declaring the spec must not move the request the adapter already made.
     expect(buildModelsRequest(seed, "agy-access-token", entry.id)).toMatchObject({
       method: "POST",
       url: canonical,
@@ -850,6 +837,32 @@ describe("registry-owned provider model discovery", () => {
     expect(renamedUrl).toBe("https://api.tokenfactory.nebius.com/v1/models?verbose=true");
     expect(isRegistryModelDiscoveryUrl("nebius-team", renamedUrl)).toBe(false);
     expect(isRegistryModelDiscoveryUrl("nebius", renamedUrl)).toBe(true);
+  });
+
+  // NanoGPT's default model catalog omits detailed metadata, including
+  // context window sizes and model capabilities. Ensure discovery requests
+  // include detailed=true so these properties are available for catalog import.
+  // Reference: https://nano-gpt.com/docs/api-reference/models
+  test("NanoGPT requests detailed model metadata", () => {
+    const request = buildModelsRequest({
+      adapter: "openai-chat",
+      baseUrl: "https://nano-gpt.com/api/v1",
+      authMode: "key",
+    }, "test-key", "nanogpt");
+
+    expect(request.url).toBe(
+      "https://nano-gpt.com/api/v1/models?detailed=true",
+    );
+    expect(isRegistryModelDiscoveryUrl("nanogpt", request.url)).toBe(true);
+  });
+
+  test("NanoGPT detailed discovery excludes paused models but keeps unspecified availability", () => {
+    const entry = PROVIDER_REGISTRY.find(row => row.id === "nanogpt")!;
+    const discovery = resolveProviderModelDiscovery(entry.id, providerConfigSeed(entry));
+    const active = { id: "TEE/active", available: true, context_length: 262144, capabilities: { tool_calling: true } };
+    const unspecified = { id: "ordinary" };
+    expect(extractProviderModelItems({ data: [active, { id: "TEE/paused", available: false }, unspecified] }, discovery))
+      .toEqual({ ok: true, rawCount: 3, items: [active, unspecified] });
   });
 });
 

@@ -7,10 +7,15 @@
  *
  * Destination: the unauthenticated loopback listener when one is enabled, otherwise the bind
  * address (#4236), resolved by localInferenceDestination rather than composing 127.0.0.1 by hand.
- * Admission: selfFetchAdmissionToken (env token, hardened service token file, first apiKeys entry;
- * only a recognized one when the destination requires no admission), sent as x-opencodex-api-key
- * and never Authorization, because an admission secret in a forwardable header is a forwarding
- * hazard. Never the admin token.
+ * Admission: selfFetchAdmissionToken (env token, hardened service token file, first active apiKeys
+ * entry; only a recognized one when the destination requires no admission), sent as
+ * x-opencodex-api-key and never Authorization, because an admission secret in a forwardable header
+ * is a forwarding hazard. Never the admin token. When the caller supplies an `admissionPolicy`,
+ * that credential only admits the call: the policy is registered for the request and sent with the
+ * internal capability, so the caller's scope, budgets and paid-combo consent bind the call and its
+ * usage is attributed to the caller. Without one, the listener applies the presented credential's
+ * own policy: on a keyed bind that key's scope and budgets bind the call and its usage is charged
+ * to that key.
  */
 import type { OcxConfig } from "../types";
 import { localInferenceDestination, selfFetchAdmissionToken } from "./local-destinations";
@@ -22,6 +27,7 @@ import { internalCallCapability } from "./local-internal-call-capability";
 import { registerAdvisorAdmissionPolicy, SIDECAR_ADMISSION_POLICY_HEADER, SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../server/advisor-admission-scope";
 import { configuredPort } from "../server/auth-cors";
 import type { CapturedAdmissionPolicy } from "../types/admission-policy";
+import { runOutsideTurnReplay } from "./turn-replay-gate";
 
 export type LocalChatConfig = Pick<OcxConfig, "port" | "hostname" | "apiKeys" | "unauthenticatedLoopbackListener">;
 
@@ -30,7 +36,6 @@ export interface LocalChatCompletionRequest {
   readonly body: Record<string, unknown>;
   /** Names the caller in error text and logs, e.g. "routed describe". */
   readonly label: string;
-  /** Log prefix and sidecar breadcrumb, e.g. "vision". */
   readonly logTag: string;
   readonly timeoutMs: number;
   readonly maxResponseBytes: number;
@@ -66,7 +71,7 @@ export function localChatCompletionBaseUrl(
   return localChatCompletionDestination(config).origin;
 }
 
-export async function postLocalChatCompletion(request: LocalChatCompletionRequest): Promise<LocalChatCompletionOutcome> {
+async function postLocalChatCompletionInHelperScope(request: LocalChatCompletionRequest): Promise<LocalChatCompletionOutcome> {
   const { config, label, logTag } = request;
   const headers: Record<string, string> = { "Content-Type": "application/json", ...request.headers };
   const target = localChatCompletionDestination(config);
@@ -112,7 +117,8 @@ export async function postLocalChatCompletion(request: LocalChatCompletionReques
         }
       }
       if (!res.ok) {
-        return { text: "", error: `${label} HTTP ${res.status}: ${redactSecretString(raw.slice(0, 200))}` };
+        // Redact before truncating: a token cut at the limit can be too short to be recognized.
+        return { text: "", error: `${label} HTTP ${res.status}: ${redactSecretString(raw).slice(0, 200)}` };
       }
       let payload: unknown;
       try { payload = JSON.parse(raw); } catch {
@@ -153,4 +159,9 @@ function extractChatContent(payload: unknown): string | undefined {
     if (joined.trim().length > 0) return joined;
   }
   return undefined;
+}
+
+/** A helper request, not the caller's turn: its refusals never seal that turn (src/lib/turn-replay-gate.ts). */
+export function postLocalChatCompletion(...args: Parameters<typeof postLocalChatCompletionInHelperScope>): ReturnType<typeof postLocalChatCompletionInHelperScope> {
+  return runOutsideTurnReplay(() => postLocalChatCompletionInHelperScope(...args));
 }

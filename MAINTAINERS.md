@@ -61,16 +61,28 @@ when a maintainer steps down.
   rather than by the ruleset.
 - Pull requests require successful required CI checks before merge. Contributor pull requests
   normally require approval from at least one maintainer other than the author.
-- **Batched merges.** A pull request's own CI is the fast lane by default: `gates` plus
-  `test changed` (the tests Bun's import graph reaches from the diff), not the four full
-  Ubuntu shards. The shards still run on a pull request that carries the `ci:full` label at
-  push time or touches the CI/test harness, fixtures, toolchain or dependency set
-  (`scripts/ci/select-test-lane.sh`). Add `ci:full` before pushing when a change reaches shared
-  contracts in ways an import graph cannot see (subprocesses, files read as data, generated
-  output). Merge green pull requests one at a time; after roughly every five merges, run
-  `gh workflow run ci.yml --ref dev` (the default `lane=all`). If that run is red, stop merging,
-  fix `dev` from the batch it covers, and resume once it is green. A complete successful
-  dispatch is also the cross-platform evidence for the exact commit it tests.
+- **Batched merges (3-stage CI policy).** Stage 1 (default PR CI) runs the fast Ubuntu lane: `static`,
+  `gates` (with Stage 1 affected GUI tests via `scripts/ci/affected-gui-tests.ts`), and `test changed`
+  (closest tests up to a time budget; deferred counts are in the job summary). Stage 2 (`ci:train`) runs
+  the four hosted Ubuntu shards, the full GUI test suite, and automatic Windows shards when Windows-sensitive;
+  `ci:full` runs the four hosted Ubuntu shards and full GUI suite for any path (also selected automatically
+  when the diff touches the CI/test harness, fixtures, toolchain or dependency set via
+  `scripts/ci/select-test-lane.sh`). `ci:windows` and `ci:macos` add those platform shards. On same-repo
+  PRs (excluding `dependabot*`, `renovate*`, and `github-actions[bot]`), `scripts/ci/slice-reuse.mjs` skips
+  unchanged green jobs/shards in 0 seconds using direct-execution API witnesses (`ci:no-reuse` forces 100%
+  fresh execution; slice reuse rejects all forks, including collaborator forks). Separately for runner
+  placement, untrusted contributor forks and Dependabot/Renovate PRs stay 100% on GitHub-hosted runners,
+  while non-bot fork PRs with `OWNER`/`MEMBER`/`COLLABORATOR` association may use `lidge` when
+  `LIDGE_RUNNERS=on` (without slice reuse). Changing any of these five CI labels restarts the PR's CI run if it had
+  already read them. If the `ci-labels` check is red, it is not sure that the requested jobs ran, so do not
+  merge on an older green `ci`; read the check message or push a commit.
+  Merge green pull requests one at a time; after roughly every five merges (Stage 3), run
+  `gh workflow run ci.yml --ref dev` (the default `lane=all`, 100% fresh with zero slice reuse). If that run
+  is red, stop merging, fix `dev` from the batch it covers, and resume once it is green. A complete
+  successful dispatch is also the cross-platform evidence for the exact commit it tests.
+- **Complete Windows suite.** `lane=all` runs the Windows tests that can differ there plus core paths.
+  After a green batch run, start `gh workflow run windows-full.yml --ref dev` for the rest. A release does
+  not wait for it. Treat a red result as a bug on `dev`: file it, and decide whether it needs a release fix.
 - A current maintainer with GitHub `maintain` or `admin` access may explicitly integrate a pull
   request into `dev` without another maintainer's approval, including their own pull request.
   Record that choice and the exact-head verification in the pull-request description or comment.
@@ -89,8 +101,8 @@ when a maintainer steps down.
   `liveModels`), terms of service and operating legal entity, resale or routing authorization for
   aggregators, a named maintenance owner, and a citable verification date. Contributor affiliation
   with the service is disclosed, not disqualifying, and it does not lower the evidence bar. When the
-  evidence is incomplete, prefer an inert `src/providers/free-directory.ts` reference row over a
-  canonical registry entry.
+  evidence is incomplete, keep the provider out of the canonical registry until primary-source
+  verification exists.
 - Security-sensitive and release-related changes should be reviewed by both maintainers when
   practical.
 - Integration uses pull requests, including urgent maintainer repairs. The PR-only ruleset
@@ -109,6 +121,16 @@ when a maintainer steps down.
   `OCX_DEV_RELEASE_PUBLISH_ENABLED` must equal `true` for a real publication; missing
   or other values keep the hold in place. A hosted release dry-run uses the trusted
   `dev` workflow and does not publish.
+- A stable release needs a published preview of the same commit with the same dependency
+  lockfiles. To stop one candidate, merge an entry for its commit, version or tag into
+  `.github/release-hold.json`. A hold normally blocks stable promotion only. It also refuses a
+  preview when it names the exact version or tag of that preview. A damaged file blocks every
+  stable release until it is repaired. The rules and the format are in
+  [release promotion](structure/ops/release-promotion.md).
+- Before relying on holds, complete the
+  [cutover checklist](structure/ops/release-promotion.md#cutover-checklist). A release run that
+  started on an older workflow revision does not read the hold file. The same document has the
+  steps for a release that was interrupted between npm and GitHub.
 
 ## The retired `dev2-go` line
 

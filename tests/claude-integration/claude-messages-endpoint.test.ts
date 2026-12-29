@@ -1,6 +1,7 @@
 import { expect } from "bun:test";
 import { installEndpointHooks, test, fetch, startServer, serveUpstream, ownCleanup, caseSignal, testDir, isolatedCodexHome, originalFetch } from "../helpers/claude-endpoint-lifetime";
 import { redirectCanonicalCodexTo } from "../helpers/pool-retry-harness";
+import { holdTimer } from "../helpers/hold-timer";
 import { logsFromApiBody } from "../helpers/logs-api";
 import { rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -118,9 +119,6 @@ test("POST /v1/messages?beta=true streams an Anthropic-shaped turn end to end", 
     expect(text).toContain("Hello");
     expect(text).toContain("\"stop_reason\":\"end_turn\"");
 
-    // Request log regression (live smoke round 2): the tap must see the PRE-translation
-    // Responses stream — the translated Anthropic stream has no response.completed, which
-    // used to record a bogus 502 with no usage.
     const logs = logsFromApiBody<{
       status: number; model: string; usage?: { inputTokens: number; outputTokens: number }; usageStatus: string;
     }>(await (await fetch(new URL("/api/logs", server.url))).json());
@@ -263,40 +261,39 @@ test("native generated-agent passthrough preserves legacy thinking", async () =>
 });
 
 test("native Anthropic passthrough clears the header deadline before streaming the body", async () => {
+  // The deadline is expired by hand once headers are in, so a slow runner cannot expire it early.
+  const deadline = holdTimer(123_457);
   const encoder = new TextEncoder();
+  let finishBody = () => {};
   const upstream = serveUpstream({
     port: 0,
     fetch() {
-      const body = new ReadableStream<Uint8Array>({
+      return new Response(new ReadableStream<Uint8Array>({
         start(controller) {
           controller.enqueue(encoder.encode('event: message_start\ndata: {"type":"message_start"}\n\n'));
-          setTimeout(() => {
+          finishBody = () => {
             controller.enqueue(encoder.encode('event: message_stop\ndata: {"type":"message_stop"}\n\n'));
             controller.close();
-          }, 600);
+          };
         },
-      });
-      return new Response(body, { headers: { "content-type": "text/event-stream" } });
+        cancel() { finishBody = () => {}; },
+      }), { headers: { "content-type": "text/event-stream" } });
     },
   });
-  const config = mockConfig("http://127.0.0.1:1/v1", {
-    anthropicBaseUrl: upstream.url.toString().replace(/\/$/, ""),
-  });
-  config.connectTimeoutMs = 200;
+  const config = mockConfig("http://127.0.0.1:1/v1", { anthropicBaseUrl: upstream.url.origin });
+  config.connectTimeoutMs = 123_457;
   saveConfig(config);
   const server = startServer(0);
   try {
     const response = await fetch(new URL("/v1/messages", server.url), {
       method: "POST",
       headers: { "content-type": "application/json", "x-api-key": "sk-ant-test" },
-      body: JSON.stringify({
-        model: "claude-test",
-        max_tokens: 16,
-        stream: true,
-        messages: [{ role: "user", content: "hi" }],
-      }),
+      body: JSON.stringify({ model: "claude-test", max_tokens: 16, stream: true, messages: [{ role: "user", content: "hi" }] }),
     });
     expect(response.status).toBe(200);
+    expect(deadline.armedCount()).toBe(1);
+    deadline.expire();
+    finishBody();
     expect(await response.text()).toContain("message_stop");
   } finally {
     await server.stop(true);
@@ -304,7 +301,6 @@ test("native Anthropic passthrough clears the header deadline before streaming t
   }
 });
 
-// --- PR #136 follow-up hardening: deadline cleanup is guaranteed on EVERY fetch path ---
 
 function spyDeadlineFactory() {
   const calls = { made: 0, clear: 0 };
@@ -392,7 +388,6 @@ test("native Anthropic passthrough returns 502 when the upstream connection is r
   }
 });
 
-// --- Body-occupancy guard (devlog 260716_passthrough_followups/010): idle + size, never total-wall-clock ---
 
 const sseEncoder = new TextEncoder();
 
@@ -410,9 +405,6 @@ function freshLogCtx(): RequestLogContext {
 
 const MESSAGE_START_FRAME = 'event: message_start\ndata: {"type":"message_start","message":{"usage":{"input_tokens":3}}}\n\n';
 
-// #1170: the space after `data:` is optional in text/event-stream. This tap extracted usage with
-// a hardcoded `data: ` prefix, so a compliant provider that omits the space produced a logged turn
-// with no usage at all.
 const UNSPACED_USAGE_FRAMES = [
   'event:message_start\ndata:{"type":"message_start","message":{"usage":{"input_tokens":11}}}\n\n',
   'event:message_delta\ndata:{"type":"message_delta","usage":{"output_tokens":7}}\n\n',
@@ -431,7 +423,6 @@ test("A0: usage extraction accepts unspaced data fields (#1170)", async () => {
   const tap = tapAnthropicSseForLog(upstream, ctx, finalize, { stallMs: 5_000, maxBytes: 0 });
   const text = await new Response(tap).text();
 
-  // The bytes pass through untouched either way; what the strict prefix broke was the inspection.
   expect(text).toContain("message_start");
   // A 200 terminal close depends on recognizing the unspaced frames: an unparsed
   // `message_stop` would leave the turn looking cut short.
@@ -627,11 +618,9 @@ test("endpoint wiring: configured bodyStallSec bounds a stalled native passthrou
 }, { timeout: SERVER_BUDGET_MS });
 
 for (const [model, prependSystem, withSystem] of [
-  ["gpt-6.2-sol", true, true],
-  ["gpt-6.2-astra", true, true],
+  ["gpt-6.2-sol", true, true], ["gpt-6.2-astra", true, true], ["gpt-6.3-astra", true, true],
   ["gpt-6.1-sol", false, true],
-  // No top-level system prompt: nothing is prepended and the late system message keeps its place.
-  ["gpt-6.2-sol", false, false],
+  ["gpt-6.2-sol", false, false], ["gpt-6.3-astra", false, false],
 ] as const) {
   test(`native openai-responses route carries cache affinity and system placement for ${model}${withSystem ? "" : " without a system prompt"}`, async () => {
     const capture: { headers?: Record<string, string>; body?: Record<string, any> } = {};
@@ -1265,7 +1254,6 @@ test("count_tokens prices base64 attachments as attachments, not characters", as
     });
     expect(response.status).toBe(200);
     const json = await response.json() as { input_tokens: number };
-    // ceil(700000 * 3/4 / 512) = 1026 attachment tokens plus a small text remainder.
     expect(json.input_tokens).toBeGreaterThanOrEqual(1026);
     expect(json.input_tokens).toBeLessThan(2000);
   } finally {
@@ -1291,7 +1279,6 @@ test("estimateClaudeRequestTokens prices sniffable images by pixel dimensions", 
     }],
   };
   const estimate = estimateClaudeRequestTokens(raw, "m");
-  // ceil(1500 * 2000 / 750) = 4000 attachment tokens plus the JSON skeleton.
   expect(estimate).toBeGreaterThanOrEqual(4000);
   expect(estimate).toBeLessThan(4100);
 });
@@ -1308,7 +1295,6 @@ test("estimateClaudeRequestTokens strips base64 documents nested in tool_result 
     }],
   };
   const estimate = estimateClaudeRequestTokens(raw, "m");
-  // ceil(400000 * 3/4 / 512) = 586 tokens, nowhere near the ~114k a char count would report.
   expect(estimate).toBeGreaterThanOrEqual(586);
   expect(estimate).toBeLessThan(1000);
 });
@@ -1366,8 +1352,6 @@ test("estimateClaudeRequestTokens leaves complete attachment-shaped tool_use inp
 });
 
 test("estimateClaudeRequestTokens leaves attachment-shaped tool schemas intact", () => {
-  // Tool definitions are forwarded to routed providers; an attachment-shaped example in a
-  // schema is not an attachment either.
   const raw = {
     messages: [{ role: "user", content: "hi" }],
     tools: [{

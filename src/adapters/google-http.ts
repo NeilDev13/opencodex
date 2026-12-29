@@ -21,6 +21,15 @@ import {
   SendBudgetExhaustedError,
   TRANSIENT_RETRY_MAX_ATTEMPTS,
   isConnectionResetError,
+  hasClientReplayVeto,
+  hasExplicitClientReplayVeto,
+  hasUpstreamReplayRefusal,
+  observedReplayRefusalCode,
+  replayRefusalBodyVerdict,
+  projectReplayRefusal,
+  carryReplayRefusal,
+  carryReplayRefusalToClient,
+  markSameTargetRetryHold,
 } from "../lib/upstream-retry";
 
 const GOOGLE_RETRY_BASE_MS = 250;
@@ -41,6 +50,8 @@ export interface GoogleRetryOptions {
   repairInvalid400?: boolean;
   toolSchemaProfile?: GoogleToolSchemaProfile;
   toolSchemaPolicy?: GoogleToolSchemaPolicy;
+  /** Same-target wait ceiling for a Vertex 429 carrying provider retry advice. */
+  rateLimitRetryMaxWaitMs?: number;
 }
 
 async function normalizeFinalGoogleError(label: string, res: Response, request: AdapterRequest, signal?: AbortSignal): Promise<Response> {
@@ -74,9 +85,8 @@ async function normalizeFinalGoogleError(label: string, res: Response, request: 
 /**
  * Fetch a Google-family upstream with Kiro-style hardening: per-attempt timeout
  * (`AbortSignal.any([parent, timeout])`), bounded retry on transient status / network errors,
- * `Retry-After` honoring, jittered exponential backoff, and (unless raw mode is used) a
- * classified + redacted final error body. `label` is the provider-facing prefix used in error
- * messages.
+ * `Retry-After` honoring, jittered exponential backoff, and (unless raw mode is used) a classified +
+ * redacted final error body.
  */
 export async function fetchGoogleWithRetry(
   label: string,
@@ -112,14 +122,32 @@ export async function fetchGoogleWithRetry(
           if (previous) cancelResponseBodyBestEffort(previous);
           if (retryDelayMs > 0) await sleepWithAbort(retryDelayMs, ctx.abortSignal);
         },
-        dispatch: executor => fetchWithAttemptDeadline(activeRequest.url, {
+        dispatch: (executor, wasDispatched) => fetchWithAttemptDeadline(activeRequest.url, {
           method: activeRequest.method, headers: activeRequest.headers, body: activeRequest.body,
-        }, timeoutMs, ctx.abortSignal, ctx.stream, executor),
+        }, timeoutMs, ctx.abortSignal, ctx.stream, executor, { wasDispatched }),
       });
       retryDelayMs = 0;
       sendClass = "transient";
       recovery = undefined;
-      if (res.status === 400 && repairInvalid400 && !compatibilityReplayUsed) {
+      const canRepair = res.status === 400 && repairInvalid400 && !compatibilityReplayUsed;
+      if (await hasUpstreamReplayRefusal(res, ctx.abortSignal, { requireCompleteBody: retryableGoogleStatus(res.status) || canRepair })) {
+        if (ctx.abortSignal?.aborted) {
+          cancelResponseBodyBestEffort(res);
+          throw abortError(ctx.abortSignal);
+        }
+        if (ctx.returnRawErrors) return res;
+        const observed = observedReplayRefusalCode(res);
+        const body = observed || hasClientReplayVeto(res) ? undefined
+          : replayRefusalBodyVerdict(await readDisplaySafeErrorPayloadText(res.clone(), ctx.abortSignal));
+        const code = observed ?? body?.refusalCode;
+        if (code) {
+          cancelResponseBodyBestEffort(res);
+          return carryReplayRefusal(res, projectReplayRefusal(code, hasExplicitClientReplayVeto(res) || body?.explicitVeto));
+        }
+        return normalizeFinalGoogleError(label, res, activeRequest, ctx.abortSignal)
+          .then(client => carryReplayRefusalToClient(res, client));
+      }
+      if (canRepair) {
         let payloadText = "";
         try {
           payloadText = await readDisplaySafeErrorPayloadText(res.clone(), ctx.abortSignal);
@@ -161,11 +189,19 @@ export async function fetchGoogleWithRetry(
           if (seconds !== undefined) retryAfterMs = Number(seconds) * 1000;
           res = replaceGoogleRetryAfter(res, seconds);
         }
-        if (!lastAttempt && isQuotaExhaustedBody(peek, label)) {
-          if (ctx.returnRawErrors) return res;
-          return normalizeUpstreamHttpErrorResponse(res, {
+        const quotaExhausted = !lastAttempt && isQuotaExhaustedBody(peek, label);
+        const hold = opts.rateLimitRetryMaxWaitMs !== undefined && retryAfterMs !== undefined
+          && retryAfterMs > opts.rateLimitRetryMaxWaitMs;
+        if (quotaExhausted || hold) {
+          const answer = ctx.returnRawErrors ? res : normalizeUpstreamHttpErrorResponse(res, {
             signal: ctx.abortSignal,
             formatMessage: payloadText => safeGoogleHttpErrorMessage(label, res.status, payloadText || peek),
+          });
+          if (!hold) return answer;
+          // The marker belongs on the returned response. Key rotation can still use the refusal.
+          return Promise.resolve(answer).then(response => {
+            markSameTargetRetryHold(response);
+            return response;
           });
         }
         // #8897: replaying the same bytes requires evidence that the next send could succeed.
@@ -176,10 +212,7 @@ export async function fetchGoogleWithRetry(
         res = replaceGoogleRetryAfter(res);
       }
       if (lastAttempt) return finalGoogleAnswer(label, res, activeRequest, ctx);
-      // Retry-After names the earliest send Google will serve (#7802). The local maximum bounds
-      // only our own backoff; it must not shorten the provider's instruction into a send it
-      // already said it would refuse. An instruction past the shared wait deadline ends with
-      // this upstream answer, Retry-After intact, exactly as fetchWithTransientRetry does.
+      // Retry-After names the earliest send Google will serve.
       const delayMs = retryBackoffDelayMs(attempt, {
         baseDelayMs: GOOGLE_RETRY_BASE_MS,
         maxDelayMs: GOOGLE_RETRY_MAX_MS,
@@ -196,10 +229,8 @@ export async function fetchGoogleWithRetry(
       if (ctx.abortSignal?.aborted) throw err;
       if (err instanceof SendBudgetExhaustedError) {
         if (pendingResponse) {
-          // The ladder had already classified this response as retryable and was about to send
-          // again; the budget refused. Returning the original response is right — it is a real
-          // upstream answer — but it used to leave the log indistinguishable from a request
-          // where no retry was ever eligible (#5044).
+          // The ladder had already classified this response as retryable and was about to send again; the
+          // budget refused.
           ctx.onRecoveryWithheld?.({ reason: "retry-send-budget" });
           const retained = pendingResponse;
           pendingResponse = undefined; // Transfer ownership to the caller/normalizer.
@@ -237,16 +268,7 @@ function replaceGoogleRetryAfter(res: Response, seconds?: string): Response {
   return inheritAccountAutoPauseResponse(res, new Response(res.body, { status: res.status, statusText: res.statusText, headers }));
 }
 
-/**
- * AI Studio direct (`generativelanguage.googleapis.com`) retry wrapper.
- *
- * Direct requests keep the default server error surface — the raw `Provider error <status>:
- * <body>` text the shared Responses path formats — and keep single-shot 400 semantics (no
- * request-shape compatibility replay). The wrapper exists for the failure mode observed in
- * production: AI Studio's transient `503 UNAVAILABLE` "model is currently experiencing high
- * demand" spikes, plus plain rate-limit 429s, both of which previously failed immediately
- * because the default server fetch path only retries connection resets.
- */
+/** AI Studio direct (`generativelanguage.googleapis.com`) retry wrapper. */
 export function fetchDirectGeminiWithRetry(
   request: AdapterRequest,
   ctx: AdapterFetchContext = {},
@@ -265,11 +287,11 @@ export const GOOGLE_HOSTED_ITERATION_SEND_LIMIT = TRANSIENT_RETRY_MAX_ATTEMPTS +
 export function fetchVertexWithRetry(
   request: AdapterRequest,
   ctx: AdapterFetchContext = {},
-  schemaPolicy: Pick<GoogleRetryOptions, "toolSchemaProfile" | "toolSchemaPolicy"> = {},
+  options: Pick<GoogleRetryOptions, "toolSchemaProfile" | "toolSchemaPolicy" | "rateLimitRetryMaxWaitMs"> = {},
 ): Promise<Response> {
   return fetchGoogleWithRetry("Vertex AI", request, ctx, {
     toolSchemaProfile: { endpointClass: "vertex" },
-    ...schemaPolicy,
+    ...options,
   });
 }
 

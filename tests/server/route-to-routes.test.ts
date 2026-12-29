@@ -53,7 +53,14 @@ describe("Route-to device API", () => {
     expect(body.schema).toBe("ocx.route-to/1");
     expect(body.devices.map((row: { id: string }) => row.id)).toEqual(["home", id]);
     expect(body.devices[1].clients.find((row: { client: string }) => row.client === "aside")).toMatchObject({ intent: "off", source: "builtin", applied: null });
+    expect(body.warnings.join(" ")).toContain("Child route intent is unverified");
     expect(applied).toBe(0);
+  });
+  test("status names the route capability upgrade for an observed older Child", async () => {
+    const context = ctx("/api/route-to?device=child-test");
+    context.deps.linkListener = (() => ({ peerObservation: () => ({ observed: { version: "2.100.2" }, refused: null }) })) as unknown as NonNullable<ManagementContext["deps"]["linkListener"]>;
+    const body = await (await handleRouteToRoutes(context, deps))!.json();
+    expect(body.warnings.join(" ")).toContain("upgrade the Child to 2.100.3 or newer");
   });
   test("device alias writes are isolated and inherit removes the override", async () => {
     expect((await handleRouteToRoutes(ctx("/api/route-to", { client: "aside", action: "on", device: "child-test", accounts: ["aside-user-test"] }), deps))?.status).toBe(200);
@@ -115,7 +122,6 @@ describe("Route-to device API", () => {
     const body = await response!.json();
     const rows = body.devices.find((row: { id: string }) => row.id === id).clients;
     expect(rows.find((row: { client: string }) => row.client === "codex")).toMatchObject({ intent: "off", applied: "stale" });
-    // A failure recorded for an unchanged intent still stands.
     expect(rows.find((row: { client: string }) => row.client === "claude")?.applied).toBe("failed");
     // ocx route to codex off --device <child> reads the same response and must not report a 409.
     const out = spyOn(console, "log").mockImplementation(() => {}), err = spyOn(console, "error").mockImplementation(() => {});
@@ -144,7 +150,6 @@ describe("Route-to device API", () => {
   test("a refused --device home write reports whether a Home override was saved", async () => {
     const refusing = { ...deps, applyHome: async (_ctx: ManagementContext, _overwrite: boolean, client?: string) =>
       [{ client: client as "opencode", outcome: "conflict" as const, message: "owned block changed" }] };
-    // A non-native client's Home decision is a devices.home override, saved before the apply ran.
     const opencode = await handleRouteToRoutes(ctx("/api/route-to", { client: "opencode", action: "on", device: "home" }), refusing);
     expect(opencode?.status).toBe(409);
     const saved = await opencode!.json();
@@ -160,7 +165,6 @@ describe("Route-to device API", () => {
   });
   test("a failure after the write says what it saved", async () => {
     const failing = (save?: () => void) => ({ ...deps, applyHome: async () => { save?.(); throw new Error("model discovery failed"); } });
-    // A default write saves route policy before the apply, here before its model discovery fails.
     const policy = await handleRouteToRoutes(ctx("/api/route-to", { client: "pi", action: "off" }), failing());
     expect(policy?.status).toBe(500);
     expect(await policy!.json()).toEqual({ code: "route_to_failed", desiredCommitted: true,

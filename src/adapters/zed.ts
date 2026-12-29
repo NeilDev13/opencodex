@@ -49,8 +49,8 @@ function delegateProvider(provider: OcxProviderConfig, zedProvider: ZedProvider)
     apiKey: "zed-delegate-placeholder",
     models: undefined,
     liveModels: false,
-    // The anthropic delegate names api.anthropic.com only to borrow its body builder; the wire goes
-    // to Zed, which is not the first-party host the Advisor server tool defaults to (#8448).
+    // The anthropic delegate names api.anthropic.com only to borrow its body builder; the wire goes to
+    // Zed, which is not the first-party host the Advisor server tool defaults to.
     forwardAdvisorTool: false,
   };
   if (zedProvider === "anthropic") {
@@ -72,11 +72,7 @@ function forceStreaming(parsed: OcxParsedRequest): OcxParsedRequest {
   return { ...parsed, stream: true, _rawBody: rawBody };
 }
 
-/**
- * Promote the current turn's additional_tools before the Responses delegate repairs input.
- * Repair can drop a replayed reasoning item and slide the wrapper under the original prefix
- * length, which then hides the current catalog. The caller's raw body stays untouched.
- */
+/** Promote the current turn's additional_tools before the Responses delegate repairs input. */
 function promoteOpenAiToolsBeforeRepair(parsed: OcxParsedRequest): OcxParsedRequest {
   if (!isRecord(parsed._rawBody)) return forceStreaming(parsed);
   const raw = parsed._rawBody;
@@ -136,26 +132,19 @@ function normalizedStatus(value: unknown): { type: string; message?: string } | 
 /** One Zed frame larger than this without a newline is treated as a broken stream, not buffered forever. */
 const MAX_ZED_FRAME_CHARS = 1024 * 1024;
 
-/** Whether a delegated native event is itself that protocol's terminal event. */
-function isNativeTerminalEvent(event: Record<string, unknown>): boolean {
-  if (event.type === "message_stop") return true;
-  if (event.type === "response.completed" || event.type === "response.incomplete" || event.type === "response.failed") return true;
-  if (Array.isArray(event.choices) && event.choices.some(choice => isRecord(choice) && choice.finish_reason != null)) return true;
-  return Array.isArray(event.candidates) && event.candidates.some(candidate => isRecord(candidate) && candidate.finishReason != null);
+/** Whether a delegated native event is itself that provider protocol's terminal event. */
+function isNativeTerminalEvent(provider: ZedProvider, event: Record<string, unknown>): boolean {
+  if (provider === "anthropic") return event.type === "message_stop";
+  if (provider === "open_ai") {
+    return event.type === "response.completed" || event.type === "response.incomplete" || event.type === "response.failed";
+  }
+  if (provider === "google") {
+    return Array.isArray(event.candidates) && event.candidates.some(candidate => isRecord(candidate) && typeof candidate.finishReason === "string" && candidate.finishReason.length > 0);
+  }
+  return Array.isArray(event.choices) && event.choices.some(choice => isRecord(choice) && typeof choice.finish_reason === "string" && choice.finish_reason.length > 0);
 }
 
-/**
- * Translate Zed's NDJSON/SSE completion frames into the delegated provider's native SSE.
- *
- * The request declares support for the stream-ended status, so a well-formed response ends with
- * an explicit terminal status (or `[DONE]`). The stream fails closed instead of synthesizing a
- * success when that guarantee is broken: a malformed or non-object frame, a frame over
- * `MAX_ZED_FRAME_CHARS`, a partial trailing frame, or an EOF with neither a terminal status nor a
- * native terminal event becomes the provider-native error. Nothing is forwarded after a terminal
- * status or `[DONE]`; frames after a native terminal event still pass, because some wires (Chat
- * with usage) send a usage chunk after `finish_reason`. Upstream failure text goes through
- * `scrub`, which removes this account's token and user id.
- */
+/** Translate Zed's NDJSON/SSE completion frames into the delegated provider's native SSE. */
 export function zedEventStream(
   body: ReadableStream<Uint8Array>,
   provider: ZedProvider,
@@ -193,13 +182,18 @@ export function zedEventStream(
         fail(controller, "Zed stream ended inside a partial frame");
         return;
       }
-      if (sawNativeTerminal) emit(controller, nativeTerminalPayload(provider));
-      else fail(controller, "Zed stream ended before completion");
+      // The provider's own terminal event already carries the real finish reason.
+      if (!sawNativeTerminal) fail(controller, "Zed stream ended before completion");
     },
   });
 
   function emit(controller: TransformStreamDefaultController<Uint8Array>, payload: Record<string, unknown>): void {
     controller.enqueue(encoder.encode(`data: ${JSON.stringify(payload)}\n\n`));
+  }
+
+  /** Close a stream whose provider never sent its own terminal event. */
+  function emitTerminal(controller: TransformStreamDefaultController<Uint8Array>): void {
+    if (!sawNativeTerminal) emit(controller, nativeTerminalPayload(provider));
   }
 
   function fail(controller: TransformStreamDefaultController<Uint8Array>, message: string): void {
@@ -213,7 +207,7 @@ export function zedEventStream(
     if (text.startsWith("data:")) text = text.slice(5).trimStart();
     if (!text || text.startsWith(":") || text.startsWith("event:")) return;
     if (text === "[DONE]") {
-      emit(controller, nativeTerminalPayload(provider));
+      emitTerminal(controller);
       finished = true;
       return;
     }
@@ -231,7 +225,7 @@ export function zedEventStream(
       if (status?.type === "failed" || status?.type === "error") {
         fail(controller, status.message ? scrub(status.message) : "Zed request failed");
       } else if (status?.type === "stream_ended" || status?.type === "completed") {
-        emit(controller, nativeTerminalPayload(provider));
+        emitTerminal(controller);
         finished = true;
       }
       return;
@@ -241,7 +235,7 @@ export function zedEventStream(
       fail(controller, "Zed stream sent a malformed frame");
       return;
     }
-    if (isNativeTerminalEvent(event)) sawNativeTerminal = true;
+    if (isNativeTerminalEvent(provider, event)) sawNativeTerminal = true;
     // Native diagnostics can echo the same account credential as status failures.
     const diagnostic = Object.hasOwn(event, "error") || event.type === "response.failed" || event.type === "response.incomplete"
       || event.type === "error" || (isRecord(event.response) && Object.hasOwn(event.response, "error"));
@@ -371,7 +365,6 @@ export function createZedAdapter(provider: OcxProviderConfig, cacheRetention?: A
         const allowed = choice.tools.filter(supported);
         providerRequest.tool_choice = allowed.length ? { ...choice, tools: allowed } : "none";
       } else if ((isRecord(choice) && !supported(choice)) || (choice === "required" && tools.length === 0)) {
-        // Match the shared hosted-tool policy when no supported selection remains.
         providerRequest.tool_choice = "none";
       }
     }

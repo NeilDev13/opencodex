@@ -1,8 +1,3 @@
-/**
- * Hard effort caps (devlog/260710_subagent_effort_intercept): sub-agent request
- * classification from codex-rs spawn markers, cap resolution, dual-shape rewrite,
- * and the /api/effort-caps management roundtrip.
- */
 import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -85,8 +80,6 @@ describe("isThreadSpawnRequest", () => {
   });
 
   test("non-spawn subagent categories never classify as spawned children", () => {
-    // Upstream emits x-openai-subagent for review/compact/memory-consolidation/"other"
-    // maintenance turns too (responses_metadata.rs) — only collab_spawn is a child.
     for (const kind of ["review", "compact", "memory_consolidation", "other", "anything"]) {
       expect(isThreadSpawnRequest(new Headers({ "x-openai-subagent": kind }))).toBe(false);
       const meta = new Headers({ "x-codex-turn-metadata": JSON.stringify({ subagent_kind: kind }) });
@@ -251,8 +244,6 @@ describe("applyEffortCap strip paths", () => {
 
 describe("supportedLadderFor (real routeModel routes)", () => {
   test("registry-merged provider ladder is visible from a minimal persisted config", () => {
-    // Persisted config carries NO ladder metadata; the registry seeds xai's
-    // modelReasoningEfforts for grok-4.5 and noReasoningModels for the fast models.
     const config = makeConfig({
       providers: { xai: { adapter: "openai-chat", baseUrl: "https://api.x.ai/v1", authMode: "oauth" } },
     } as Partial<OcxConfig>);
@@ -363,8 +354,19 @@ describe("effortCapAppliesTo (caps are a v2-feature gate)", () => {
       { name: "send_input", namespace: "agents" },
     ], "max");
     expect(collabSurface(parsed)).toBe("v1");
-    // applyEffortCap itself is surface-unaware; handleResponses consults the gate.
     expect(effortCapAppliesTo("v1", new Headers(), makeConfig({ effortCap: "high" }))).toBe(false);
+  });
+
+  test("mode v1 disables caps unless a per-model entry puts a model on v2 (#8953)", () => {
+    const v1 = makeConfig({ effortCap: "high", multiAgentMode: "v1" });
+    expect(effortCapAppliesTo("v2", new Headers(), v1)).toBe(false);
+    for (const mode of ["v2", "v2-plaintext"] as const) {
+      const mixed = makeConfig({ effortCap: "high", multiAgentMode: "v1", multiAgentModeByModel: { "gpt-5.6-sol": mode } });
+      expect(effortCapAppliesTo("v2", new Headers(), mixed)).toBe(true);
+      expect(effortCapAppliesTo("v1", new Headers(), mixed)).toBe(false);
+    }
+    const onlyV1 = makeConfig({ effortCap: "high", multiAgentMode: "v1", multiAgentModeByModel: { "xai/grok-4.7": "v1" } });
+    expect(effortCapAppliesTo("v2", new Headers(), onlyV1)).toBe(false);
   });
 
   test("plain main turn (no collab tools, no child headers) — gate refuses", () => {
@@ -374,9 +376,6 @@ describe("effortCapAppliesTo (caps are a v2-feature gate)", () => {
   });
 
   test("depth-limited child turn carries no collab tools — the spawned-child header still admits the cap", () => {
-    // Regression guard: depth-limited leaf children carry no collab tools (surface
-    // null), so a surface-only gate would skip exactly the turns subagentEffortCap
-    // exists for.
     const parsed = parsedWithTools([{ name: "shell" }], "max");
     expect(collabSurface(parsed)).toBeNull();
     const config = makeConfig({ subagentEffortCap: "medium" });
@@ -424,7 +423,6 @@ describe("effortCapAppliesTo (caps are a v2-feature gate)", () => {
       const config = makeConfig({ effortCap: "high", multiAgentMode: mode });
       expect(effortCapAppliesTo("v2", new Headers(), config)).toBe(true);
       expect(effortCapAppliesTo(null, new Headers({ "x-openai-subagent": "collab_spawn" }), config)).toBe(true);
-      // A plain main turn stays out even under forced v2 — no collab tools, no markers.
       expect(effortCapAppliesTo(null, new Headers(), config)).toBe(false);
     }
   });
@@ -444,14 +442,11 @@ describe("cap composition with downstream clamps", () => {
       adapter: "openai-chat", baseUrl: "https://example.com/v1", apiKey: "k",
       modelReasoningEfforts: { "m": ["low", "medium", "xhigh"] },
     } as never;
-    // Cap high snaps to medium; the adapter-level map keeps medium as-is.
     expect(resolveCappedEffort("high", ["low", "medium", "xhigh"])).toBe("medium");
     expect(mapReasoningEffort(provider, "m", "medium")).toBe("medium");
   });
 
   test("synthetic native top rung is still lowered by nativeEffortClamp after the cap block", () => {
-    // gpt-5.5's real ladder stops at xhigh: an uncapped (or xhigh-capped) max/ultra
-    // arrival is repaired by the native clamp that runs AFTER applyEffortCap.
     expect(nativeEffortClamp("gpt-5.5", "max")).toBe("xhigh");
     expect(nativeEffortClamp("gpt-5.5", "ultra")).toBe("xhigh");
     expect(nativeEffortClamp("gpt-5.5", "medium")).toBeNull();

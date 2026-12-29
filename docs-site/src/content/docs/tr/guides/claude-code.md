@@ -20,8 +20,7 @@ bağlılığı ve kullanıma dayalı yeni oturum seçimi ekler. 429 yük devretm
 **yeni** oturumlar için `anthropicAccountPool.strategy` uygun hesaplar arasından
 seçim yapar: `quota` (varsayılan), etkin hesabı `anthropicAccountPool.quotaWindow` ile belirlenen penceredeki
 kullanımı (`five-hour` varsayılandır; `weekly` ve `max-utilization` da kullanılabilir)
-`autoSwitchThreshold` değerine (varsayılan 80) ulaşana kadar korur, sonra kendi eşiğinin altındaki hesapları tercih ederek en az kullanılan hesaba geçer; `round-robin` eşit olarak dağıtır
-(`stickyLimit`, varsayılan `1`); `fill-first`, bekleme süresi, yeniden kimlik
+`autoSwitchThreshold` değerine (varsayılan 80) ulaşana kadar korur, sonra kendi eşiğinin altındaki hesapları tercih ederek en az kullanılan hesaba geçer; `round-robin` yeni ve bağlı olmayan oturumları `quotaWindow` penceresinde etkin `autoSwitchThreshold` eşiğinin altında kalan adaylara eşit olarak dağıtır (bilinmeyen kullanım ve etkin `0` eşiği de pay var sayılır; aday filtrelemesi önce `weekly` 5 saatlik pencere ve model tükenme filtrelerinin ikisini de geçen hesapları tercih eder, model filtresi aday bırakmazsa pencere filtresinden kalanları korur, yalnızca pencere filtresi de aday bırakmazsa tüm uygun hesaplara genişler ve ardından bu kümede eşik payı tercihini uygular; `stickyLimit`, varsayılan `1`); `fill-first`, bekleme süresi, yeniden kimlik
 doğrulama veya eşiğe kadar aktif hesabı tüketir, ardından ilerler. **Varsayılan
 olarak kapalıdır** ve deneyseldir.
 
@@ -45,7 +44,7 @@ Etkinleştirildiğinde operasyonel sözleşme:
   birlikte **429** (401 değil) döndürür.
 - 429 yük devretmesi dahil kurtarma, mevcut soğuma ve yük devretme sınırlarını
   değiştirmeden uygun yedek hesapları sıralamak için `quotaWindow` kullanır;
-  `round-robin` ise `quotaWindow` ayarını yok sayar.
+  `round-robin` 429 yedekleri için düz halka sırasını korurken yeni oturum yerleştirmelerinde her adayın etkin `autoSwitchThreshold` payını `quotaWindow` içinde değerlendirir.
 
 Bkz.
 [Yapılandırma](/tr/reference/configuration/providers/#anthropicaccountpool-deneysel).
@@ -67,7 +66,7 @@ bağlanmış olarak Claude Code'u başlatır:
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | Otomatik bağlam sıkıştırma eşiği (varsayılan `829800`); yalnızca otomatik bağlam etkinleştirildiğinde enjekte edilir |
 | `ANTHROPIC_MODEL` | `claudeCode.model` (isteğe bağlı) |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel` (isteğe bağlı; eski `ANTHROPIC_SMALL_FAST_MODEL` da geçerlidir) |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`. Abonelikle yerel başlatmada `nativePassthrough` açık ve bağlam hesaplama modu 1M (varsayılan) ise otomatik işaretleme koşullarını karşılayan ayarlanmamış yuvalara yerel `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]` atanır. Fable için Claude Code 2.1.290 veya üzeri sürümlerde `claude-fable-5-2[1m]`, sürüm daha eski ya da bilinmiyorsa `claude-fable-5-1[1m]` kullanılır. `claudeCode.contextAccounting` değeri `200k` olduğunda otomatik `[1m]` işaretlemesi devre dışı kalır ve ayarlanmamış yuvalar boş kalır. Panodaki elle başlatma bloğu, yalnızca Fable yuvası ayarlanmışsa Fable değişkenini dışa aktarır. Yuva boşsa Fable modelini, bloğun yapıştırıldığı kabuktaki Claude Code seçer. |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`. Abonelikle yerel başlatmada `nativePassthrough` açık ve bağlam hesaplama modu 1M (varsayılan) ise otomatik işaretleme koşullarını karşılayan ayarlanmamış yuvalara yerel model atanır: Claude Code 2.1.354 veya üzeri sürümlerde `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]`, sürüm daha eski ya da bilinmiyorsa `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`. Fable için Claude Code 2.1.290 veya üzeri sürümlerde `claude-fable-5-2[1m]`, sürüm daha eski ya da bilinmiyorsa `claude-fable-5-1[1m]` kullanılır. `claudeCode.contextAccounting` değeri `200k` olduğunda otomatik `[1m]` işaretlemesi devre dışı kalır ve ayarlanmamış yuvalar boş kalır. Panodaki elle başlatma bloğu, yalnızca Fable yuvası ayarlanmışsa Fable değişkenini dışa aktarır. Yuva boşsa Fable modelini, bloğun yapıştırıldığı kabuktaki Claude Code seçer. |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex'in yönlendirilmiş bir takma ada ayarladığı katman yuvasının `/model` etiketi (örneğin `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`). Aynı çift launchd sistem ortamına ve kabuk kancasına da yazılır. Model kimliği takma ad olarak kalır. Kendi ayarladığınız yuva veya etiket değiştirilmez |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | `alwaysEnableEffort` açık olduğunda `1` (koşullu) |
 | `ENABLE_TOOL_SEARCH` | `claudeCode.toolSearch` ayarlandığında (koşullu; varsayılan olarak eklenmez, Claude Code'un kendi varsayılanı geçerlidir) |
@@ -86,6 +85,19 @@ kimlik bilgilerini yok sayar. Kabuğunuzda dışa aktardığınız bir değer, h
 kimlik doğrulama modunda her zaman geçerlidir. Bir API anahtarını kasıtlı olarak
 kullanmak için, onu bir proje dosyasında bırakmak yerine dışa aktarın (`export
 ANTHROPIC_API_KEY=...`).
+
+Aynı kural, bir proje dotenv dosyasının getirdiği diğer tüm değişkenler için de
+geçerlidir; örneğin projenin kendi araçları için tutulan bir `PORT` veya veritabanı
+URL'si. Doğrudan başlatılan Claude Code hiçbir zaman proje dotenv dosyası yüklemez;
+bu yüzden `ocx claude` bu değerleri hem yönlendirilen hem de yerel oturumun dışında
+tutar. OpenCodex kendi yapılandırma enterpolasyonu için bunları okumaya devam
+edebilir. Ajan oturumunun görmesi gereken bir değişkeni kabuğunuzda dışa aktarın. Projeye özel Claude Code ayarları için
+projenin `.claude/settings.json` dosyasındaki `env` bloğunu kullanın; Claude Code
+bunu kendisi uygular.
+Bu filtreleme, yayımlanan `ocx` başlatıcısının Bun çalışma zamanına verdiği değişken
+adı listesine dayanır. Doğrudan `bun src/cli/index.ts` ile başlatma veya listelenemeyecek
+kadar büyük bir ortam (Windows'ta 32.767 karakterlik ortam bloğu sınırına yakın) proje
+dotenv değerlerini yerinde bırakır; `OCX_*` adları hiçbir zaman filtrelenmez.
 
 ### Claude yönlendirmesi kapalıyken yerel geri dönüş
 
@@ -126,7 +138,7 @@ claude.ai girişinizi ve bağlayıcılarını da devre dışı bırakır. İkisi
 hangisini istediğiniz opencodex'in bakabileceği bir şeye bağlıdır, bu nedenle
 varsayılan olarak bunu yapar.
 
-**Bağlantı → Claude** altında **Kimlik doğrulama modu**'nu **Otomatik**
+**Rota → Claude** altında **Kimlik doğrulama modu**'nu **Otomatik**
 (varsayılan) olarak bırakın; opencodex her başlatmada karar verir:
 
 | Ne bulur? | Ne yapar? |
@@ -153,7 +165,7 @@ görüntüdür; `ocx claude` ise her zaman canlı olarak çözümler.
 
 ## Claude Desktop modları: ağ geçidi (varsayılan) ve first-party
 
-Birbirini dışlayan modlardan birini **Bağlantı → Claude Desktop → Bağlantı modu** bölümünden veya
+Birbirini dışlayan modlardan birini **Rota → Claude Desktop → Bağlantı modu** bölümünden veya
 `ocx claude desktop apply --first-party|--gateway` komutuyla seçin.
 
 ### Ağ geçidi (varsayılan)
@@ -183,7 +195,7 @@ vekilin ayarları üzerine yazılmaz. Mod değiştirince Desktop'ı tamamen kapa
 
 ### Claude Code CLI first-party
 
-Bağlantı → Claude bölümünde CLI anahtarını açın veya `ocx claude config set --first-party on` çalıştırın; kapatmak için `off` kullanın. Yerel vekil kullanılamıyorsa, CA hazırlanamazsa, ayarlar okunamazsa veya anahtarlar başka bir programa aitse açma isteği reddedilir. Kapatma yine de kaydedilir. Yalnız Desktop first-party açıkken terminalde tamamen yerel bağlantı için kabukta `NO_PROXY='*'` ayarlayın. Yukarıdaki hesap riski CLI için de geçerlidir. First-party açıkken OpenCodex, yerel MCP sunucularının (`*.localhost` adları dahil) vekili atlaması için `~/.claude/settings.json` içindeki `NO_PROXY` değerine `127.0.0.1`, `localhost`, `::1` ve `0.0.0.0` girdilerini de ekler; diğer `127.x` adreslerini kendiniz ekleyin. Mevcut bir `NO_PROXY` değerine yalnızca eksik girdiler eklenir; kapatıldığında önceki değer, OpenCodex onu kaydedebildiyse ve siz o zamandan beri değiştirmediyseniz geri yüklenir, aksi halde eklenen girdiler dahil mevcut değer korunur.
+Rota → Claude bölümünde CLI anahtarını açın veya `ocx claude config set --first-party on` çalıştırın; kapatmak için `off` kullanın. Yerel vekil kullanılamıyorsa, CA hazırlanamazsa, ayarlar okunamazsa veya anahtarlar başka bir programa aitse açma isteği reddedilir. Kapatma yine de kaydedilir. Yalnız Desktop first-party açıkken terminalde tamamen yerel bağlantı için kabukta `NO_PROXY='*'` ayarlayın. Yukarıdaki hesap riski CLI için de geçerlidir. First-party açıkken OpenCodex, yerel MCP sunucularının (`*.localhost` adları dahil) vekili atlaması için `~/.claude/settings.json` içindeki `NO_PROXY` değerine `127.0.0.1`, `localhost`, `::1` ve `0.0.0.0` girdilerini de ekler; diğer `127.x` adreslerini kendiniz ekleyin. Mevcut bir `NO_PROXY` değerine yalnızca eksik girdiler eklenir; kapatıldığında önceki değer, OpenCodex onu kaydedebildiyse ve siz o zamandan beri değiştirmediyseniz geri yüklenir, aksi halde eklenen girdiler dahil mevcut değer korunur.
 Claude yönlendirmesini kapatmak yönetilen vekil ayarlarını korur. Dinleyici çalışırken tüm Messages istekleri değiştirilmeden iletilir; durduğunda OpenCodex çalışana veya Desktop/CLI first-party kapatılana kadar doğrudan `claude` bağlanamaz. `ocx claude` yerel başlatması `NO_PROXY=*` değerini yalnızca yönetilen ayarlar varken ve yabancı bir HTTPS vekili miras alınmamışken ayarlar. Aksi halde yabancı vekili korur ve ayarlardaki kesmenin sürdüğünü bildirir: first-party özelliğini kapatın veya ayarı kaldırın.
 Arayüz okunamayan ayarları (unknown), opencodex belirteçli URL ile yabancı CA birleşimini (foreign: HTTPS_PROXY / NODE_EXTRA_CA_CERTS değerlerini elle düzeltin) ve Claude yönlendirmesi kapalıyken dinleyicinin istekleri değiştirmeden iletmeye devam etmesini (disabled: yeniden başlatmadan önce first-party modunu kapatın) ayırt eder. Dinleyici yoksa stopped; yönetilen CA ile port veya belirteç uyuşmuyorsa broken durumudur. First-party açıkken kesme kullanılamıyorsa stopped ve broken, routingOff uyarısını gösterir: Claude yönlendirmesi veya kesme kapalı ya da bu makine başka bir opencodex merkezinin istemcisidir; bu makinede yeniden etkinleştirin veya ayarları kaldırmak için first-party modunu kapatın. Kesme kullanılabilirken stopped opencodex uygulamasını başlatmayı, broken ise `ocx ensure` ya da yeniden başlatmayı önerir. Yalnız CLI açık ama vekil yoksa uygulanmadı, tek istemci açık ve vekil çalışıyorsa paylaşılan iletim, iki istemci kapalıyken vekil kalmışsa artık ayar uyarısı görünür.
 unknown, ayarların hâlâ opencodex vekiline işaret edip etmediğinin belirlenemediği anlamına gelir. Yabancı CA ile birlikte 127.0.0.1 üzerindeki belirteçsiz vekil local durumudur: sahipliği doğrulanamaz; artık kullanmıyorsanız ~/.claude/settings.json içindeki HTTPS_PROXY değerini kaldırın. disabled yalnızca ayarlar çalışan dinleyiciyle eşleşiyorsa geçerlidir; port veya belirteç farklıysa yönlendirme kapalı olsa bile broken görünür.
@@ -211,7 +223,7 @@ Linux'ta picker açıkça etkinleştirildiğinde, `certutil` kısıtlı picker C
 Picker modu açıkken Claude Desktop ağa OpenCodex üzerinden çıkar. OpenCodex durursa Desktop, tamamen yeniden
 başlatılana veya picker modu kapatılana kadar çevrimdışı kalır. Durumu `ocx claude desktop picker status`
 ile görün, güven adımını `ocx claude desktop picker trust` ile tekrarlayın veya `ocx claude desktop picker off`
-ile kapatın. Aynı açma-kapama denetimi **Bağlantı → Claude Desktop** kontrol panelinde de bulunur. Picker profili
+ile kapatın. Aynı açma-kapama denetimi **Rota → Claude Desktop** kontrol panelinde de bulunur. Picker profili
 seçildikten sonra Claude Desktop'ı tamamen kapatıp yeniden açın.
 
 Picker modu first-party'nin parçasıdır; bu nedenle [first-party hesap riski](#first-party-isteğe-bağlı)
@@ -225,7 +237,7 @@ Bu profil yalnızca ağ geçidi modunda Desktop'a yazılır.
 
 Claude Desktop, Claude Code'dan ayrı bir profil kullanır. Mevcut her rotayı dört
 aileden birine (Opus, Fable, Sonnet veya Haiku) yerleştirmek için kontrol
-panelinde **Bağlantı → Claude Desktop** sayfasını açın. Tüm rotalar yeni bir profilde
+panelinde **Rota → Claude Desktop** sayfasını açın. Tüm rotalar yeni bir profilde
 Opus ile başlar. İlk Opus rotası genel varsayılan olur ve boş olmayan her
 ailenin her zaman bir aile varsayılanı vardır.
 
@@ -292,7 +304,7 @@ ocx claude desktop bind claude-opus-4-6 native/gpt-6.1-sol
 ocx claude desktop unbind claude-opus-4-6
 ```
 
-veya kontrol panelinde **Bağlantı → Claude Desktop → Code sekmesi model bağlantıları**'nı kullanın. Bundan
+veya kontrol panelinde **Rota → Claude Desktop → Code sekmesi model bağlantıları**'nı kullanın. Bundan
 sonra Code sekmesinde **Sonnet 4.6** seçildiğinde istek `xai/grok-4.7` tarafından sunulur. Seçicide
 Anthropic etiketi görünmeye devam eder ve Claude Code'un sistem istemi modelin kendisine hâlâ o
 Claude modeli olduğunu söyler; bu yüzden normalde kullanmadığınız satırları tercih edin
@@ -328,6 +340,10 @@ yalnızca çalıştırılabilir Claude Code CLI `PATH` içinde bulunduğunda kur
 Claude Code yoksa veya sistem ortamı entegrasyonu etkin değilse başlangıç işlemi
 ve `ocx ensure`, OpenCodex tarafından eklenen kancayı kaldırır. Claude Desktop ayrı
 bir profil kullanır ve shell kancasının kurulmasını tetiklemez.
+
+Opus ve Sonnet yuvaları ayarlanmamışken paylaşılan değerler, proxy'nin bulduğu Claude Code sürümünü izler. Yeni bir kabuğun kendi `claude` komutu 2.1.354'ten eskiyse `claude-env.sh` o kabuğu `claude-opus-5-5[1m]` ve `claude-sonnet-5-5[1m]` değerlerine geçirir. Sürümü, Claude Code'u başlatmadan kurulu dosyalardan ve dosyanın yüklendiği andaki `PATH` değerine göre okur. Sürümü belirleyemezse paylaşılan değerler kalır. Ortamını yalnızca `launchctl` üzerinden alan uygulamalar her zaman paylaşılan değerleri kullanır. Böyle bir uygulama daha eski bir Claude Code çalıştırıyorsa iki yuvayı da OpenCodex'te ayarlayın. Kabuğunuzda dışa aktardığınız veya opencodex o anahtarı eklemeden önce `launchctl` ile ayarladığınız bir değer yine önceliklidir; önce onu değiştirin veya kaldırın.
+
+Her yuva ayrı ele alınır. `claude-env.sh` bir yuvayı yalnızca OpenCodex'te ayarlanmamışsa ve tam olarak otomatik değeri taşıyorsa değiştirir. Kendi dışa aktardığınız bir değer, otomatik değerle aynı olmadığı sürece korunur.
 
 Yapılandırmada `claudeCode.systemEnv: false` ile veya GUI anahtarıyla devre dışı
 bırakın. Bu özellik yalnızca macOS içindir; diğer platformlarda `ocx claude`
@@ -747,7 +763,7 @@ dönüştürür:
 
 | Messages girdisi | Responses çıktısı |
 | --- | --- |
-| Üst düzey `system` | `instructions` (`\n\n` ile birleştirilmiş metin blokları). Codex girişiyle GPT-6.2 Sol ve Astra için önbelleğe alınabilmesi amacıyla ilk `developer` mesajı olarak gönderilir |
+| Üst düzey `system` | `instructions` (`\n\n` ile birleştirilmiş metin blokları). Codex girişiyle GPT-6.2 Sol/Astra ve GPT-6.3 Astra için önbelleğe alınabilmesi amacıyla ilk `developer` mesajı olarak gönderilir |
 | `messages[].role: "system"` | Özgün konumlarında `developer` mesajlarına çevrilir |
 | Kullanıcı metni / görsel | `input_text` / `input_image` (base64 → veri URL'si) |
 | Asistan metni | `output_text` |
@@ -832,7 +848,7 @@ hemen temizler.
 
 ## GUI (Claude sayfası)
 
-Kontrol panelinde **Bağlantı → Claude**, Claude Code ayarlarını tek sayfada gösterir. **Claude Desktop**, **Bağlantı** altında ayrı bir sekmedir. Bağlantı genel görünümündeki Claude kartında da aynı bağlantı anahtarı bulunur.
+Kontrol panelinde **Rota → Claude**, Claude Code ayarlarını tek sayfada gösterir. **Claude Desktop**, **Rota** altında ayrı bir sekmedir. Rota genel görünümündeki Claude kartında da aynı bağlantı anahtarı bulunur.
 Sayfadaki denetimler yukarıdan aşağıya şu sıradadır:
 
 - **Claude Code CLI first-party** anahtarı.
@@ -871,11 +887,7 @@ veya `ANTHROPIC_AUTH_TOKEN` ayarlanmıştır. `ocx claude` kasıtlı olarak
 `ANTHROPIC_BASE_URL`, keşif, otomatik bağlam ve yapılandırılmış model yuvalarını
 enjekte eder — ancak asla `ANTHROPIC_API_KEY` enjekte etmez.
 
-**Modeller /model seçicisinde görünmüyor** —
-`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` değerinin ayarlandığını
-doğrulayın (`ocx claude` ile otomatik). `~/.claude/cache/gateway-models.json`
-konumundaki ağ geçidi model önbelleğini yenilemek için `ocx claude` komutunu
-çalıştırın. `claudeCode.enabled` değerinin `false` olmadığını kontrol edin.
+**Modeller /model seçicisinde görünmüyor** — `CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1` değerinin ayarlandığını doğrulayın (`ocx claude` ile otomatik). Ağ geçidini kullanmak istiyorsanız önce API sayfasında Messages'ı açın (`apiSurfaces.messages.enabled`) ve Claude yönlendirmenin etkin olduğunu doğrulayın (`claudeCode.enabled` değeri `false` olmamalı). Model listesi için açıkça ayarlanmış Messages değeri önceliklidir. Ayar belirtilmemişse eski davranış geçerlidir: `claudeCode.enabled` değeri `false` olmadığı sürece liste etkindir. `claudeCode.enabled` yönlendirmeyi bağımsız olarak kontrol eder. Ardından `ocx claude` komutunu çalıştırarak `~/.claude/cache/gateway-models.json` önbelleğini yenileyin.
 
 **Port değişikliğinden sonra eski ortam** — Proxy portu değiştiyse eski kabuklar
 eski bir `ANTHROPIC_BASE_URL` değerine sahip olabilir. Yeni bir terminal açın

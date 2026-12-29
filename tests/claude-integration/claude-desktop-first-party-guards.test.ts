@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -7,7 +7,7 @@ import {
   observeClaudeDesktopMode,
   resolveClaudeDesktopMode,
 } from "../../src/claude/desktop-first-party";
-import type { writeDesktop3pConfig } from "../../src/claude/desktop-3p";
+import { writeDesktop3pConfig as writeGateway, type writeDesktop3pConfig } from "../../src/claude/desktop-3p";
 import { handleManagementAPI } from "../../src/server/management-api";
 import { markSiblingStart, resetSiblingStartForTests } from "../../src/codex/sibling-start";
 import { syncEnabledClientIntegrations } from "../../src/server/management/config-routes";
@@ -55,7 +55,6 @@ async function dispatch(path: string, init: RequestInit, inputConfig: OcxConfig,
   return { status: response!.status, body: await response!.json() as Record<string, any> };
 }
 
-/** Apply the real gateway profile so Desktop's library holds our selected row. */
 async function applyGateway(): Promise<OcxConfig> {
   const applied = await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode: "gateway" }) }, config(), {
     fetchAllModels: async () => [],
@@ -160,7 +159,6 @@ test("owned first-party env keeps a pre-field install first-party, and a selecte
   expect(resolveClaudeDesktopMode(config(), firstPartyOnly)).toBe("first-party");
 
   const gateway = await applyGateway();
-  // The gateway apply removes the first-party env; put it back to model a hand-restored leftover.
   expect(applyDesktopFirstParty(config()).ok).toBe(true);
   const unmarked = { ...gateway, claudeCode: { ...gateway.claudeCode, desktopMode: undefined } };
   const both = observeClaudeDesktopMode(unmarked);
@@ -214,7 +212,6 @@ test("/api/sync never enters Desktop discovery for a first-party install", async
 for (const switchDuringDiscovery of [false, true]) {
   test(`roster update auto-apply ${switchDuringDiscovery ? "skips a switch to first-party during discovery" : "still rewrites the owned gateway profile"}`, async () => {
     const gateway = await applyGateway();
-    // Keep the saved profile but drop the explicit marker, so only the switch below can make it first-party.
     const live = { ...gateway, claudeCode: { ...gateway.claudeCode, desktopMode: undefined } } as OcxConfig;
     writeFileSync(join(root, "config.json"), JSON.stringify(live));
     const discovery = gatedDiscovery([{ provider: "mock", id: "keep", contextWindow: 123_000 }]);
@@ -260,4 +257,47 @@ test("roster update auto-apply never writes behind an explicit first-party marke
   expect(reply.status).toBe(200);
   expect(discovered).toBe(0);
   expect(writes).toEqual([]);
+});
+
+test("a late client-writers refusal of the first-party toggle reports the setting as it is on disk", async () => {
+  const live = config({ clientIntegrations: { grok: false, "claude-desktop": false }, claudeCode: { desktopMode: "first-party" } });
+  writeFileSync(join(root, "config.json"), JSON.stringify(live));
+  const result = await dispatch("/api/native-integrations/claude-desktop", { method: "PUT", body: JSON.stringify({ enabled: true }) }, live, {
+    ensureClaudeIntercept: async () => {
+      // Another process turns the integration off again while the intercept starts.
+      const now = persisted();
+      writeFileSync(join(root, "config.json"), JSON.stringify({ ...now, clientIntegrations: { ...now.clientIntegrations, "claude-desktop": false } }));
+      writeFileSync(join(root, "feature-safety.json"), JSON.stringify({ version: 1, disabled: ["client-writers"] }));
+      return { ok: true, state: { proxyPort: 10200, caCertPath: join(root, "claude-intercept", "ca.pem"), pickerProxyPort: null } };
+    },
+  });
+  expect(result.status).toBe(409);
+  expect(result.body.desiredEnabled).toBe(false);
+  expect(result.body.message).toContain("client-writers");
+});
+
+test.each([
+  ["apply", "gateway"], ["apply", "first-party"], ["toggle", "gateway"], ["toggle", "first-party"],
+] as const)("client-writers turned on during a dashboard %s in %s mode refuses and says the setting was kept", async (surface, mode) => {
+  const live = config({ clientIntegrations: { grok: false, "claude-desktop": false }, claudeCode: { desktopMode: mode } });
+  writeFileSync(join(root, "config.json"), JSON.stringify(live));
+  const switchOff = () => writeFileSync(join(root, "feature-safety.json"), JSON.stringify({ version: 1, disabled: ["client-writers"] }));
+  const deps: Parameters<typeof dispatch>[3] = {
+    fetchAllModels: async () => { switchOff(); return []; },
+    writeDesktop3pConfig: (...args) => { switchOff(); return writeGateway(...args); },
+    ensureClaudeIntercept: async () => {
+      switchOff();
+      return { ok: true, state: { proxyPort: 10200, caCertPath: join(root, "claude-intercept", "ca.pem"), pickerProxyPort: null } };
+    },
+  };
+  const result = surface === "apply"
+    ? await dispatch("/api/claude-desktop/apply", { method: "POST", body: JSON.stringify({ mode }) }, live, deps)
+    : await dispatch("/api/native-integrations/claude-desktop", { method: "PUT", body: JSON.stringify({ enabled: true }) }, live, deps);
+  expect(result.status).toBe(409);
+  const message = String(surface === "apply" ? result.body.error : result.body.message);
+  expect(message).toContain("on/off setting was left as it is");
+  expect(message).toContain("ocx safety enable client-writers");
+  expect(persisted().clientIntegrations?.["claude-desktop"]).toBeUndefined();
+  expect(existsSync(library)).toBe(false);
+  expect(existsSync(join(claudeDir, "settings.json"))).toBe(false);
 });

@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 54.
+Declared capabilities: 62.
 
 ### `ocx models price`
 
@@ -130,9 +130,114 @@ State-changing: yes. JSON mode: `payload`.
 
 - status reads by provider name; store/restore POST {name,action}. These move an existing secret between config and OS keychain; keep credential material out of transcripts.
 
+### `ocx batch submit`
+
+Usage: `ocx batch submit --model MODEL --prompt TEXT [--file FILE ...] [--dry-run [--output FILE]] [--json]`
+
+Submit independent text requests to the official OpenAI Batch API (opt-in; refuses agent-driven runs).
+
+State-changing: yes. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--model` | string | Native Batch-capable OpenAI model. |
+| `--prompt` | string | Shared instruction. |
+| `--file` | string | Explicit UTF-8 file; repeat for independent items. |
+| `--dry-run` | boolean | Preview without credentials or upload. |
+| `--output` | string | With --dry-run, save the exact JSONL to a new private file. |
+| `--json` | boolean | Print machine-readable results. |
+
+### `ocx batch review`
+
+Usage: `ocx batch review --input FILE --project PROJECT [--json]`
+
+Review an existing text-only Responses Batch JSONL file offline.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--input` | string | UTF-8 Responses Batch JSONL file. |
+| `--project` | string | OpenAI API project ID to bind to the review. |
+| `--json` | boolean | Print the review receipt as JSON for approval. |
+
+- The receipt records the SHA-256 of the exact bytes, item IDs, model, project, endpoint and completion window. Save it for approval.
+- Review needs no configuration, credential or network access.
+
+### `ocx batch approve`
+
+Usage: `ocx batch approve --input FILE --receipt RECEIPT --project PROJECT [--dry-run] [--json]`
+
+Approve reviewed text requests for the specified OpenAI API project in an operator terminal.
+
+State-changing: yes. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--input` | string | The exact JSONL file used for review. |
+| `--receipt` | string | JSON receipt saved from batch review. |
+| `--project` | string | OpenAI API project ID recorded in the receipt. |
+| `--dry-run` | boolean | Check the input and review receipt offline. |
+| `--json` | boolean | Print machine-readable results. |
+
+- Paid approval uses the active official OpenAI API key in the operator's local OpenCodex configuration. Standard input and standard error must be attached to a non-agent terminal. The confirmation defaults to No, and --json can redirect standard output.
+- The CLI rechecks both files after confirmation, pins upload and creation to the project, and makes one create attempt. Reconcile an unconfirmed create in the same project before considering a new submission.
+
+### `ocx batch list`
+
+Usage: `ocx batch list [--project PROJECT] [--after BATCH_ID] [--json]`
+
+Find OpenCodex batches in the same API project.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--project` | string | Pin the read to this OpenAI API project. |
+| `--after` | string | Cursor from the previous page. |
+| `--json` | boolean | Print machine-readable results. |
+
+### `ocx batch status`
+
+Usage: `ocx batch status BATCH_ID [--project PROJECT] [--json]`
+
+Read job state and request counts.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--project` | string | Pin the read to this OpenAI API project. |
+| `--json` | boolean | Print machine-readable results. |
+
+### `ocx batch results`
+
+Usage: `ocx batch results BATCH_ID [--project PROJECT] [--json]`
+
+Read output and errors by input ID.
+
+State-changing: no. JSON mode: `envelope`.
+
+Drives no management route.
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--project` | string | Pin the read to this OpenAI API project. |
+| `--json` | boolean | Print machine-readable results. |
+
 ### `ocx provider add`
 
-Usage: `ocx provider add <name> [--adapter <id>] [--base-url <url>] [--responses-path <path>] [--auth-mode <key|forward|oauth|local>] [--api-key <key>] [--api-key-transport <x-api-key|bearer>] [--default-model <id>] [--model <id> --text-only] [--google-tool-schema-policy <compatible|reject-lossy>] [--allow-private-network] [--set-default] [--force] [--sync | --live] [--json]`
+Usage: `ocx provider add <name> [--adapter <id>] [--base-url <url>] [--responses-path <path>] [--auth-mode <key|forward|oauth|local>] [--api-key <key>] [--api-key-transport <x-api-key|bearer>] [--default-model <id>] [--model <id> --text-only] [--google-tool-schema-policy <compatible|reject-lossy>] [--github-copilot-host <hostname>] [--allow-private-network] [--set-default] [--force] [--sync | --live] [--json]`
 
 Add a provider locally or explicitly to the running proxy.
 
@@ -154,6 +259,7 @@ State-changing: yes. JSON mode: `envelope`.
 | `--model` | string | Model for --text-only; requires that flag. |
 | `--text-only` | boolean | Declare text-only input for --model or the default model. |
 | `--google-tool-schema-policy` | string | Google adapter: compatible or reject-lossy. |
+| `--github-copilot-host` | string | github-copilot only: github.com or a <tenant>.ghe.com host. |
 | `--allow-private-network` | boolean | Permit a private upstream network. |
 | `--set-default` | boolean | Also select this provider as default. |
 | `--force` | boolean | Replace an existing provider. |
@@ -227,7 +333,7 @@ State-changing: yes. JSON mode: `envelope`.
 
 ### `ocx provider edit`
 
-Usage: `ocx provider edit <name> [--adapter <id>] [--base-url <url>] [--default-model <id|->] [--auth-mode <key|forward|oauth|local|->] [--note <text|->] [--api-key-transport <x-api-key|bearer|->] [--headers <json|->] [--enabled <on|off>] [--live-models <on|off>] [--retain-models <id,id|->] [--model <id> --text-only] [--xai-chat <on|off>] [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->] [--json]`
+Usage: `ocx provider edit <name> [--adapter <id>] [--base-url <url>] [--default-model <id|->] [--auth-mode <key|forward|oauth|local|->] [--note <text|->] [--api-key-transport <x-api-key|bearer|->] [--headers <json|->] [--enabled <on|off>] [--live-models <on|off>] [--retain-models <id,id|->] [--model <id> --text-only] [--xai-chat <on|off>] [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--github-copilot-host <hostname|->] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->] [--project <id|->] [--location <region|->] [--preserve-responses-reasoning <on|off|->] [--transient-retry <json|->] [--daybreak-model <id|->] [--model-context-window <model=tokens|model=-|->] [--openrouter-routing <json|->] [--model-openrouter-routing <model=json|model=-|->] [--auto-review-model <selector|->] [--auto-review-override <model=selector|model=-|->] [--restrict-to-local-interactive <on|off|->] [--quota-polling <on|off|->] [--account-pool-strategy <sticky-cache|round-robin|least-used|pinned|->] [--json]; ocx provider edit <name> --api-key-stdin [--json]`
 
 Patch an existing provider through the running proxy.
 
@@ -236,6 +342,9 @@ State-changing: yes. JSON mode: `payload`.
 | Method | Route |
 |---|---|
 | PATCH | `/api/providers` |
+| GET | `/api/providers/keys` |
+| POST | `/api/providers/keys` |
+| DELETE | `/api/providers/keys` |
 
 | Flag | Value | Meaning |
 |---|---|---|
@@ -254,13 +363,30 @@ State-changing: yes. JSON mode: `payload`.
 | `--xai-chat` | string | xai only: on uses Chat, off opts into Responses. |
 | `--allow-private-network` | string | on or off. |
 | `--model-context-tier` | string | Repeatable github-copilot model=default or model=long_context. |
+| `--github-copilot-host` | string | github-copilot only: github.com or a <tenant>.ghe.com host; - clears. |
 | `--json` | boolean | Emit the management receipt. |
 | `--upstream-http-version` | string | http1.1 pins HTTP/1.1; - clears the override. |
 | `--fast` | string | on or off; false is an explicit edit. |
 | `--context-window` | string | Positive safe integer provider context limit; - clears, zero is invalid. |
+| `--project` | string | Google Cloud project ID; - clears. |
+| `--location` | string | Google Cloud location; - clears. |
+| `--api-key-stdin` | boolean | Replace the active API key with one read from piped stdin. Cannot be combined with other edits, and never takes the key as an argument. |
+| `--preserve-responses-reasoning` | string | on or off: replay plaintext reasoning to a custom Responses endpoint; - clears. |
+| `--transient-retry` | string | JSON policy with enabled, attempts, holdMaxMs or overloadBackoff. Replaces the whole policy; - clears. |
+| `--daybreak-model` | string | openai only: concrete GPT model ID for Daybreak; - returns to Automatic. |
+| `--model-context-window` | string | Repeatable model=tokens. model=- removes one model; - clears all. |
+| `--openrouter-routing` | string | JSON object with order, only or allowFallbacks. Replaces the provider rule; - clears. |
+| `--model-openrouter-routing` | string | Repeatable model=<json>. model=- removes one model; - clears all. |
+| `--auto-review-model` | string | Provider-wide reviewer selector; - clears. Not available for openai. |
+| `--auto-review-override` | string | Repeatable model=selector. model=- removes one model; - clears all. Not available for openai. |
+| `--restrict-to-local-interactive` | string | Antigravity CLI (ACP) only: on or off; - clears. |
+| `--quota-polling` | string | Antigravity CLI (ACP) only: on or off; - clears. |
+| `--account-pool-strategy` | string | Antigravity CLI (ACP) only: sticky-cache, round-robin, least-used or pinned; - clears. |
 
 - At least one edit is required; only supplied fields are patched. update is an existing alias. Use provider show only for local state, not as proof of the live write.
 - Management errors use safe fixed provider diagnostics; catalog failures retain the saved receipt and a nonzero exit.
+- A field value the CLI or the target refuses exits 2 and saves nothing.
+- --api-key-stdin uses the key pool endpoints. It activates the new key, confirms that, then removes the key that was active before; other pool keys stay. If a step after storing the key does not finish, it exits 1 and the JSON result has success:false with a problem code. It refuses environment and keychain references; use account add-key for those.
 
 ### `ocx provider test`
 
@@ -302,6 +428,23 @@ State-changing: no. JSON mode: `payload`.
 | `--json` | boolean | Emit the quota report. |
 
 - Reads quota observations without changing operator settings. Cache misses may probe upstream even without --refresh; --refresh bypasses the cache and updates observations. This GET is not the POST account-refresh operation.
+- With an openai-apikey key, openaiPrepaidBalance reports the OpenAI API prepaid balance: status available with remaining USD and updatedAt, or status unavailable with a reason and no amount. billingUrl opens OpenAI Billing. Never read unavailable as zero.
+
+### `ocx provider daybreak-models`
+
+Usage: `ocx provider daybreak-models [--json]`
+
+List concrete models confirmed for Daybreak Blue by eligible Codex login accounts.
+
+State-changing: no. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/providers/daybreak-models` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--json` | boolean | Emit the confirmed model IDs as JSON. |
 
 ### `ocx provider presets`
 
@@ -650,6 +793,27 @@ State-changing: no. JSON mode: `payload`.
 |---|---|---|
 | `--json` | boolean | Emit recentArrivals grouped by provider. |
 
+### `ocx models acknowledge`
+
+Usage: `ocx models acknowledge (<provider/model>... | --provider <name>) [--json]`
+
+Clear chosen models, or all of one provider's models, from the recent arrivals.
+
+State-changing: yes. JSON mode: `envelope`.
+
+| Method | Route |
+|---|---|
+| GET | `/api/model-discovery` |
+| POST | `/api/model-discovery/acknowledge` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--provider` | string | Acknowledge every recent arrival of this provider; exclusive with named models. |
+| `--json` | boolean | Emit acknowledged ids, the remaining count and the catalog outcome. |
+
+- Names are the provider/model form printed by models new-arrivals, from one provider per command. A model that is not a recent arrival, or an unknown provider, is refused with exit 4 and nothing is changed.
+- Acknowledging does not enable, disable or select a model. The list is read back, and an unconfirmed write exits 1. So does a failed, pending or degraded catalog refresh, although the arrivals are already cleared; run ocx sync instead of repeating the command.
+
 ### `ocx models discover`
 
 Usage: `ocx models discover <provider> [--json]`
@@ -756,7 +920,7 @@ State-changing: no. JSON mode: `payload`.
 
 ### `ocx models shadow set`
 
-Usage: `ocx models shadow set [model|-] [--enabled <on|off>] [--json]`
+Usage: `ocx models shadow set [model|-] [--enabled <on|off>] [--follow-conversation <provider=model,...|off>] [--json]`
 
 Set the shadow-call model or enabled state.
 
@@ -769,9 +933,11 @@ State-changing: yes. JSON mode: `payload`.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--enabled` | string | on or off; takes a value. |
+| `--follow-conversation` | string | provider=model pairs, or off; takes a value. |
 | `--json` | boolean | Emit the settings receipt. |
 
-- At least a model or --enabled is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.
+- At least a model, --enabled or --follow-conversation is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.
+- --follow-conversation sends a helper call to the model mapped to the provider of its conversation's last ordinary turn; unknown conversations keep the fixed model.
 
 ### `ocx models auto-review status`
 

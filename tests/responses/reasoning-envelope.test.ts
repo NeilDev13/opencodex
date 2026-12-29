@@ -5,8 +5,10 @@ import { anthropicToResponsesBody, anthropicToResponsesTranslation } from "../..
 import { decodeReasoningEnvelope, encodeReasoningEnvelope, OCX_REASONING_PREFIX, type ReasoningEnvelope } from "../../src/responses/reasoning-envelope";
 import { responsesJsonToAnthropicMessage, responsesSseToAnthropicSse } from "../../src/claude/outbound";
 import { createTranslatorBudget, TranslatorBudgetExceededError, translatorObservedBufferSnapshot } from "../../src/lib/translator-budget";
-import { jsonUtf8Bytes } from "../../src/lib/json-byte-size";
+import { jsonUtf8Bytes, jsonUtf8BytesWithoutStringValues } from "../../src/lib/json-byte-size";
 import * as budgets from "../../src/lib/translator-budget";
+import * as internalRequests from "../../src/server/claude-internal-request";
+import * as requestBodies from "../../src/server/request-decompress";
 
 describe("reasoning and tool/result envelopes", () => {
   test("preserves ordered thinking blocks and genuine signatures", () => {
@@ -116,7 +118,6 @@ describe("late reasoning signatures keep Responses item indexes unique", () => {
           const events = wire.split("\n").filter(line => line.startsWith("data: {")).map(line => JSON.parse(line.slice(6)));
           const added = events.filter(event => event.type === "response.output_item.added");
           const done = events.filter(event => event.type === "response.output_item.done");
-          // A client keyed by output_index must never lose an open block to another ID.
           expect(new Set(added.map(event => event.output_index)).size).toBe(added.length);
           expect(added.map(event => event.output_index)).toEqual(added.map((_, i) => i));
           for (const event of added) {
@@ -198,7 +199,6 @@ describe("pending signature terminal safety", () => {
   }
   for (const afterOutput of [false, true]) {
     test(`malformed tool termination preserves signature afterOutput=${afterOutput}`, async () => {
-      /** Emit an invalid call followed by a provider signature and explicit call end. */
       async function* upstream(): AsyncGenerator<AdapterEvent> {
         yield { type: "tool_call_start", id: "call_malformed", name: "read" };
         yield { type: "tool_call_delta", arguments: "{" };
@@ -220,7 +220,6 @@ describe("pending signature terminal safety", () => {
   }
   for (const afterOutput of [false, true]) {
     test(`undeclared tool termination preserves signature afterOutput=${afterOutput}`, async () => {
-      /** Retain a completed allowed call while rejecting a later undeclared call. */
       async function* upstream(): AsyncGenerator<AdapterEvent> {
         yield { type: "tool_call_start", id: "call_allowed", name: "read" };
         yield { type: "tool_call_delta", arguments: "{}" };
@@ -527,7 +526,6 @@ describe("hidden thinking while a tool remains open", () => {
     } finally { release.resolve(); budget.dispose(); }
   });
 
-  /** Exercise hidden blocks between argument fragments without allowing thinking to issue a call. */
   async function checkHiddenTool(blocks: number, ending: typeof endings[number], afterOutput: boolean) {
     const usage = { inputTokens: 1, outputTokens: 1 };
     async function* upstream(): AsyncGenerator<AdapterEvent> {
@@ -710,7 +708,7 @@ describe("reasoning allocation admission", () => {
       expect(budgets.translatorLiveBudgetCountForTests()).toBe(beforeCount);
     } finally { factory.mockRestore(); upstream.mockRestore(); reserve.mockRestore(); charge.mockRestore(); budget.dispose(); }
   });
-  test("final request-copy admission returns 413 before serialization and disposes the budget", async () => {
+  test("a refused body copy returns 413 before the internal request exists and leaves nothing charged", async () => {
     const { handleClaudeMessages } = await import("../../src/server/claude-messages");
     const request = new Request("http://localhost/v1/messages", {
       method: "POST", headers: { "content-type": "application/json" },
@@ -719,10 +717,10 @@ describe("reasoning allocation admission", () => {
     const beforeBytes = budgets.translatorObservedBufferSnapshot().currentBytes;
     const beforeCount = budgets.translatorLiveBudgetCountForTests();
     const budget = budgets.createTranslatorBudget({ maxTurnBytes: 512 });
-    const reserve = spyOn(budget, "reserveTransient");
     const charge = spyOn(budget, "chargeRetained");
+    const reserve = spyOn(budget, "reserveTransient");
     const factory = spyOn(budgets, "createTranslatorBudget").mockReturnValue(budget);
-    const stringify = spyOn(JSON, "stringify");
+    const attach = spyOn(requestBodies, "attachParsedRequestBody");
     const upstream = spyOn(globalThis, "fetch").mockImplementation(async () => { throw new Error("unexpected upstream dispatch"); });
     try {
       const response = await handleClaudeMessages(request, { port: 0, providers: {} }, { model: "", provider: "" });
@@ -730,46 +728,56 @@ describe("reasoning allocation admission", () => {
       expect(await response.json()).toMatchObject({ type: "error", error: { type: "request_too_large", code: "translation_buffer_limit" } });
       expect(charge.mock.calls.filter(([, scope]) => scope.kind === "request_copies")).toHaveLength(1);
       expect(reserve.mock.calls.filter(([, scope]) => scope.kind === "request_copies")).toHaveLength(1);
-      expect(stringify.mock.calls.some(([value]) => value && typeof value === "object" && "input" in value)).toBe(false);
+      expect(budget.snapshot().overflows).toBe(1);
+      expect(attach).not.toHaveBeenCalled();
       expect(upstream).not.toHaveBeenCalled();
       expect(budgets.translatorObservedBufferSnapshot().currentBytes).toBe(beforeBytes);
       expect(budgets.translatorLiveBudgetCountForTests()).toBe(beforeCount);
-    } finally {
-      factory.mockRestore(); stringify.mockRestore(); upstream.mockRestore();
-      reserve.mockRestore(); charge.mockRestore(); budget.dispose();
-    }
+    } finally { factory.mockRestore(); attach.mockRestore(); upstream.mockRestore(); charge.mockRestore(); reserve.mockRestore(); budget.dispose(); }
   });
 
-  test("successful Request construction retains only its UTF-8 body after releasing temporary copies", async () => {
+  test("the internal request carries a separate, unserialized copy charged on top of the translated body", async () => {
     const { handleClaudeMessages } = await import("../../src/server/claude-messages");
+    const examples = Array.from({ length: 20_000 }, () => []);
+    const incoming = JSON.stringify({ model: "fixture/model", messages: [{ role: "user", content: "hello" }],
+      tools: [{ name: "tool", input_schema: { type: "object", examples } }] });
     const request = new Request("http://localhost/v1/messages", {
-      method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ model: "fixture/model", messages: [{ role: "user", content: "hello" }] }),
+      method: "POST", headers: { "content-type": "application/json" }, body: incoming,
     });
-    const budget = budgets.createTranslatorBudget({ maxTurnBytes: 4096 });
-    const originalCharge = budget.chargeRetained.bind(budget);
-    const copies: Array<{ bytes: number; before: number; after: number }> = [];
-    const charge = spyOn(budget, "chargeRetained").mockImplementation((bytes, scope) => {
-      const before = budget.snapshot().currentBytes;
-      originalCharge(bytes, scope);
-      if (scope.kind === "request_copies") copies.push({ bytes, before, after: budget.snapshot().currentBytes });
-    });
-    const reserve = spyOn(budget, "reserveTransient");
+    const budget = budgets.createTranslatorBudget();
     const factory = spyOn(budgets, "createTranslatorBudget").mockReturnValue(budget);
     const stringify = spyOn(JSON, "stringify");
+    let handoff: { body: unknown; charged: number; serialized: boolean } | undefined;
+    let chargedBefore = 0;
+    const originalCreate = internalRequests.createTranslatedMessagesRequest;
+    const create = spyOn(internalRequests, "createTranslatedMessagesRequest").mockImplementation((...args) => {
+      chargedBefore = budget.snapshot().currentBytes;
+      return originalCreate(...args);
+    });
+    const originalAttach = requestBodies.attachParsedRequestBody;
+    const attach = spyOn(requestBodies, "attachParsedRequestBody").mockImplementation((target, body) => {
+      handoff = { body, charged: budget.snapshot().currentBytes,
+        serialized: stringify.mock.calls.some(([value]) => value && typeof value === "object" && "input" in value) };
+      originalAttach(target, body);
+    });
     try {
       const response = await handleClaudeMessages(request, { port: 0, providers: {} }, { model: "", provider: "" });
-      expect(response.status).toBe(404); // Serialization succeeded; the synthetic model is deliberately absent.
+      expect(response.status).toBe(404); // The handoff succeeded; the synthetic model is deliberately absent.
       await response.text();
-      const serialized = stringify.mock.calls.find(([value]) => value && typeof value === "object" && "input" in value)?.[0];
-      expect(serialized).toBeDefined();
-      const expected = Buffer.byteLength(JSON.stringify(serialized));
-      expect(copies).toHaveLength(2);
-      expect(copies[1]!.bytes).toBe(expected);
-      expect(copies[1]!.before).toBe(copies[0]!.after);
-      expect(reserve.mock.calls.filter(([, scope]) => scope.kind === "request_copies").map(([bytes]) => bytes)).toEqual([3 * expected]);
+      expect(attach).toHaveBeenCalledTimes(1);
+      expect(handoff!.serialized).toBe(false);
+      const translated = create.mock.calls[0]![1];
+      expect(handoff!.body).toEqual(translated);
+      const containers = (value: unknown): object[] => value && typeof value === "object"
+        ? [value, ...Object.values(value).flatMap(containers)] : [];
+      const source = new Set(containers(translated));
+      expect(source.size).toBeGreaterThan(examples.length);
+      expect(containers(handoff!.body).filter(container => source.has(container))).toHaveLength(0);
+      expect(chargedBefore).toBeGreaterThan(Buffer.byteLength(incoming));
+      expect(chargedBefore).toBeLessThan(Buffer.byteLength(incoming) + 2 * jsonUtf8Bytes(translated));
+      expect(handoff!.charged - chargedBefore).toBe(3 * jsonUtf8BytesWithoutStringValues(translated));
       expect(budget.snapshot().currentBytes).toBe(0);
-    } finally { stringify.mockRestore(); factory.mockRestore(); reserve.mockRestore(); charge.mockRestore(); budget.dispose(); }
+    } finally { stringify.mockRestore(); factory.mockRestore(); create.mockRestore(); attach.mockRestore(); budget.dispose(); }
   });
 
   for (const event of [

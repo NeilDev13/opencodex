@@ -20,6 +20,7 @@ import { handleManagementAPI } from "../../src/server/management-api";
 import { decodeRequestErrorResponse } from "../../src/server/responses/core";
 import { serializedJsonByteLength } from "../../src/server/json-serialized-bytes";
 import type { OcxConfig } from "../../src/types";
+import { fixturePath } from "../helpers/repo-root";
 
 const PAYLOAD = { model: "gpt-5.5", input: "hello", stream: true };
 const PAYLOAD_BYTES = new TextEncoder().encode(JSON.stringify(PAYLOAD));
@@ -217,8 +218,6 @@ describe("decodeRequestBody", () => {
     // 100MB is over the old limit and under the current one, so it must now decode.
     const OLD_CAP = 64 * 1024 * 1024;
     const between = new Uint8Array(OLD_CAP + 36 * 1024 * 1024); // ~100MB, < MAX_DECOMPRESSED_BODY_BYTES
-    // Screenshot payloads barely compress, so the body is random bytes, not zeros: an all-zero body
-    // compresses 32,000:1, which the compression-ratio bound (#3023) rightly refuses as a bomb.
     for (let offset = 0; offset < between.byteLength; offset += 65_536) crypto.getRandomValues(between.subarray(offset, offset + 65_536));
     expect(between.byteLength).toBeGreaterThan(OLD_CAP);
     expect(between.byteLength).toBeLessThan(MAX_DECOMPRESSED_BODY_BYTES);
@@ -238,7 +237,6 @@ describe("configurable inbound body limit (Issue #3573)", () => {
   });
 
   test("the opt-in raises the limit for the 922k-context case", () => {
-    // The value #3573 asked for: 512 MiB, which is also the ceiling.
     expect(resolveInboundBodyLimitBytes(512 * 1024 * 1024)).toBe(512 * 1024 * 1024);
     expect(resolveInboundBodyLimitBytes(300 * 1024 * 1024)).toBe(300 * 1024 * 1024);
     expect(resolveInboundBodyLimitBytes(300 * 1024 * 1024)).toBeGreaterThan(MAX_DECOMPRESSED_BODY_BYTES);
@@ -280,7 +278,6 @@ describe("configurable inbound body limit (Issue #3573)", () => {
     const response = decodeRequestErrorResponse(error, "responses");
     expect(response.status).toBe(413);
     const payload = await response.json() as { error: { message: string; code: string } };
-    // #4112 classifies the UPSTREAM 413 on this same surface as context_length_exceeded.
     expect(payload.error.code).toBe("inbound_body_too_large");
     expect(payload.error.code).not.toBe("context_length_exceeded");
     // The diagnostic has to say whose limit it is and which key moves it, or the operator
@@ -631,7 +628,43 @@ describe("readJsonRequestBody", () => {
   });
 });
 
+describe("large JSON wire buffers", () => {
+  const threshold = 2 * 1024 * 1024;
+  const text = "a".repeat(threshold + 73);
+  const bytes = new TextEncoder().encode(JSON.stringify({ text }));
+  function request(length: number) {
+    let offset = 0;
+    return new Request("http://localhost/v1/responses", {
+      method: "POST",
+      headers: { "content-length": String(length) },
+      body: new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (offset >= bytes.length) return controller.close();
+          controller.enqueue(bytes.subarray(offset, offset + 65537));
+          offset += 65537;
+        },
+      }),
+    });
+  }
+
+  test("reads exactly the delivered bytes even when growth crosses the declaration", async () => {
+    for (const length of [threshold, bytes.length, bytes.length + 4096]) {
+      expect(await readBoundedJsonRequestBody(request(length), 3 * threshold)).toEqual({ text });
+    }
+    await expect(readBoundedJsonRequestBody(request(threshold), threshold))
+      .rejects.toBeInstanceOf(DecompressedBodyTooLargeError);
+  });
+});
+
 describe("serializedJsonByteLength", () => {
+  test("counts long strings without losing escape or surrogate semantics", () => {
+    const prefix = "A".repeat(2 * 1024 * 1024);
+    for (const suffix of ["", "é漢字😀", "\ud800", "\udc00", "\u0000\n", '"', "\\"]) {
+      const value = [prefix + suffix];
+      expect(serializedJsonByteLength(value)).toBe(Buffer.byteLength(JSON.stringify(value), "utf8"));
+    }
+  });
+
   test("matches the UTF-8 length of JSON.stringify for parsed JSON", () => {
     const sources = [
       "null", "true", "false", "0", "-0", "1e20", "1e400", "-1e400", "0.1", "1.5e-7", "123456789012345678901234567890",
@@ -673,5 +706,36 @@ describe("a parsed body bound to its own request (#8600)", () => {
     expect(await child.json()).toEqual({ model: "b/m", input: "hi" });
     expect(takeParsedRequestBody(original)).toEqual({ body: parsed });
     expect(takeParsedRequestBody(original)).toBeUndefined();
+  });
+});
+
+describe("readBoundedJsonRequestBody wire copy release", () => {
+  // The measurement runs in a fresh process: see the fixture for why a shared process cannot hold it.
+  test("releases compressed wire bytes before JSON.parse while preserving facts and budget accounting", () => {
+    const run = Bun.spawnSync({ cmd: [process.execPath, fixturePath("request-decompress-wire-release.ts")], stdout: "pipe", stderr: "pipe" });
+    expect(run.stderr.toString()).toBe("");
+    expect(run.exitCode).toBe(0);
+    const result = JSON.parse(run.stdout.toString().trim()) as {
+      parsed: unknown; expected: unknown; compressedBytes: number; decodedBytes: number; weakRawSeen: boolean;
+      rawAliveDuringDecode: boolean | null; rawAliveDuringParse: boolean | null; facts: unknown;
+      budget: { currentBytes: number; highWaterBytes: number }; inboundReservedBytes: number;
+    };
+    expect(result.compressedBytes).toBeGreaterThan(0);
+    expect(result.compressedBytes).toBeLessThan(64 * 1024);
+    expect(result.parsed).toEqual(result.expected);
+    expect(result.weakRawSeen).toBe(true);
+    expect(result.rawAliveDuringDecode).toBe(false);
+    expect(result.rawAliveDuringParse).toBe(false);
+    expect(result.facts).toEqual({
+      wireBytes: result.compressedBytes,
+      encoding: "zstd",
+      decodedBytes: result.decodedBytes,
+      receiveMs: expect.any(Number),
+    });
+    expect(result.budget).toMatchObject({
+      currentBytes: result.decodedBytes,
+      highWaterBytes: result.compressedBytes + result.decodedBytes * 3,
+    });
+    expect(result.inboundReservedBytes).toBe(Math.max(result.compressedBytes, result.decodedBytes));
   });
 });

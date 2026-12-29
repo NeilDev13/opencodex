@@ -144,7 +144,7 @@ describe("ocx link", () => {
         ...statusResponse,
         links: statusResponse.links.map(link => ({ ...link, ...NO_PARITY })),
       });
-      expect(calls[0]?.url).toBe("http://127.0.0.1:19101/api/link/status?compatibility=1&diagnostics=1&children=1&transport=1&traffic=1&routes=1&relayHealth=1");
+      expect(calls[0]?.url).toBe("http://127.0.0.1:19101/api/link/status?compatibility=1&diagnostics=1&children=1&transport=1&traffic=1&routes=1&relayHealth=1&lease=1&routing=1");
       expect(new Headers(calls[0]?.init?.headers).get("x-opencodex-api-key")).toBe("ocx_admin_test-token");
     } finally {
       output.restore();
@@ -288,6 +288,8 @@ describe("ocx link", () => {
       "link add",
       "link port",
       "link issue",
+      "link renew",
+      "link override",
       "link status",
       "link diagnostics",
       "link revoke",
@@ -297,4 +299,17 @@ describe("ocx link", () => {
       "link routes", "link routes add", "link routes remove", "link routes order", "link operations", "link operations resolve", "link activity clear",
     ]);
   });
+});
+
+test("a request refused beside a config file from a later build names the cause, never the server's text", async () => {
+  const output = captureOutput();
+  try {
+    const code = await runLinkCommand(["issue", "--alias", "child-home", "--tunnel-port", "19200"], {
+      baseUrl: "http://127.0.0.1:10100", readAdminToken: () => "admin-token",
+      fetchImpl: fakeFetch({ error: "/private/config.json was written by newer version", code: "CONFIG_NEWER_VERSION" }, [], 409),
+    });
+    expect(code).not.toBe(0);
+    expect(output.stderr.join("\n")).toContain("Link management request failed (409): config_newer_version");
+    expect(output.stderr.join("\n")).not.toContain("/private/");
+  } finally { output.restore(); }
 });

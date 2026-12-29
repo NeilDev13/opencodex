@@ -1,3 +1,4 @@
+import { OAuthTokenEndpointError, reportRotatedToken, sendTokenRequest, type ReportRotatedToken } from "./credential-protocol/exchange";
 import type { OAuthController, OAuthCredentials } from "./types";
 import { generatePKCE } from "./pkce";
 import { captureM365BrowserCode } from "./m365-copilot-browser";
@@ -26,16 +27,18 @@ export function m365CopilotAuthorizationUrl(challenge: string, state: string): s
   return url.toString();
 }
 
-async function exchangeM365Token(parameters: Record<string, string>, signal?: AbortSignal): Promise<OAuthCredentials> {
-  const response = await fetch(AUTHORITY + "/token", {
+async function exchangeM365Token(parameters: Record<string, string>, signal?: AbortSignal, onRotated?: ReportRotatedToken): Promise<OAuthCredentials> {
+  const response = await sendTokenRequest(AUTHORITY + "/token", {
     method: "POST", redirect: "error", headers: { "content-type": "application/x-www-form-urlencoded" },
     body: new URLSearchParams({ client_id: M365_COPILOT_CLIENT_ID, scope: SCOPE, ...parameters }),
     signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
   });
   const body = await response.json().catch(() => null) as Record<string, unknown> | null;
   const refresh = typeof body?.refresh_token === "string" ? body.refresh_token : parameters.refresh_token;
+  if (response.ok && body && parameters.refresh_token) await reportRotatedToken(body.refresh_token, parameters.refresh_token, onRotated);
   if (!response.ok || typeof body?.access_token !== "string" || typeof refresh !== "string") {
     const code = body?.error === "invalid_grant" ? "invalid_grant" : body?.error === "access_denied" ? "access_denied" : "token_request_failed";
+    if (!response.ok) throw new OAuthTokenEndpointError(response.status, typeof body?.error === "string" ? body.error : undefined, "Microsoft 365 Copilot OAuth " + code);
     throw new Error("Microsoft 365 Copilot OAuth " + code);
   }
   const claims = m365CopilotClaims(body.access_token);
@@ -47,11 +50,17 @@ async function exchangeM365Token(parameters: Record<string, string>, signal?: Ab
 export async function loginM365Copilot(ctrl: OAuthController): Promise<OAuthCredentials> {
   const { verifier, challenge } = await generatePKCE();
   const state = crypto.randomUUID();
-  const { code, m365 } = await captureM365BrowserCode(m365CopilotAuthorizationUrl(challenge, state), state, ctrl);
-  const credential = await exchangeM365Token({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: M365_COPILOT_REDIRECT_URI }, ctrl.signal);
+  const { m365, credential } = await captureM365BrowserCode(m365CopilotAuthorizationUrl(challenge, state), state, ctrl, {
+    // Exchange before reading the web session so its account can be checked against the token.
+    exchange: (code, signal) => exchangeM365Token({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: M365_COPILOT_REDIRECT_URI }, signal),
+    rosterWaitMs: 10_000,
+  });
+  if (!credential) throw new Error("Microsoft 365 Copilot login missing its token exchange");
   if (credential.accountId?.toLowerCase() !== m365.accountId.toLowerCase()) throw new Error("Microsoft 365 Copilot web sign-in account mismatch");
   return { ...credential, m365 };
 }
-export function refreshM365CopilotToken(refresh: string, signal?: AbortSignal): Promise<OAuthCredentials> {
-  return exchangeM365Token({ grant_type: "refresh_token", refresh_token: refresh }, signal);
+export function refreshM365CopilotToken(
+  refresh: string, signal?: AbortSignal, _credential?: OAuthCredentials, _accountId?: string, onRotated?: ReportRotatedToken,
+): Promise<OAuthCredentials> {
+  return exchangeM365Token({ grant_type: "refresh_token", refresh_token: refresh }, signal, onRotated);
 }

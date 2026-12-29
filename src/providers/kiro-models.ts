@@ -15,9 +15,15 @@ export const KIRO_MODELS = [
   // 261118 preemptive: GPT-6.2 Sol and Astra (mirror Kiro's GPT-6.1 Sol seed; provider listing unverified).
   "gpt-6.2-sol",
   "gpt-6.2-astra",
+  // 261212 preemptive: GPT-6.3 Astra (mirrors Kiro's GPT-6.1 Sol seed; provider listing unverified).
+  "gpt-6.3-astra",
+  // 261222 preemptive: Kiro has not listed these; mirror the corresponding 5.5 rows.
+  "claude-sonnet-5.6",
   // Listed on kiro.dev/docs/models (2026-10-24).
   "claude-sonnet-5.5",
   "claude-sonnet-5",
+  // 261222 preemptive: mirrors Opus 5.5 until Kiro publishes the model.
+  "claude-opus-5.6",
   // Listed on kiro.dev/docs/models (2026-10-24).
   "claude-opus-5.5",
   "claude-opus-5",
@@ -38,10 +44,8 @@ export const KIRO_MODELS = [
   "qwen3-coder-next",
 ];
 
-// Per-model context windows as documented on Kiro's official model catalog
-// (https://kiro.dev/docs/models/ — "Quick comparison", page updated 2026-09-25).
-// "Auto" is a router with no fixed window on Kiro's table, so it is intentionally omitted.
-// GPT-5.6 accepts 1M tokens; requests above 272K bill at double the listed rate (two-tier pricing).
+// Per-model context windows as documented on Kiro's official model catalog (https://kiro.dev/docs/models/
+// — "Quick comparison", page updated 2026-09-25).
 export const KIRO_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
   "gpt-5.6-sol": 1_000_000,
   "gpt-5.6-terra": 1_000_000,
@@ -52,8 +56,11 @@ export const KIRO_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
   "gpt-6.1-terra": 272_000,
   "gpt-6.2-sol": 272_000,
   "gpt-6.2-astra": 272_000,
+  "gpt-6.3-astra": 272_000,
+  "claude-sonnet-5.6": 1_000_000,
   "claude-sonnet-5.5": 1_000_000,
   "claude-sonnet-5": 1_000_000,
+  "claude-opus-5.6": 1_000_000,
   "claude-opus-5.5": 1_000_000,
   "claude-opus-5": 1_000_000,
   "claude-opus-4.8": 1_000_000,
@@ -74,10 +81,8 @@ export const KIRO_MODEL_CONTEXT_WINDOWS: Record<string, number> = {
 
 const KIRO_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 
-// The GPT-5.6 family (sol/terra/luna) and claude-opus-5 send these values through Kiro's verified
-// native effort fields (`reasoning.effort` for the GPT-5.6 models, `output_config.effort` for
-// claude-opus-5). Other models map them to bounded thinking instructions until their native
-// effort support is verified.
+// The GPT-5.6 family (sol/terra/luna) and claude-opus-5 send these values through Kiro's verified native
+// effort fields (`reasoning.effort` for the GPT-5.6 models, `output_config.effort` for claude-opus-5).
 export const KIRO_MODEL_REASONING_EFFORTS: Record<string, string[]> = Object.fromEntries(
   KIRO_MODELS.map(id => [id, KIRO_REASONING_EFFORTS]),
 );

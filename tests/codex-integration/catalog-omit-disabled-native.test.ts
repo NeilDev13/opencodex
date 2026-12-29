@@ -202,6 +202,15 @@ test("retained sync and serve-options omit the same rows without changing routed
     const response = await fetch(new URL("/v1/models?client_version=0.160.0", server.url));
     expect(response.status).toBe(200);
     const live = await response.json() as RawCatalog;
+    for (const path of ["/v1/models", "/backend-api/codex/models"]) {
+      const catalogResponse = await fetch(new URL(`${path}?client_version=0.177.0`, server.url));
+      expect(catalogResponse.status).toBe(200);
+      expect(catalogResponse.headers.get("etag")).toBeNull();
+      expect(catalogResponse.headers.get("x-models-etag")).toBeNull();
+      const catalog = await catalogResponse.json() as RawCatalog;
+      expect(Array.isArray(catalog.models)).toBe(true);
+      expect(catalog.models?.find(row => row.slug === "fixture/model")).toBeDefined();
+    }
     for (const catalog of [read(), live, JSON.parse(readFileSync(join(home.codexHome, "models_cache.json"), "utf8"))]) {
       expect(catalog.models?.some((row: RawEntry) => row.slug === "gpt-5.5")).toBe(false);
       expect(catalog.models?.find((row: RawEntry) => row.slug === "fixture/model")).toMatchObject({
@@ -209,7 +218,7 @@ test("retained sync and serve-options omit the same rows without changing routed
       });
     }
   } finally { await server.stop(true); }
-});
+}, 60_000);
 
 test("disabled native requests still use the same direct routing decision", () => {
   const destination = (next: OcxConfig) => {
@@ -221,7 +230,6 @@ test("disabled native requests still use the same direct routing decision", () =
 });
 
 test("a retained template must pass exactly the existing supported native validation", () => {
-  // Retained root validation must not soften malformed source-row failure behavior.
   expect(() => findSupportedNativeTemplate({ models: [null] as unknown as RawEntry[] })).toThrow();
   expect(findSupportedNativeTemplate({ models: [], [SOURCE_FIELD]: native() })).toEqual(native());
   for (const bad of [null, [], 5, { slug: "gpt-5.5" },
@@ -289,7 +297,6 @@ for (const model of ["gpt-6-astra", "gpt-6-luna"]) {
     for (const passCount of [1, 2]) {
       describe(`upgraded ${model} after ${passCount} ${method} passes`, () => {
         let off: Awaited<ReturnType<typeof upgradedOutputs>>;
-        // Keep each independent server lifecycle within the unchanged default test budget.
         beforeEach(async () => {
           off = await upgradedOutputs(false, model, method, passCount);
           expect(createHash("sha256").update(JSON.stringify(off)).digest("hex")).toMatchSnapshot();

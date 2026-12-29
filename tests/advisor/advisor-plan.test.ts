@@ -90,6 +90,64 @@ function makePlan(options: {
 }
 
 describe("advisor plan — eligibility", () => {
+  test("one scoped 429 silences preflight, repair and synthetic dispatch across worker requests", async () => {
+    let time = 1_000;
+    let calls = 0;
+    globalThis.fetch = (async () => {
+      calls++;
+      return new Response(null, { status: 429, headers: { "retry-after": "2" } });
+    }) as typeof fetch;
+    const config = configWith({ enabled: true, model: "bad", policy: "adaptive", contextSharingConsent: "v1" });
+    const ledger = createAdvisorPreflightLedger();
+    const plan = (callerPrincipal = "owner") => createAdvisorRuntimePlan({ config, ledger, callerPrincipal,
+      workerIdentity: "worker", workerModelId: "w", now: () => time, baseUrlOverride: "http://advisor.test" })!;
+    const parsed = () => orientedParsed("Repair", "scoped-backoff");
+    const first = parsed();
+    const originalMessages = [...first.context.messages];
+    expect(await plan().preflightInject(first)).toBe(false);
+    expect(first.context.messages).toEqual(originalMessages);
+    time += 50 * 60_000;
+    const later = plan();
+    expect(await later.preflightInject(parsed())).toBe(false);
+    expect(later.injectWorkerNotice(parsed())).toBe(false);
+    expect(await later.consult(parsed(), "manual", "different focus")).toMatchObject({ blocked: "cooldown" });
+    expect(calls).toBe(1);
+    expect(plan("other").coolingDown(parsed())).toBe(false);
+    expect(plan().coolingDown(orientedParsed("New task", "scoped-backoff"))).toBe(false);
+    expect(plan().coolingDown(orientedParsed("Repair", "another-thread"))).toBe(false);
+    time += 10 * 60_000;
+    await plan().consult(parsed(), "manual", "retry");
+    expect(calls).toBe(2);
+    config.advisor = { ...config.advisor, model: "repaired" };
+    fakeLoopback("Recovered");
+    expect((await plan().preflightInject(parsed()))).toBe(true);
+  });
+
+  test("a long Retry-After survives a day, anonymous failures stay request-local, and abort remains retryable", async () => {
+    const controller = new AbortController();
+    const config = configWith({ enabled: true, model: "bad", policy: "preflight", contextSharingConsent: "v1" });
+    const ledger = createAdvisorPreflightLedger();
+    let time = 1_000;
+    const plan = (abortSignal?: AbortSignal) => createAdvisorRuntimePlan({ config, ledger, abortSignal, workerIdentity: "w",
+      workerModelId: "w", now: () => time, baseUrlOverride: "http://advisor.test" })!;
+    const parsed = orientedParsed("race", "abort-at-headers");
+    const originalMessages = [...parsed.context.messages];
+    globalThis.fetch = (async () => new Response(new ReadableStream({ cancel: () => controller.abort() }),
+      { status: 429 })) as typeof fetch;
+    expect(await plan(controller.signal).preflightInject(parsed)).toBe(false);
+    expect(parsed.context.messages).toEqual(originalMessages);
+    globalThis.fetch = (async () => new Response(null, { status: 429, headers: { "retry-after": "172800" } })) as typeof fetch;
+    expect(await plan().preflightInject(parsed)).toBe(false);
+    time += 24 * 60 * 60_000;
+    expect(plan().coolingDown(parsed)).toBe(true);
+    time += 24 * 60 * 60_000;
+    expect(plan().coolingDown(parsed)).toBe(false);
+    const anonymous = plan();
+    await anonymous.consult(threadlessParsed(), "manual", "help");
+    expect(anonymous.coolingDown(threadlessParsed())).toBe(true);
+    expect(plan().coolingDown(threadlessParsed())).toBe(false);
+  });
+
   test("switching to question-only after an automatic claim releases it without spending or injection", async () => {
     const calls = fakeLoopback();
     const ledger = createAdvisorPreflightLedger();
@@ -333,7 +391,6 @@ describe("advisor plan — preflight policy", () => {
     expect(payload.advisor_result.status).toBe("advice");
     expect(payload.advisor_result.advice).toBe("Rewrite the refresh window first.");
 
-    // Same request: no second consultation.
     expect(await plan.preflightInject(parsed)).toBe(false);
     expect(calls).toHaveLength(1);
   });
@@ -450,7 +507,6 @@ describe("advisor plan — task isolation", () => {
     const config = configWith({ enabled: true, model: "expert/expert-model", policy: "preflight", contextSharingConsent: "v1" });
     const plan = () => createAdvisorRuntimePlan({ config, workerIdentity: "w", workerModelId: "m", ledger, baseUrlOverride: "http://advisor.test" })!;
 
-    // Two independent identity-less conversations with identical opening prompts both consult.
     expect(await plan().preflightInject(threadlessParsed("identical threadless prompt"))).toBe(true);
     expect(await plan().preflightInject(threadlessParsed("identical threadless prompt"))).toBe(true);
     expect(calls).toHaveLength(2);
@@ -495,7 +551,6 @@ describe("advisor plan — failure lifecycle", () => {
     expect(await plan().preflightInject(parsed)).toBe(false);
     const notice = String(parsed.context.messages.at(-1)!.content);
     expect(notice).toContain("<opencodex_advisor_unavailable>");
-    // The failure notice must not read as genuine advice.
     expect(notice).not.toContain("<opencodex_advisor>");
     expect(notice).not.toContain("<opencodex_advisor_preflight>");
     expect(calls).toBe(1);
@@ -534,7 +589,6 @@ describe("advisor plan — failure lifecycle", () => {
     })!;
 
     const parsed = orientedParsed("cancellation task", "thread-X");
-    // A cancelled consultation injects nothing and must not settle the task.
     expect(await cancelled.preflightInject(parsed)).toBe(false);
     expect(calls).toBe(1);
     expect(parsed.context.messages.every(m => m.role !== "developer")).toBe(true);

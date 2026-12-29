@@ -1,14 +1,15 @@
 # syntax=docker/dockerfile:1
 
 # Keep the runtime aligned with package.json and pin the multi-platform image index.
-# Runtime 1.4.4 keeps 1.4.2's #6684 Windows Bun.fetch streaming fix and ships NSS
-# 3.131.1 roots without the compromised eMudhra CAs. Runtime and test-runner
-# defaults are both 1.4.4; keep package.json's testRunnerBun pin and
+# Runtime 1.5.0 carries forward 1.4.2's #6684 Windows Bun.fetch streaming fix and
+# ships NSS 3.131.1 roots without the compromised eMudhra CAs. Its TLS root set is
+# identical to 1.4.4: 118 roots with the same fingerprints, verified 2026-12-20.
+# Runtime and test-runner defaults are both 1.5.0; keep package.json's testRunnerBun pin and
 # setup-project-bun's role input independently validated. Promotion requires
 # an exact-head cross-platform lane=all dispatch, including multi-file --isolate:
 # historical 1.4.2 preload crashes (#4821; #6713 run 37631558263) and 1.4.0
 # spawnSync exit loss (#4956, oven-sh/bun#44581) remain regression risks.
-ARG BUN_IMAGE=oven/bun:1.4.4@sha256:1d22548f177f4ff38e0c15baa3c2c46c6c2060ba2d1bc573bb4720b407548f1d
+ARG BUN_IMAGE=oven/bun:1.5.0@sha256:01967713f1169462f5d7a800801b3371a1061262bb44b9425a9049cee5d8eed8
 
 FROM ${BUN_IMAGE} AS manifest
 WORKDIR /home/bun/app
@@ -66,6 +67,7 @@ COPY --chown=bun:bun gui/package.json gui/bun.lock ./gui/
 RUN cd gui && bun install --frozen-lockfile
 
 COPY --chown=bun:bun src ./src
+COPY --chown=bun:bun data/providers ./data/providers
 COPY --from=manifest --chown=bun:bun /manifest/src/generated/compatibility-version.json ./src/generated/compatibility-version.json
 COPY --chown=bun:bun scripts/model-metadata.source.json ./scripts/model-metadata.source.json
 COPY --chown=bun:bun docker ./docker
@@ -91,9 +93,13 @@ COPY --from=build --chown=bun:bun /home/bun/app/package.json ./package.json
 COPY --from=build --chown=bun:bun /home/bun/app/bun.lock ./bun.lock
 COPY --from=build --chown=bun:bun /home/bun/app/node_modules ./node_modules
 COPY --from=build --chown=bun:bun /home/bun/app/src ./src
+COPY --from=build --chown=bun:bun /home/bun/app/data/providers ./data/providers
 COPY --from=build --chown=bun:bun /home/bun/app/scripts/model-metadata.source.json ./scripts/model-metadata.source.json
 COPY --from=build --chown=bun:bun /home/bun/app/docker ./docker
 COPY --from=build --chown=bun:bun /home/bun/app/gui/dist ./gui/dist
+# Identifies the image to docker/state.ts. BuildKit reuses this step only if nothing above and no line of
+# this Dockerfile changed, so every other image gets another id.
+RUN --mount=type=bind,source=Dockerfile,target=/tmp/Dockerfile ["cp", "/proc/sys/kernel/random/uuid", "docker/image-id"]
 
 USER bun
 RUN ["bun", "docker/verify-compatibility.ts"]
@@ -101,7 +107,9 @@ RUN ["bun", "-e", "import { readOpenCodexCompatibilityVersion } from './src/rout
 VOLUME ["/home/bun/.opencodex", "/home/bun/.codex"]
 EXPOSE 10100
 
+# Healthy means that this proxy answers. Docker only reports the result: a restart runs the same image again.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD ["bun", "-e", "const r=await fetch('http://127.0.0.1:10100/healthz');if(!r.ok)process.exit(1)"]
+  CMD ["bun", "-e", "const r=await fetch('http://127.0.0.1:10100/healthz');const b=await r.json();if(!r.ok||b.status!=='ok'||b.service!=='opencodex')process.exit(1)"]
 
-CMD ["bun", "run", "src/cli/index.ts", "start", "--port", "10100"]
+# The preload saves the state volume before the first start of a new image and refuses state it cannot read.
+CMD ["bun", "--preload", "./docker/prepare-state.ts", "src/cli/index.ts", "start", "--port", "10100"]

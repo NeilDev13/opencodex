@@ -1,24 +1,16 @@
-/**
- * The Home end of the Remote Link management relay (#6957).
- *
- * Reached only on the hub-link listener, after the request has passed its link-key admission
- * (`resolveApiAuth` restricted to recorded link keys) and the shared route table in
- * `src/link/management-routes.ts`. The management handler sees a fresh request built here: no
- * caller header, cookie, Origin or credential crosses from the link, and the principal is
- * absent, so no consent- or capability-gated branch can be reached. Only allowlisted reads run.
- * They run as passive reads (`src/lib/passive-read.ts`): no discovery, config write or diagnostic (#6959).
- */
 import type { OcxConfig } from "../../types";
 import type { ManagementApiDeps } from "../management-api";
 import type { ManagementSessionControl } from "../management-auth";
 import { dispatchPassiveManagementRead } from "./passive-management-read";
-import { LINK_CODEX_SETTINGS_PATH, LINK_ROUTE_INTENT_PATH, LINK_ROUTE_CATALOG_PATH, linkManagementRouteAllowed, linkManagementTarget } from "../../link/management-routes";
+import { LINK_CODEX_ROUTING_PATH, LINK_CODEX_SETTINGS_PATH, LINK_ROUTE_INTENT_PATH, LINK_ROUTE_CATALOG_PATH, linkManagementRouteAllowed, linkManagementTarget } from "../../link/management-routes";
+import { projectLinkCodexRouting } from "../../link/codex-routing";
 import { projectRouteCatalogFacts } from "../../integrations/route-intent-catalog";
 import { readLinkRouteIntent } from "./route-intent-watch";
 import { projectHomeCodexSettings } from "../../link/codex-settings";
-import { homeLinkChildParity, LINK_CHILD_PARITY_MAX_BYTES, LINK_CHILD_PARITY_PATH, parseLinkChildParityReport } from "../../link/child-parity";
+import { homeLinkChildParity, LINK_CHILD_PARITY_MAX_BYTES, LINK_CHILD_PARITY_PATH, parseIncomingChildParity } from "../../link/child-parity";
 import { linkStorePath } from "../../link/paths";
 import { readLinkStore } from "../../link/store";
+import { admissibleLinkStore } from "../../link/ephemeral-lease";
 import { readBoundedResponseBytes } from "../../lib/bounded-body";
 import { packageVersion } from "../../lib/package-version";
 import { parseUsageSource } from "../../usage/source-filter";
@@ -56,18 +48,31 @@ async function handleChildParityReport(req: Request, url: URL, admittedKeyId: st
   } catch {
     return refused(400, "invalid_report");
   }
-  let report: ReturnType<typeof parseLinkChildParityReport>;
+  let report: ReturnType<typeof parseIncomingChildParity>;
   try {
-    report = parseLinkChildParityReport(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
+    report = parseIncomingChildParity(req, JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
   } catch {
     report = null;
   }
   if (!report) return refused(400, "invalid_report");
   let links: ReturnType<typeof readLinkStore>["links"];
-  try { links = readLinkStore(linkStorePath()).links; } catch { return refused(503, "link_store_unavailable"); }
+  try { links = admissibleLinkStore(readLinkStore(linkStorePath()), Date.now()).links; } catch { return refused(503, "link_store_unavailable"); }
   if (!links.some(link => link.id === report.linkId && link.apiKeyId === admittedKeyId)) return refused(403, "link_mismatch");
+  // A routing digest is per-link policy evidence: it is kept only when exactly one link owns the admitting key.
+  if (report.appliedCodexRoutingDigest !== undefined && links.filter(link => link.apiKeyId === admittedKeyId).length !== 1) {
+    return refused(403, "link_mismatch");
+  }
   homeLinkChildParity.record(report, new Set(links.map(link => link.id)));
   return new Response(null, { status: 204, headers: { "cache-control": "no-store" } });
+}
+
+function handleCodexRouting(admittedKeyId: string | undefined): Response {
+  if (!admittedKeyId) return refused(403, "link_key_required");
+  let owned: ReturnType<typeof readLinkStore>["links"];
+  try { owned = admissibleLinkStore(readLinkStore(linkStorePath()), Date.now()).links.filter(link => link.apiKeyId === admittedKeyId); }
+  catch { return refused(503, "codex_routing_unavailable"); }
+  if (owned.length !== 1) return refused(403, "link_mismatch");
+  return Response.json(projectLinkCodexRouting(owned[0]!), { headers: { "cache-control": "no-store" } });
 }
 
 export async function handleLinkManagementRequest(
@@ -85,24 +90,26 @@ export async function handleLinkManagementRequest(
   if (url.pathname === LINK_ROUTE_CATALOG_PATH) {
     if (!admittedKeyId) return refused(403, "link_key_required");
     try {
-      if (readLinkStore(linkStorePath()).links.filter(link => link.apiKeyId === admittedKeyId).length !== 1) return refused(403, "link_mismatch");
+      if (admissibleLinkStore(readLinkStore(linkStorePath()), Date.now()).links.filter(link => link.apiKeyId === admittedKeyId).length !== 1) return refused(403, "link_mismatch");
       return Response.json(projectRouteCatalogFacts(config), { headers: { "cache-control": "no-store" } });
     } catch { return refused(503, "route_catalog_unavailable"); }
   }
   if (url.pathname === LINK_ROUTE_INTENT_PATH) {
     return readLinkRouteIntent(req, config, VERSION, admittedKeyId, readmit);
   }
+  if (url.pathname === LINK_CODEX_ROUTING_PATH) return handleCodexRouting(admittedKeyId);
   if (url.pathname === LINK_CODEX_SETTINGS_PATH) {
     return Response.json(projectHomeCodexSettings(config, VERSION), { headers: { "cache-control": "no-store" } });
   }
   const target = linkManagementTarget(url);
   if (!target) return notFound();
   if (target.pathname === "/api/usage") {
+    if (target.searchParams.has("classifierStage")) return refused(403, "link_usage_scope_refused");
     const source = parseUsageSource(target.searchParams);
     if (source.kind !== "legacy" && (source.kind !== "filtered" || !admittedKeyId
       || source.filter.device.kind !== "key" || source.filter.device.id !== admittedKeyId)) {
       return refused(403, "link_usage_scope_refused");
     }
   }
-  return dispatchPassiveManagementRead(req.method, target.pathname + target.search, config, deps, sessionControl);
+  return dispatchPassiveManagementRead(req.method, target.pathname + target.search, config, deps, sessionControl, undefined, req.headers.get("accept"), req.signal);
 }

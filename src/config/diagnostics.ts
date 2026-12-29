@@ -1,21 +1,27 @@
 import { aliasTemplateError } from "../providers/alias-template";
+import { validateAgyDelegationConfigCandidate } from "../agy-delegation/config";
+import { CLAUDE_CLASSIFIER_EFFORTS, isClaudeClassifierEffort } from "../claude/classifier-routing";
 import { redactSecretString } from "../lib/redact";
 import { parseDashboardTrustedProxy } from "./dashboard-trusted-proxy";
 import { readExistingSpendSalt, spendPoolAliasesError, validatePoolAliasOwners } from "../lib/spend-pool-alias-validation";
 import { isSubagentModelEntry, rawSubagentModelForce } from "./subagent-models";
 import { validRemainingQuotaAccountIds } from "../codex/account-use-remaining";
-import { protocolConfigSchema } from "./schema/config-schema";
 import { createHash } from "node:crypto";
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as z from "zod/v4";
+import { autoSpeedSchema } from "./schema/auto-speed";
 import { compactionRecoveryConfigError } from "./schema/compaction-recovery";
+import { compactionProtectionConfigError } from "./schema/compaction-protection";
+import { codexModelVisibilityConfigError } from "./client-model-visibility";
 import { nativeReasoningRetentionConfigError } from "./schema/native-reasoning-retention";
 import { WORKFLOW_BUDGET_SHAPE_HINT, workflowBudgetConfigError } from "./schema/workflow-budget";
 import { ROUTED_CATALOG_DEFAULTS_SHAPE_HINT, routedCatalogDefaultsConfigError } from "./schema/routed-catalog-defaults";
 import { desktopCompatibilityConfigError } from "./schema/desktop-compatibility";
 import { blockedModelRedirectsError } from "./schema/blocked-model-redirects";
+import { deniedModelsError } from "./schema/denied-models";
 import { mainAccountHardLockFallbackError } from "./schema/main-account-hard-lock-fallback";
+import { mainAccountHardLockConfigWarnings } from "./schema/main-account-hard-lock-config";
 import { fallbackPolicyError } from "./schema/fallback-policy";
 import { subscriptionReserveConfigError } from "./schema/subscription-reserve";
 import type { OcxConfig } from "../types";
@@ -26,14 +32,17 @@ import { UPSTREAM_HOST_CIRCUIT_MAX_THRESHOLD } from "../codex/upstream-host-heal
 import { MAX_APP_OWNED_MEMORY_BUDGET_MB, MIN_APP_OWNED_MEMORY_BUDGET_MB } from "../lib/app-owned-memory";
 import { isMissingPathError } from "./atomic-write";
 import { getConfigDir, getConfigPath } from "./paths";
+import { newerConfigVersion, newerConfigVersionReason, type NewerConfigVersion } from "./newer-version";
+import { ignoreUnknownConfigFields } from "./unknown-config-fields";
 import { getDefaultConfig } from "./proxy-env";
 import { salvageConfigCandidate } from "./salvage";
 import { projectRemovedOpenCodeFreeSnapshot } from "./removed-opencode-free-backup";
 import { sanitizeOpenCodeOverridesForLoad } from "./opencode-wire-upgrade";
 import {
-  sanitizeReasoningPinsForLoad,
+  sanitizeModelPinsForLoad,
   sanitizeAgyAcpForLoad,
   sanitizeRetryOn429ForLoad,
+  sanitizeBatchAccessForLoad,
   sanitizeCapabilityDeclarationsForLoad,
   sanitizeModelCostsForLoad,
   sanitizeCreditPriceForLoad,
@@ -46,9 +55,12 @@ import {
   CLAUDE_SUBAGENT_EFFORTS,
   isClaudeSubagentEffort,
   rawClaudeSubagentEffort,
+  rawClaudeCodeField,
+  malformedClaudeClassifierWarnings,
   normalizeClaudeSubagentEffort,
   malformedUpstreamHostCircuitThresholdWarning,
   malformedPlaintextV2AgentMessagesWarning,
+  malformedMultiAgentModeByModelWarning,
   malformedAgentTaskRecoveryWarning,
   malformedRuntimeRoleWarning,
   malformedOptionalRemoteBlockWarning,
@@ -69,7 +81,8 @@ import {
   inheritedFastWireConflictWarning,
   sanitizeModelDisplayNamesForLoad,
 } from "./load-degrade";
-import { configSchema } from "./schema/config-schema";
+import { configSchema, protocolConfigSchema, ultraFastAccountIdsSchema, salvageUltraFastAccountIds } from "./schema/config-schema";
+import { multiAgentModeByModelProblem } from "./multi-agent-surface";
 import {
   agentTaskRecoverySchema,
   catalogAutoRefreshSchema,
@@ -87,7 +100,9 @@ import {
   spendSchema,
   chatgptDesktopSchema,
   chatgptDesktopConfigIssue,
+  compactionAdditionalInstructionsSchema,
   compactionRoutingSchema,
+  MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS,
   reasoningRetentionSchema,
   skillsConfigSchema,
   telemetryConfigSchema,
@@ -100,6 +115,9 @@ export type ConfigDiagnostics = {
   error: string | null;
   /** Non-fatal config concerns; absent when there are no warnings. */
   warnings?: string[];
+  newerVersion?: NewerConfigVersion;
+  /** Entries left out so the rest could load, as `section.id`. `config` is then the user's own. */
+  salvaged?: readonly string[];
 };
 
 function rawPoolAliasesError(value: unknown): string | undefined {
@@ -157,9 +175,11 @@ function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, repai
   warnings.push(...degradedCodexAccountPriorityWarnings(rawParsed, normalized));
   warnings.push(...degradedListenerWarnings(rawParsed, normalized));
   if (blockedModelRedirectsError(rawParsed)) warnings.push("blockedModelRedirects ignored: expected a map of nonempty model keys to nonempty string targets");
+  if (deniedModelsError(rawParsed)) warnings.push("deniedModels ignored: expected an array of nonempty model selectors");
   if (nativeReasoningRetentionConfigError(rawParsed)) warnings.push("nativeReasoningRetention ignored: expected only optional boolean modelSwitch and accountSwitch fields; both remain off");
   if (workflowBudgetConfigError(rawParsed)) warnings.push("workflowBudget ignored: " + WORKFLOW_BUDGET_SHAPE_HINT + "; the built-in ceilings remain");
   if (routedCatalogDefaultsConfigError(rawParsed)) warnings.push("routedCatalogDefaults ignored: " + ROUTED_CATALOG_DEFAULTS_SHAPE_HINT + "; routed catalog rows keep their derived values");
+  warnings.push(...mainAccountHardLockConfigWarnings(rawParsed));
   if (mainAccountHardLockFallbackError(rawParsed)) warnings.push("codexMainAccountHardLockFallback ignored: expected a nonblank model selector and an optional declared reasoningEffort");
   if (fallbackPolicyError(rawParsed)) warnings.push("fallback partly ignored: expected boolean model/provider switches, providers/routes/devices maps of them, and devices.<id>.localFallback; ignored leaves keep today's fallback behavior");
   if (subscriptionReserveConfigError(rawParsed)) warnings.push("subscriptionReserve ignored: invalid weekly reserve policy");
@@ -168,6 +188,7 @@ function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, repai
   if (rawEffort !== undefined && !isClaudeSubagentEffort(rawEffort)) {
     warnings.push(`claudeCode.subagentEffort ignored: expected one of ${CLAUDE_SUBAGENT_EFFORTS.join(", ")}`);
   }
+  warnings.push(...malformedClaudeClassifierWarnings(rawParsed));
   warnings.push(...malformedNativeSubagentFields(rawParsed).map(malformedNativeSubagentFieldWarning));
   const pickerWarning = malformedCodexAccountPickerWarning(rawParsed);
   if (pickerWarning) warnings.push(pickerWarning);
@@ -198,8 +219,13 @@ function validFileConfigDiagnostics(config: OcxConfig, rawParsed: unknown, repai
   if (rawPoolAliasesError(rawParsed)) {
     warnings.push("spendPoolAliases invalid: configured pool admission is refused until the mapping is corrected");
   }
+  if (responseStatePersistenceError(rawParsed)) {
+    warnings.push('responseStatePersistence ignored: must be "disk" or "memory-only"; defaulting to "disk"');
+  }
   const plaintextWarning = malformedPlaintextV2AgentMessagesWarning(rawParsed);
   if (plaintextWarning) warnings.push(plaintextWarning);
+  const modelModeWarning = malformedMultiAgentModeByModelWarning(rawParsed);
+  if (modelModeWarning) warnings.push(modelModeWarning);
   if (syncDisabledReason) {
     warnings.push(`syncCodexSubagentDefaults ignored: ${syncDisabledReason}`);
   }
@@ -226,6 +252,8 @@ export function mergeConfigDefaults(parsed: unknown): unknown {
     ...defaults,
     ...raw,
     subagentModelsVersion: raw.subagentModelsVersion,
+    providerDefaultModelsVersion: raw.providerDefaultModelsVersion,
+    helperModelDefaultsVersion: raw.helperModelDefaultsVersion,
     multiAgentMode: raw.multiAgentMode,
     multiAgentSurfaceAdvisoryVersion: raw.multiAgentSurfaceAdvisoryVersion,
   };
@@ -263,6 +291,22 @@ function claudeSubagentEffortError(value: unknown): string | null {
   const effort = rawClaudeSubagentEffort(value);
   if (effort === undefined || isClaudeSubagentEffort(effort)) return null;
   return `schema_invalid: claudeCode.subagentEffort: must be one of ${CLAUDE_SUBAGENT_EFFORTS.join(", ")}`;
+}
+
+function claudeClassifierConfigError(value: unknown): string | null {
+  const stage1 = rawClaudeCodeField(value, "classifierStage1");
+  if (stage1 !== undefined && (typeof stage1 !== "string" || stage1.trim().length === 0)) {
+    return "schema_invalid: claudeCode.classifierStage1: must be a nonblank provider/model route or \"native\"";
+  }
+  const effort = rawClaudeCodeField(value, "classifierEffort");
+  if (effort !== undefined && !isClaudeClassifierEffort(effort)) {
+    return `schema_invalid: claudeCode.classifierEffort: must be one of ${CLAUDE_CLASSIFIER_EFFORTS.join(", ")}`;
+  }
+  const stage1Effort = rawClaudeCodeField(value, "classifierStage1Effort");
+  if (stage1Effort !== undefined && !isClaudeClassifierEffort(stage1Effort)) {
+    return `schema_invalid: claudeCode.classifierStage1Effort: must be one of ${CLAUDE_CLASSIFIER_EFFORTS.join(", ")}`;
+  }
+  return null;
 }
 
 function appOwnedMemoryBudgetError(value: unknown): string | null {
@@ -306,10 +350,23 @@ function upstreamHistorySlimConfigError(value: unknown): string | null {
   return "schema_invalid: upstreamHistorySlim: must be \"off\" or \"codex\"";
 }
 
+function responseStatePersistenceError(value: unknown): string | null {
+  const raw = rawConfigRecord(value);
+  if (!raw || !Object.hasOwn(raw, "responseStatePersistence")) return null;
+  const mode = raw.responseStatePersistence;
+  if (mode === undefined || mode === "disk" || mode === "memory-only") return null;
+  return 'schema_invalid: responseStatePersistence: must be "disk" or "memory-only"';
+}
+
 function plaintextV2AgentMessagesError(value: unknown): string | null {
   return malformedPlaintextV2AgentMessagesWarning(value)
     ? "schema_invalid: plaintextV2AgentMessages: must be a boolean or omitted"
     : null;
+}
+
+function multiAgentModeByModelError(value: unknown): string | null {
+  const problem = multiAgentModeByModelProblem(rawConfigRecord(value)?.multiAgentModeByModel);
+  return problem ? `schema_invalid: multiAgentModeByModel: ${problem}` : null;
 }
 
 function agentTaskRecoveryError(value: unknown): string | null {
@@ -464,14 +521,8 @@ function codexAccountSelectionPreferencesError(value: unknown): string | null {
   return null;
 }
 
-/**
- * Same reasoning as {@link codexAccountPrioritiesError}, plus one of its own. The read
- * path drops an invalid grouping, so a degraded write would erase a declaration the
- * operator is still editing and still report success. And an ambiguous declaration --
- * one id used twice, one credential in two groups -- has no safe silent answer at all:
- * resolving it by list order would quietly merge two quota domains. A live caller is
- * told which group is the problem instead.
- */
+// The read path drops an invalid grouping, so a degraded write would erase a declaration the
+// operator is still editing and still report success.
 export function poolCredentialGroupsError(value: unknown): string | null {
   const pool = rawConfigRecord(rawConfigRecord(value)?.pool);
   if (!pool || pool.credentialGroups === undefined) return null;
@@ -577,7 +628,6 @@ function codexAuthMethodError(value: unknown): string | null {
     : null;
 }
 
-/** Validate an in-memory config candidate without touching disk. Used by headless CLI import/set. */
 /**
  * Reject a loopback-listener port that collides with the proxy port (#1102), and a port-less
  * companion listener on a bind address that already owns 127.0.0.1 (#4236).
@@ -722,7 +772,6 @@ function managementIngressConfigError(value: unknown): string | null {
   return null;
 }
 
-/** Load degrades malformed metrics export config to off; live writes reject the same shape. */
 export function metricsExportConfigError(value: unknown): string | null {
   const raw = rawConfigRecord(value);
   if (!raw || !Object.hasOwn(raw, "metricsExport") || raw.metricsExport === undefined) return null;
@@ -737,7 +786,20 @@ export function metricsExportConfigError(value: unknown): string | null {
   return null;
 }
 
-/** Load degrades a malformed service health recovery section to off; live writes reject it. */
+export function openaiBatchConfigError(value: unknown): string | null {
+  const raw = rawConfigRecord(value);
+  if (raw && Object.hasOwn(raw, "openaiBatchAccess") && raw.openaiBatchAccess !== undefined) {
+    if (raw.openaiBatch !== undefined) return "schema_invalid: openaiBatch: choose either openaiBatch or openaiBatchAccess";
+    if (raw.openaiBatchAccess !== "read-only") return "schema_invalid: openaiBatchAccess: expected read-only";
+  }
+  if (!raw || !Object.hasOwn(raw, "openaiBatch") || raw.openaiBatch === undefined) return null;
+  const openaiBatch = rawConfigRecord(raw.openaiBatch);
+  if (!openaiBatch) return "schema_invalid: openaiBatch: must be an object or omitted";
+  if (Object.keys(openaiBatch).some(key => key !== "enabled")) return "schema_invalid: openaiBatch: contains an unsupported field";
+  if (openaiBatch.enabled !== undefined && typeof openaiBatch.enabled !== "boolean") return "schema_invalid: openaiBatch.enabled: must be a boolean";
+  return null;
+}
+
 export function serviceHealthRecoveryConfigError(value: unknown): string | null {
   const raw = rawConfigRecord(value);
   if (!raw || !Object.hasOwn(raw, "serviceHealthRecovery") || raw.serviceHealthRecovery === undefined) return null;
@@ -773,10 +835,43 @@ export function telemetryConfigError(value: unknown): string | null {
   return "schema_invalid: telemetry" + (field ? "." + field : "") + ": " + (issue?.message ?? "invalid configuration");
 }
 
+function agyDelegationConfigError(value: unknown): string | null {
+  const raw = rawConfigRecord(value)?.agyDelegation;
+  if (raw === undefined) return null;
+  const issues = validateAgyDelegationConfigCandidate(raw);
+  if (!issues.length) return null;
+  const first = issues[0]!;
+  return redactSecretString(`schema_invalid: ${first.path.join(".")}: ${first.message}`);
+}
+
 export function validateConfigCandidate(value: unknown): { ok: true; config: OcxConfig } | { ok: false; error: string } {
+  // The read schema tolerates hand-edited settings. A write must not silently erase them.
+  const engine = rawConfigRecord(value)?.engine;
+  if (engine !== undefined && typeof engine !== "string") return { ok: false, error: "engine must be a string" };
+  const autoSpeed = rawConfigRecord(value)?.autoSpeed;
+  if (autoSpeed !== undefined) {
+    const result = autoSpeedSchema.safeParse(autoSpeed);
+    if (!result.success) {
+      const issue = result.error.issues[0];
+      const field = issue?.path.join(".");
+      return { ok: false, error: redactSecretString(`schema_invalid: autoSpeed${field ? "." + field : ""}: ${issue?.message ?? "invalid configuration"}`) };
+    }
+  }
+  if (!ultraFastAccountIdsSchema.safeParse(rawConfigRecord(value)?.ultraFastAccountIds).success) {
+    return { ok: false, error: "schema_invalid: ultraFastAccountIds: expected an array of nonempty account IDs" };
+  }
   const chatgptDesktop = rawConfigRecord(value)?.chatgptDesktop;
-  if (chatgptDesktop !== undefined && !chatgptDesktopSchema.safeParse(chatgptDesktop).success) {
-    return { ok: false, error: "schema_invalid: chatgptDesktop: requires an optional boolean appServerShim and no other fields" };
+  if (chatgptDesktop !== undefined) {
+    const parsedDesktop = chatgptDesktopSchema.safeParse(chatgptDesktop);
+    if (!parsedDesktop.success) {
+      const issue = parsedDesktop.error.issues[0];
+      const field = issue?.path.join(".");
+      return { ok: false, error: redactSecretString("schema_invalid: chatgptDesktop" + (field ? "." + field : "") + ": " + (issue?.message ?? "invalid configuration")) };
+    }
+  }
+  const additionalInstructions = rawConfigRecord(value)?.compactionAdditionalInstructions;
+  if (additionalInstructions !== undefined && !compactionAdditionalInstructionsSchema.safeParse(additionalInstructions).success) {
+    return { ok: false, error: `schema_invalid: compactionAdditionalInstructions: requires a string of at most ${MAX_COMPACTION_ADDITIONAL_INSTRUCTIONS} characters` };
   }
   const compactionRouting = rawConfigRecord(value)?.compactionRouting;
   const reasoningRetention = rawConfigRecord(value)?.reasoningRetention;
@@ -797,6 +892,7 @@ export function validateConfigCandidate(value: unknown): { ok: true; config: Ocx
   const anthropicError = anthropicOAuthInstanceConfigError(value) ?? anthropicAccountPoolConfigError(value) ?? anthropicSidecarConfigError(value);
   if (anthropicError) return { ok: false, error: anthropicError };
   const boundaryError = blockedModelRedirectsError(value)
+    ?? deniedModelsError(value)
     // OCX-11: the read schema degrades a malformed fallback leaf to absent, which would silently
     // drop a refusal on the next whole-config save; the write boundary rejects it instead.
     ?? fallbackPolicyError(value)
@@ -805,15 +901,18 @@ export function validateConfigCandidate(value: unknown): { ok: true; config: Ocx
     ?? workflowBudgetConfigError(value)
     ?? routedCatalogDefaultsConfigError(value)
     ?? mainAccountHardLockFallbackError(value)
-    ?? compactionRecoveryConfigError(value) ?? desktopCompatibilityConfigError(value) ?? configReasoningPinsConfigError(value)
+    ?? compactionRecoveryConfigError(value) ?? compactionProtectionConfigError(value) ?? codexModelVisibilityConfigError(value) ?? desktopCompatibilityConfigError(value) ?? configReasoningPinsConfigError(value)
     ?? blankHostnameError(value)
     ?? (rawSubagentModelForce(value) !== undefined && !isSubagentModelEntry(rawSubagentModelForce(value)) ? "schema_invalid: claudeCode.subagentModelForce: expected a safe roster-style model id" : null)
     ?? claudeSubagentEffortError(value)
+    ?? claudeClassifierConfigError(value)
     ?? appOwnedMemoryBudgetError(value)
     ?? upstreamHostCircuitThresholdError(value)
     ?? upstreamRequestCompressionError(value)
     ?? upstreamHistorySlimConfigError(value)
+    ?? responseStatePersistenceError(value)
     ?? plaintextV2AgentMessagesError(value)
+    ?? multiAgentModeByModelError(value)
     ?? agentTaskRecoveryError(value)
     ?? quotaResetNotifyError(value)
     ?? catalogAutoRefreshError(value)
@@ -842,6 +941,8 @@ export function validateConfigCandidate(value: unknown): { ok: true; config: Ocx
     ?? providerAliasTemplateConfigError(value)
     ?? dashboardTrustedProxyConfigError(value)
     ?? metricsExportConfigError(value)
+    ?? openaiBatchConfigError(value)
+    ?? agyDelegationConfigError(value)
     ?? serviceHealthRecoveryConfigError(value)
     ?? telemetryConfigError(value)
     ?? skillsConfigError(value);
@@ -866,9 +967,21 @@ function configDiagnosticsFromText(raw: string, file?: { path: string; bytes: Ui
       (warn ?? console.warn)(`⚠️  config.json ${message}`);
     };
     const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    const newer = newerConfigVersion(parsed);
+    // `config` is only a placeholder here. Loading throws, and every write path refuses this file.
+    if (newer) return { config: getDefaultConfig(), source: "fallback", error: newerConfigVersionReason(newer), newerVersion: newer };
+    ignoreUnknownConfigFields(parsed, warn);
+    const rawAllowlist = rawConfigRecord(parsed)?.ultraFastAccountIds;
+    if (!ultraFastAccountIdsSchema.safeParse(rawAllowlist).success
+      || JSON.stringify(rawAllowlist) !== JSON.stringify(salvageUltraFastAccountIds(rawAllowlist))) {
+      repairs.push("ultraFastAccountIds contained invalid or recoverable entries");
+    }
     projectRemovedOpenCodeFreeSnapshot(parsed, file);
     sanitizeOpenCodeOverridesForLoad(parsed);
-    sanitizeReasoningPinsForLoad(parsed, warn);
+    sanitizeModelPinsForLoad(parsed, message => {
+      repairs.push(message);
+      (warn ?? console.warn)(message);
+    });
     // Same degradation as loadConfig: a hand-edited invalid retryOn429 must not trip the
     // schema and send the caller a default-config fallback (the config command could then
     // persist that fallback over the user's providers/keys).
@@ -881,6 +994,7 @@ function configDiagnosticsFromText(raw: string, file?: { path: string; bytes: Ui
       repairs.push(message);
       (warn ?? console.warn)(message);
     });
+    sanitizeBatchAccessForLoad(parsed, warn);
     sanitizeCapabilityDeclarationsForLoad(parsed, warn);
     const result = configSchema.safeParse(parsed);
     if (result.success) {
@@ -894,16 +1008,9 @@ function configDiagnosticsFromText(raw: string, file?: { path: string; bytes: Ui
       return validFileConfigDiagnostics(normalizeApiKeyIds(retryResult.data as OcxConfig), parsed, repairs);
     }
 
-    // #1785: one invalid routing profile must not make diagnostics report the built-in
-    // defaults AS the config, because a later config write persists those defaults over the
-    // operator's providers, keys and prices.
-    //
-    // The failure is still reported. `source` stays "fallback" and `error` keeps the real
-    // schema message -- diagnostics is the surface that tells callers the file is invalid,
-    // and every consumer that must refuse an invalid config (provider reload, catalog sync,
-    // cost reconcile, codex admission) gates on exactly those two fields. Only `config`
-    // changes: it carries the salvaged document instead of factory defaults, so a caller
-    // that ignores the error and writes it back preserves what the operator configured.
+    // One invalid routing profile must not make diagnostics report the built-in defaults AS the
+    // config, because a later config write persists those defaults over the operator's providers,
+    // keys and prices.
     const salvaged = salvageConfigCandidate(merged, retryResult.error);
     if (salvaged) {
       const config = normalizeApiKeyIds(salvaged.parsed);
@@ -914,6 +1021,7 @@ function configDiagnosticsFromText(raw: string, file?: { path: string; bytes: Ui
         config,
         source: "fallback",
         error: schemaDiagnosticsError(result.error),
+        salvaged: salvaged.dropped,
         ...(warnings.length > 0 ? { warnings } : {}),
       };
     }
@@ -960,26 +1068,7 @@ export function observeInitialConfigState(): "missing" | "exists" | "invalid" {
   return readConfigFileSnapshot().diagnostics.source === "file" ? "exists" : "invalid";
 }
 
-/**
- * The persisted config, plus a digest of the EXACT bytes it was parsed from.
- *
- * A union rather than a nullable digest, because `{ kind: "read" }` with no
- * digest is a state that cannot occur — and a state that cannot occur should
- * not be a state that can be written down. Refusing it at runtime is a check
- * somebody eventually forgets; making it unrepresentable is not.
- *
- * Why a byte digest at all: the Codex write lock compares an authority snapshot
- * taken before the lock against one taken while holding it, and its config
- * component used to hash the PARSED object. Two files that differ only in
- * whitespace or key order parse identically, so a non-cooperating writer could
- * rewrite the file between admission and commit and the comparison would see
- * nothing. Hashing what was actually read closes that.
- *
- * `readConfigFileSnapshot` stays private on purpose. Its `raw` carries provider
- * API keys and admission tokens, and `privacy:scan` reads tracked source text,
- * not runtime values — so it would not catch a caller that logged or serialized
- * that string. The digest travels; the bytes do not.
- */
+/** The persisted config, plus a digest of the EXACT bytes it was parsed from. */
 export type ConfigAdmissionSnapshot =
   | Readonly<{ kind: "read"; diagnostics: ConfigDiagnostics; contentSha256: string }>
   | Readonly<{ kind: "unreadable"; diagnostics: ConfigDiagnostics; contentSha256: null }>;
@@ -988,9 +1077,6 @@ export function readConfigAdmissionSnapshot(): ConfigAdmissionSnapshot {
   const path = getConfigPath();
   let bytes: Buffer;
   try {
-    // ONE read. Hashing the file and then reading it again to parse would leave
-    // a window for the two to disagree, which is the exact hazard this exists
-    // to detect — the check would become a second chance to be wrong.
     bytes = readFileSync(path);
   } catch (error) {
     return {
@@ -1003,7 +1089,6 @@ export function readConfigAdmissionSnapshot(): ConfigAdmissionSnapshot {
   }
   return {
     kind: "read",
-    // Decoded from the same buffer that was hashed, not re-read from disk.
     diagnostics: configDiagnosticsFromText(bytes.toString("utf-8"), { path, bytes }),
     contentSha256: createHash("sha256").update(bytes).digest("hex"),
   };

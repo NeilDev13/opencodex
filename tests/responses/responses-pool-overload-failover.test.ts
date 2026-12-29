@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -18,6 +18,7 @@ import type { OcxConfig } from "../../src/types";
 import { BOUNDED_WS_RUNTIME } from "../helpers/ws-upstream-fixtures";
 import { acquireOwnedSpendHome } from "../helpers/owned-spend-home";
 import { removeTreeWithRetry } from "../helpers/remove-tree";
+import { setTransientRetryBaseDelayMsForTests } from "../../src/lib/upstream-retry";
 
 /**
  * #6969 end to end: a pooled native Codex turn that the upstream refuses over the WebSocket before
@@ -37,7 +38,7 @@ type Step = "refuse" | "ok" | "output-then-refuse" | "refuse-then-abort" | "tran
   | "heartbeat-bare-then-refuse" | "heartbeat-then-abort" | "unsafe-created-then-refuse" | "unsafe-refusal"
   | "unsafe-extension-then-refuse" | "unsafe-extension-snapshot-then-refuse" | "unsafe-untyped-then-refuse"
   | "refusal-with-frame-output" | "refusal-with-snapshot-output" | "queued-with-frame-output"
-  | "failed-with-frame-output";
+  | "failed-with-frame-output" | "lane-bare-then-refuse" | "lane-mismatch-then-refuse";
 
 const partialOutput = [{ id: "msg_partial", type: "message", role: "assistant", status: "in_progress",
   content: [{ type: "output_text", text: "partial answer", annotations: [] }] }];
@@ -46,9 +47,11 @@ class FakeWebSocket {
   static instances: FakeWebSocket[] = [];
   static plan: Step[] = [];
   static onAbortStep: (() => void) | undefined;
+  static beforeRefusal: (() => void) | undefined;
   url: string;
   headers: Headers;
   sent: string[] = [];
+  readonly openedAt = performance.now();
   closed = false;
   listeners = new Map<string, Listener[]>();
 
@@ -62,13 +65,21 @@ class FakeWebSocket {
 
   run(step: Step) {
     if (step === "transport-error") {
-      // Fails before the upgrade: the exchange falls back to HTTP, whose send then fails too.
       this.emit("error", {});
       return;
     }
     this.emit("open", {});
     if (step === "silent") return;
     const id = `resp_${FakeWebSocket.instances.indexOf(this)}`;
+    if (step === "lane-bare-then-refuse" || step === "lane-mismatch-then-refuse") {
+      const stream_id = "lane-" + id;
+      this.frame({ type: "response.created", stream_id, response: { id, status: "in_progress", output: [] } });
+      this.frame({ type: "response.heartbeat", stream_id, sequence_number: 2 });
+      this.frame({ type: "response.in_progress", stream_id, response: { id, status: "in_progress", output: [] } });
+      this.frame({ type: "error", stream_id: step === "lane-mismatch-then-refuse" ? "foreign" : stream_id,
+        error: { code: "server_is_overloaded", message: "Our servers are currently overloaded." } });
+      return;
+    }
     this.frame({ type: "response.created", response: { id, status: "in_progress", output: [] },
       ...(step === "unsafe-created-then-refuse" ? { replayUnsafe: true } : {}) });
     if (step === "heartbeat-then-refuse" || step === "heartbeat-output-then-refuse"
@@ -106,6 +117,7 @@ class FakeWebSocket {
         error: { code: "server_is_overloaded", message: "Our servers are currently overloaded." } } });
       return;
     }
+    FakeWebSocket.beforeRefusal?.();
     if (step === "heartbeat-bare-then-refuse") {
       // The field shape: the sequence marker on the heartbeat, then a refusal whose code alone
       // identifies the overload with no numeric wrapper status.
@@ -160,6 +172,7 @@ function clearPoolState(): void {
 }
 
 beforeEach(() => {
+  setTransientRetryBaseDelayMsForTests(10); // retry counts and order are the subject, not the backoff length
   savedProxyEnv = Object.fromEntries(PROXY_ENV_KEYS.map(key => [key, process.env[key]]));
   for (const key of PROXY_ENV_KEYS) delete process.env[key];
   previousHomes = HOME_KEYS.map(key => process.env[key]);
@@ -183,12 +196,14 @@ beforeEach(() => {
   FakeWebSocket.instances = [];
   FakeWebSocket.plan = [];
   FakeWebSocket.onAbortStep = undefined;
+  FakeWebSocket.beforeRefusal = undefined;
   globalThis.WebSocket = FakeWebSocket as unknown as typeof WebSocket;
   // Every send must ride the WebSocket; an HTTP send here is a failure of the test's premise.
   globalThis.fetch = (async () => { throw new Error("unexpected HTTP send"); }) as unknown as typeof fetch;
 });
 
 afterEach(() => {
+  setTransientRetryBaseDelayMsForTests(null);
   releaseSpendHome?.();
   releaseSpendHome = undefined;
   globalThis.WebSocket = RealWebSocket;
@@ -253,6 +268,35 @@ function failures(accountId: string): number {
 }
 
 describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", () => {
+  test.each([
+    [undefined, 10_000],
+    [{ enabled: true, holdMaxMs: 60_000 }, 60_000],
+    [{ enabled: false, holdMaxMs: 120_000 }, 10_000],
+  ] as const)("Pool hold policy %j", (policy, expectedMaxMs) => {
+    const provider = {
+      adapter: "openai-responses",
+      authMode: "forward",
+      transientRetryOn5xx: policy,
+    } as OcxConfig["providers"][string];
+    const hold = subscriptionPreOutputRefusalHold({ kind: "pool", accountId: "work" }, provider!, 200_000, false);
+    expect(hold).toEqual({ maxMs: expectedMaxMs, until: expect.any(Number) });
+  });
+
+  test.each([
+    ["lane-bare-then-refuse", 2, "response.completed"],
+    ["lane-mismatch-then-refuse", 1, "server_is_overloaded"],
+  ] as const)("direct main %s has %i physical sends", async (step, expected, terminal) => {
+    const config = poolConfig([]);
+    config.providers.openai!.codexAccountMode = "direct";
+    config.providers.openai!.transientRetryOn5xx = { enabled: true, attempts: 2 };
+    FakeWebSocket.plan = [step, "ok"];
+    const { response, body } = await send(config);
+    expect(response.status).toBe(200);
+    expect(body).toContain(terminal);
+    expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(expected);
+    expect(sockets()).toEqual(Array(expected).fill("Bearer caller-access"));
+  });
+
   test.each([undefined, {}, { enabled: false, attempts: 4 }])("main leaves the hold off with policy %j", async policy => {
     const config = poolConfig([]);
     const provider = config.providers.openai!;
@@ -276,7 +320,7 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
       const config = poolConfig();
       const provider = config.providers.openai!;
       provider.codexAccountMode = mode;
-      if (mode === "direct") provider.transientRetryOn5xx = { attempts: 3 };
+      if (mode === "direct") provider.transientRetryOn5xx = { attempts: 3, overloadBackoff: "extended" };
       FakeWebSocket.plan = [step, "ok"];
 
       const { response, body } = await send(config);
@@ -355,6 +399,18 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
     }
   });
 
+  test("main waits longer for an authoritative pre-output WebSocket overload when opted in", async () => {
+    const config = poolConfig([]);
+    config.providers.openai!.codexAccountMode = "direct";
+    config.providers.openai!.transientRetryOn5xx = { attempts: 2, overloadBackoff: "extended" };
+    FakeWebSocket.plan = ["heartbeat-bare-then-refuse", "ok"];
+    const { body } = await send(config);
+    expect(body).toContain("response.completed");
+    expect(sockets()).toEqual(["Bearer caller-access", "Bearer caller-access"]);
+    const [first, retry] = FakeWebSocket.instances;
+    expect(retry!.openedAt - first!.openedAt).toBeGreaterThanOrEqual(1_590);
+  });
+
   test.each([
     { label: "a 100-token ceiling", ceiling: 100, expectedSends: 1 },
     { label: "a 400-token ceiling", ceiling: 400, expectedSends: 4 },
@@ -392,12 +448,27 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
 
     const { response, logCtx } = await send(config, { inputEstimate: 100 });
     expect(response.status).toBe(200);
-    // A one-send cap refuses the retry before the wire; a two-send cap dispatches and records both.
     expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(attempts);
     expect((logCtx.attempts ?? []).reduce((sum, attempt) => sum + (attempt.sendCount ?? 0), 0)).toBe(attempts);
     expect(logCtx.activeAttempt?.recoveryKinds?.includes("transient-5xx") ?? false).toBe(retried);
     logCtx.spendTracker!.settle(undefined);
     expect(sharedSpendLedger().snapshot("pool", "openai")).toMatchObject({ reserved: 0, unresolved: attempts * 100 });
+  });
+
+  test.each([
+    { step: "lane-bare-then-refuse", attempts: 2, expected: 2, terminal: "response.completed" },
+    { step: "lane-mismatch-then-refuse", attempts: 2, expected: 1, terminal: "server_is_overloaded" },
+    { step: "lane-bare-then-refuse", attempts: 1, expected: 1, terminal: "server_is_overloaded" },
+  ] as const)("pool lane refusal uses $expected/$attempts physical sends", async ({ step, attempts, expected, terminal }) => {
+    const config = poolConfig([WORK]);
+    config.providers.openai!.transientRetryOn5xx = { enabled: true, attempts };
+    FakeWebSocket.plan = [step, "ok"];
+    const { response, body, logCtx } = await send(config);
+    expect(response.status).toBe(200);
+    expect(body).toContain(terminal);
+    expect(FakeWebSocket.instances.flatMap(socket => socket.sent)).toHaveLength(expected);
+    expect(sockets()).toEqual(Array(expected).fill("Bearer work-access"));
+    expect(logCtx.activeAttempt?.sendCount).toBe(expected);
   });
 
   test("the same account is retried first and serves the turn", async () => {
@@ -417,7 +488,6 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
     expect(response.status).toBe(200);
     expect(body).toContain("response.completed");
     expect(sockets()).toEqual(["Bearer work-access", "Bearer work-access", "Bearer work-access", "Bearer other-access"]);
-    // The refused account is recorded once, as a transient failure.
     expect(failures(WORK)).toBe(1);
     expect(failures(OTHER)).toBe(0);
   });
@@ -441,6 +511,28 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
     expect(body).toContain("server_is_overloaded");
     expect(sockets()).toEqual(["Bearer work-access", "Bearer work-access", "Bearer work-access"]);
     expect(failures(WORK)).toBe(1);
+  });
+
+  test("a refusal the upstream queued past the slow-attempt bound still takes the same-account ladder", async () => {
+    // The slow-attempt guard returns a 5xx that took longer than 15 s. A held pre-output refusal is
+    // slow only because the upstream queued the turn before refusing it, so it is still resent.
+    const realNow = Date.now.bind(Date);
+    let skew = 0;
+    const clock = spyOn(Date, "now").mockImplementation(() => realNow() + skew);
+    try {
+      FakeWebSocket.beforeRefusal = () => {
+        skew += 16_000;
+        FakeWebSocket.beforeRefusal = undefined;
+      };
+      FakeWebSocket.plan = ["refuse", "ok"];
+      const { response, body } = await send(poolConfig([WORK]));
+      expect(response.status).toBe(200);
+      expect(body).toContain("response.completed");
+      expect(body).not.toContain("server_is_overloaded");
+      expect(sockets()).toEqual(["Bearer work-access", "Bearer work-access"]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   test("a pinned account never moves to another account", async () => {
@@ -503,7 +595,6 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
     expect(body).toContain("response.output_item.added");
     expect(body).toContain("server_is_overloaded");
     expect(FakeWebSocket.instances).toHaveLength(1);
-    // Nothing was sent again; the committed 503 still counts once as this account's failure.
     expect(failures(WORK)).toBe(1);
   });
 
@@ -539,6 +630,7 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
   });
 
   test("a caller cancelling during a heartbeat refusal's backoff stops every later send", async () => {
+    setTransientRetryBaseDelayMsForTests(null); // the abort has to land inside the shipped backoff
     const abort = new AbortController();
     FakeWebSocket.plan = ["heartbeat-then-abort", "ok"];
     FakeWebSocket.onAbortStep = () => abort.abort();
@@ -549,6 +641,7 @@ describe("pooled native Codex recovers a pre-output upstream refusal (#6969)", (
   });
 
   test("a caller cancelling during the backoff stops every later send and records the refusal once", async () => {
+    setTransientRetryBaseDelayMsForTests(null); // the abort has to land inside the shipped backoff
     const abort = new AbortController();
     FakeWebSocket.plan = ["refuse-then-abort", "ok"];
     FakeWebSocket.onAbortStep = () => abort.abort();

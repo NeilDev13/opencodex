@@ -232,8 +232,6 @@ describe("ocx sync --expect-link / --expect-hub-key", () => {
       restart.mockRestore(); connected.mockRestore(); shim.mockRestore(); log.mockRestore(); error.mockRestore();
     }
   });
-  // Review round 2: a sync whose Codex journal handover failed must not report a clean success,
-  // because a later supervised restart would restore native routing again.
   test("a sync whose journal handover failed exits 1 and says to sync again", async () => {
     writeClient({ transport: "hub" });
     const current = readClientConnectionState();
@@ -432,7 +430,6 @@ describe("ocx sync --expect-link / --expect-hub-key", () => {
     expect(readFileSync(DEFAULT_CATALOG_PATH, "utf8")).toBe(SENTINEL_CATALOG);
     release();
     expect(await settled).toContain("hub is not ready");
-    // The connect rolled back and released the lock; the same command now reads the real state.
     expect(readFileSync(join(root, "config.json"), "utf8")).toBe(configBefore);
     const after = await runSync(["sync", "--expect-link", LINK_ID]);
     expect(after.code).toBe(5);
@@ -570,7 +567,6 @@ test("the machine sync route does not return the saved connection", async () => 
   expect(await response?.json()).toEqual({ success: true, catalogWritten: true, cacheSynced: true, injected: false, stale: false });
 });
 
-// Review round 3: the machine API must not call a sync complete when its journal handover failed.
 test("the machine sync route reports a failed journal handover as not complete", async () => {
   const connection = clientBlock({ transport: "hub" }) as unknown as OcxClientConnectionConfig;
   const response = await handleMachineApi(
@@ -595,7 +591,6 @@ describe("ocx disconnect --expect-link (a Home's revoke)", () => {
     const owner = { serverUrl: value.serverUrl, apiKeyId: value.apiKeyId, connectedAt: value.connectedAt };
     expect(classifyDisconnectLinkExpectation(connected, { kind: "absent" }, LINK_ID)).toBeNull();
     expect(classifyDisconnectLinkExpectation(connected, { kind: "absent" }, OTHER_LINK_ID)).toBe("other_link");
-    // The receipt belongs to this connection, still connected to the expected link: resume it.
     expect(classifyDisconnectLinkExpectation(connected, { kind: "valid", value: { phase: "prepared", owner } }, LINK_ID)).toBeNull();
     // Not for another link, another owner, an unreadable receipt, or a machine no longer connected.
     expect(classifyDisconnectLinkExpectation(connected, { kind: "valid", value: { phase: "prepared", owner } }, OTHER_LINK_ID)).toBe("disconnect_pending");
@@ -787,3 +782,58 @@ describe("ocx disconnect --expect-link (a Home's revoke)", () => {
     expect(readFileSync(nativeIntentOriginalsPath(), "utf8")).toBe(record);
   });
 });
+
+describe("optional client route warnings do not fail a synced Child", () => {
+  const outcomes = (codex: "current" | "failed") => [
+    { client: "codex", outcome: codex },
+    { client: "aside", outcome: "failed", message: "Local client could not be reconciled safely" },
+    { client: "claude-desktop", outcome: "conflict", message: "Claude Desktop is in first-party mode" },
+    { client: "pi", outcome: "not_installed" },
+  ];
+  async function runWith(args: string[], codex: "current" | "failed", transport: "link" | "hub") {
+    writeClient({ transport });
+    const current = readClientConnectionState();
+    if (current.kind !== "connected") throw new Error("fixture must be connected");
+    const connected = spyOn(connectApi, "syncConnectedClient").mockResolvedValue({ catalogWritten: false, cacheSynced: false, injected: true, stale: false,
+      connection: current.value, routeIntent: { outcomes: outcomes(codex) } } as unknown as Awaited<ReturnType<typeof connectApi.syncConnectedClient>>);
+    const shim = spyOn(shimAutoRestore, "runCodexShimAutoRestoreAsync").mockResolvedValue(undefined);
+    const output: string[] = [], errors: string[] = [];
+    const log = spyOn(console, "log").mockImplementation((...parts) => { output.push(parts.map(String).join(" ")); });
+    const error = spyOn(console, "error").mockImplementation((...parts) => { errors.push(parts.map(String).join(" ")); });
+    try {
+      process.exitCode = 0;
+      const code = await dispatchCommand({ kind: "command", command: "sync", args }, { args } as unknown as CliDispatchDeps);
+      return { code, output, errors };
+    } finally {
+      process.exitCode = 0;
+      connected.mockRestore(); shim.mockRestore(); log.mockRestore(); error.mockRestore();
+    }
+  }
+
+  test("a pinned sync reports optional warnings as partial, exits 0 and marks them for the Home", async () => {
+    const { code, output, errors } = await runWith(["sync", "--expect-link", LINK_ID, "--json"], "current", "link");
+    expect(code).toBe(0);
+    expect(errors).toContain("Route to aside: failed (warning: Local client could not be reconciled safely).");
+    expect(errors).toContain("Route to claude-desktop: conflict (warning: Claude Desktop is in first-party mode).");
+    expect(errors.some(line => line.includes("pi"))).toBe(false);
+    expect(errors.join("\n")).toContain("ocx route to status");
+    expect(errors).toContain("ocx-fanout:optional-client-warnings");
+    expect(JSON.parse(output.at(-1)!)).toEqual({ schema: "ocx.sync.fanout/1", home: { state: "synced", exit: 0 }, fanout: { state: "not-applicable", reason: null }, children: [] });
+    expect(classifySyncResult({ code, stdout: `ocx-fanout:stdout-begin\n${output.at(-1)}`, stderr: ["ocx-fanout:selected:2.97.0", ...errors].join("\n") + "\n" }))
+      .toEqual({ state: "synced", reason: "optional-client-warnings" });
+  });
+
+  test("a core Codex route failure still fails the pinned sync", async () => {
+    const { code, errors } = await runWith(["sync", "--expect-link", LINK_ID, "--json"], "failed", "link");
+    expect(code).toBe(1);
+    expect(errors).toContain("Route to codex: failed.");
+  });
+
+  test("an unpinned connected sync prints the warnings without the Home marker", async () => {
+    const { code, errors } = await runWith(["sync"], "current", "hub");
+    expect(code).toBe(0);
+    expect(errors).toContain("Route to aside: failed (warning: Local client could not be reconciled safely).");
+    expect(errors).not.toContain("ocx-fanout:optional-client-warnings");
+  });
+});
+

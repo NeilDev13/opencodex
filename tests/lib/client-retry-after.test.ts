@@ -21,7 +21,6 @@ describe("formatClientRetryAfter", () => {
     expect(formatClientRetryAfter("172800", now)).toBe("172800");
     expect(formatClientRetryAfter("691200", now)).toBe("691200");
     expect(formatClientRetryAfter("691201", now)).toBe("691200");
-    // An all-digit value of credential length is a valid delay, but its bytes are never echoed.
     expect(formatClientRetryAfter("73915028461739205817", now)).toBe("691200");
     expect(formatClientRetryAfter(1e30, now)).toBe("691200");
   });
@@ -64,6 +63,12 @@ describe("formatClientRetryAfter", () => {
     expect(formatClientRetryAfter("Mon Feb 30 00:00:00 2026", now)).toBeUndefined();
     expect(formatClientRetryAfter("Monday, 02-Xyz-26 00:00:30 GMT", now)).toBeUndefined();
     expect(formatClientRetryAfter("Mon, 02 Nov 2026 25:00:00 GMT", now)).toBeUndefined();
+  });
+
+  test("RFC 850 two-digit years at the 50-year boundary roll back only when later than now", () => {
+    const boundaryNow = Date.parse("2026-12-11T00:00:00Z");
+    expect(formatClientRetryAfter("Sunday, 12-Dec-76 00:00:00 GMT", boundaryNow)).toBe("0");
+    expect(formatClientRetryAfter("Thursday, 10-Dec-76 00:00:00 GMT", boundaryNow)).toBe("691200");
   });
 
   test("anything else yields no advice", () => {

@@ -364,8 +364,6 @@ describe("Anthropic vision planning and management config", () => {
           method: "PUT",
           headers: { "content-type": "application/json" },
           body: JSON.stringify({
-            // Auth-slot id: survives the #2188 membership gate on a config with
-            // no providers, so the vision round-trip below still executes.
             webSearch: { model: "claude-haiku-4-5", backend: "anthropic", reasoning: "high" },
             vision: { model: "claude-sonnet-5", backend: "anthropic", maxDescriptionsPerTurn: 4 },
           }),
@@ -421,7 +419,7 @@ describe("Anthropic vision planning and management config", () => {
       expect(clear.status).toBe(200);
       const clearBody = await clear.json() as Record<string, any>;
       expect(clearBody.webSearch).toEqual({
-        enabled: true, model: "gpt-5.6-luna", streamRoutedModelOutput: false,
+        enabled: true, model: "gpt-6-luna", streamRoutedModelOutput: false,
         anthropicPool: { mixed: false, available: [] },
       });
       // Clearing the backend leaves no selected pool; the derived backend label follows the default model.
@@ -430,7 +428,7 @@ describe("Anthropic vision planning and management config", () => {
       expect(clearedVisionPool.selected).toBeUndefined();
       expect(clearedVision).toEqual({
         enabled: true,
-        model: "gpt-5.6-luna",
+        model: "gpt-6-luna",
         reasoning: "low",
         maxDescriptionsPerTurn: 4,
         timeoutMs: 45_000,
@@ -494,7 +492,6 @@ describe("Anthropic vision planning and management config", () => {
         );
         expect(resp?.status).toBe(400);
       }
-      // No malformed request mutated the config.
       expect(config.visionSidecar).toBeUndefined();
       expect(config.webSearchSidecar).toBeUndefined();
     } finally {

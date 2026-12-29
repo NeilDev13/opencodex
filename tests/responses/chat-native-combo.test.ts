@@ -12,11 +12,11 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { handleChatCompletions } from "../../src/server/chat-completions";
-import { createComboProtocolLanes } from "../../src/server/responses/core-combo-native";
+import { createComboProtocolLanes, dispatchNativeComboChild } from "../../src/server/responses/core-combo-native";
 import { createInferenceSendBudget } from "../../src/server/inference/context";
 import { createProtocolEnvelope } from "../../src/protocols/envelope";
 import { routeConcreteModel } from "../../src/router";
-import { getRequestLogEntries } from "../../src/server/request-log";
+import { beginRequestAttempt, getRequestLogEntries } from "../../src/server/request-log";
 import { clearComboSelectionState, clearComboTargetCooldowns } from "../../src/combos";
 import { clearComboRecallForTests } from "../../src/server/responses/combo-session-recall";
 import { closeRequestHistoryIndex } from "../../src/routing/history/indexer";
@@ -115,7 +115,6 @@ function provider(adapter: string, baseUrl: string, extra: Partial<OcxProviderCo
   return { adapter, baseUrl, allowPrivateNetwork: true, authMode: "key", apiKey: `key-${adapter}`, ...extra };
 }
 
-/** A completed Responses stream, which is what the bridge always asks a Responses upstream for. */
 function responsesStream(text: string): Response {
   const response = responsesSuccess(text, "m2");
   return new Response([
@@ -124,7 +123,6 @@ function responsesStream(text: string): Response {
   ].join(""), { headers: { "content-type": "text/event-stream" } });
 }
 
-/** A Chat completion carrying two choices with logprobs: only the native lane can return it. */
 function twoChoiceCompletion(): Response {
   const choice = (index: number) => ({
     index,
@@ -344,7 +342,6 @@ describe("native Chat candidates in a combo", () => {
 
     expect(response.status).toBe(200);
     const completion = JSON.parse(text) as { choices: unknown[] };
-    // Both choices reach the client: the Responses bridge would have folded them into one.
     expect(completion.choices).toHaveLength(2);
     expect(a.bodies).toHaveLength(1);
     expect(a.bodies[0]).toMatchObject({ model: "m1", messages: MESSAGES, n: 2, logprobs: true, top_logprobs: 1, stream: false });
@@ -357,6 +354,23 @@ describe("native Chat candidates in a combo", () => {
       inbound: "chat", mode: "native", requestPath: ["chat", "chat"],
       attempts: [{ ordinal: 1, mode: "native", requestPath: ["chat", "chat"] }],
     });
+  });
+
+  test("a code-only replay refusal from a native Chat child stops before the backup", async () => {
+    const first = upstream(() => Response.json({ error: { code: "upstream_response_refused" } }, { status: 403 }));
+    const backup = upstream(() => responsesStream("backup"));
+    const config = comboConfig(
+      { a: provider("openai-chat", first.baseUrl), b: provider("openai-responses", backup.baseUrl) },
+      [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }],
+      NATIVE_ON,
+    );
+    const { response, text, rows } = await send(config, { stream: false });
+    expect(first.bodies).toHaveLength(1);
+    expect(backup.bodies).toHaveLength(0);
+    expect(rows[0]?.protocolTrace?.attempts).toMatchObject([{ mode: "native", requestPath: ["chat", "chat"] }]);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("x-should-retry")).toBe("false");
+    expect(JSON.parse(text).error.code).toBe("upstream_response_refused");
   });
 
   test("native combo plaintext reasoning replay follows admission without changing parent callbacks", async () => {
@@ -410,7 +424,6 @@ describe("native Chat candidates in a combo", () => {
     const keyless = await send(config, { stream: false, messages: history }, { headers: thread });
     expect(keyless.response.status).toBe(200);
     expect(a.bodies[3]!.messages[1]!.reasoning_content).toBe(" ");
-    // Native children remain on the combo's parent row and retain its send accounting.
     expect(keyless.rows).toHaveLength(1);
     expect(keyless.rows[0]!.provider).toBe("combo");
     expect(keyless.rows[0]!.spend).toMatchObject({ sends: 1, unresolved: 0 });
@@ -455,8 +468,6 @@ describe("native Chat candidates in a combo", () => {
   });
 
   test("a failed native candidate fails over to the bridge within the shared send budget", async () => {
-    // Five sends on its own ladder, but the combo's per-target budget holds one back for the
-    // second declared target: the native child may reach its upstream three times, not five.
     const a = upstream(() => Response.json({ error: { message: "fixture outage", type: "server_error" } }, { status: 503 }));
     const b = upstream(() => responsesStream("recovered on the bridge"));
     const config = comboConfig(
@@ -475,7 +486,6 @@ describe("native Chat candidates in a combo", () => {
     expect(a.bodies).toHaveLength(3);
     for (const body of a.bodies) expect(body).toMatchObject({ n: 2, messages: MESSAGES });
     expect(b.bodies).toHaveLength(1);
-    // The bridge candidate got a Responses body, built from the source rather than from A's.
     expect(b.bodies[0]).toHaveProperty("input");
     expect(b.bodies[0]).not.toHaveProperty("messages");
     expect(rows).toHaveLength(1);
@@ -489,6 +499,76 @@ describe("native Chat candidates in a combo", () => {
         { ordinal: 2, requestPath: ["chat", "responses"] },
       ],
     });
+  });
+
+  for (const model of ["a/m1", "combo/pair"]) test(`explicit Auto on native Chat stays Standard under forced Fast (${model})`, async () => {
+    const server = upstream(() => twoChoiceCompletion());
+    const config = comboConfig({
+      a: provider("openai-chat", server.baseUrl, { supportsServiceTier: true, chatServiceTier: true }),
+    }, [{ provider: "a", model: "m1" }], NATIVE_ON);
+    config.fastMode = true;
+    config.combos!.pair!.targets[0]!.speedTiers = ["fast"];
+    for (const enabled of [false, true]) {
+      config.autoSpeed = { enabled };
+      const { response, text, rows } = await send(config, { model, stream: false, service_tier: " AuTo " });
+      expect(response.status, text).toBe(200);
+      expect(JSON.parse(text).choices).toHaveLength(2);
+      expect(server.bodies.at(-1)?.service_tier).toBe(enabled ? undefined : "priority");
+      expect(rows).toHaveLength(1);
+      expect(rows[0]!.attempts?.[0]?.tierOutcome?.jevQuotaPacing?.sentTier).toBe(enabled ? "standard" : undefined);
+      expect(rows[0]!.tierOutcome?.jevQuotaPacing?.sentTier).toBe(enabled ? "standard" : undefined);
+    }
+  });
+
+  test("a throwing Auto Chat child returns the one-copy budget before the next target", async () => {
+    const targets = [{ provider: "a", model: "m1" }, { provider: "b", model: "m2" }];
+    const adapter = provider("openai-chat", "http://127.0.0.1:9/v1");
+    const config = comboConfig({ a: adapter, b: { ...adapter } }, targets, NATIVE_ON);
+    config.autoSpeed = { enabled: true };
+    const body = { model: "combo/pair", messages: MESSAGES, service_tier: "auto", stream: false };
+    const bytes = Buffer.byteLength(JSON.stringify(body));
+    const translatorBudget = createTestTranslatorBudget({ maxTurnBytes: bytes });
+    const envelope = createProtocolEnvelope({ inbound: "chat", body, translatorBudget });
+    const source = { inbound: "chat" as const, envelope, dispatchNativeChild: async () => { throw new Error("child failed"); } };
+    const req = new Request("http://localhost/v1/chat/completions");
+    const logCtx = { model: body.model, provider: "combo" };
+    const lanes = createComboProtocolLanes({ source, req, logCtx, config, admissionScope: undefined, comboId: "pair", targets })!;
+    const budget = createInferenceSendBudget(req, logCtx);
+    const plan = lanes.nativeChild(targets[0]!, routeConcreteModel(config, "a/m1"), budget, undefined, false)!;
+    expect(plan.body).not.toHaveProperty("service_tier");
+    expect(translatorBudget.snapshot().currentBytes).toBe(bytes);
+    await expect(dispatchNativeComboChild({
+      source, plan, logCtx, childLog: { model: "", provider: "" },
+      attempt: beginRequestAttempt(1, "a", "m1", "openai-chat"), startedAt: Date.now(),
+      onFirstOutput: () => {}, callbacks: { onTerminal: () => {}, onCancel: () => {}, onResponseComplete: () => {} },
+    })).rejects.toThrow("child failed");
+    expect(translatorBudget.snapshot().currentBytes).toBe(0);
+    const next = lanes.nativeChild(targets[1]!, routeConcreteModel(config, "b/m2"), budget, undefined, false)!;
+    expect(next.body.model).toBe("b/m2");
+    expect(next.quotaPacing?.sentTier).toBe("standard");
+    expect(body).toMatchObject({ model: "combo/pair", service_tier: "auto" });
+    envelope.releaseBody(next.body);
+    expect(translatorBudget.snapshot().currentBytes).toBe(0);
+  });
+
+  test("Chat's native Combo lane sends its approved tier on the primary and standard on fallback", async () => {
+    const primary = upstream(() => Response.json({ error: { message: "fixture rate limit", code: "rate_limit_exceeded" } }, { status: 429 }));
+    const backup = upstream(() => twoChoiceCompletion());
+    const tierSupport = { supportsServiceTier: true, chatServiceTier: true };
+    const config = comboConfig({
+      a: provider("openai-chat", primary.baseUrl, tierSupport),
+      b: provider("openai-chat", backup.baseUrl, tierSupport),
+    }, [
+      { provider: "a", model: "m1" },
+      { provider: "b", model: "m2" },
+    ], NATIVE_ON);
+    config.combos!.pair!.targets[0]!.speedTiers = ["fast"];
+    const { response, text } = await send(config, { stream: false, service_tier: "priority" });
+    expect(response.status, text).toBe(200);
+    expect(JSON.parse(text).choices).toHaveLength(2);
+    expect(primary.bodies.map(body => body.service_tier)).toEqual(["priority"]);
+    expect(backup.bodies).toHaveLength(1);
+    expect(backup.bodies[0]).not.toHaveProperty("service_tier");
   });
 
   test("Chat reasoning intent survives an empty-ladder first target and reaches failover", async () => {
@@ -593,7 +673,6 @@ describe("native Chat candidates in a combo", () => {
     expect(response.status).toBe(200);
     expect(text).toContain("bridged");
     expect(a.bodies).toHaveLength(1);
-    // The bridge always streams internally and cannot carry `n`.
     expect(a.bodies[0]!.stream).toBe(true);
     expect(a.bodies[0]).not.toHaveProperty("n");
     expect(rows[0]!.protocolTrace).toMatchObject({ mode: "legacy-bridge" });
@@ -732,7 +811,6 @@ describe("advisor-inherited admission scope on native combos", () => {
     expect(response.status).toBe(200);
     expect(a.bodies.length).toBeGreaterThan(0);
     expect(b.bodies).toHaveLength(1);
-    // Two choices reach the caller: the failover ran on the native lane, not the bridge.
     expect((JSON.parse(text) as { choices: unknown[] }).choices).toHaveLength(2);
     expect(b.bodies[0]).toMatchObject({ n: 2, logprobs: true });
   });
@@ -845,8 +923,6 @@ describe("advisor-inherited admission scope on native combos", () => {
       headers: advisorHeaders(NARROW), admission: HOST,
     });
 
-    // The internal decision turn must run under the caller's scope: b/m2 is refused before
-    // dispatch, provider b sees no body, and the declared fallback still serves target a.
     expect(b.bodies).toHaveLength(0);
     expect(response.status).toBe(200);
     expect(a.bodies).toHaveLength(1);
@@ -866,8 +942,6 @@ describe("advisor-inherited admission scope on native combos", () => {
   });
 
   test("a bare-id JEV decisionModel outside the inherited scope is refused the same way", async () => {
-    // "m2" has no provider qualifier: the model scan resolves it to provider b, and the
-    // scope must judge the resolved destination, not the string the config named.
     const { config, a, b } = decisionModelCombo("m2");
 
     const { response } = await send(config, { stream: false, reasoning_effort: "high" }, {
@@ -880,8 +954,6 @@ describe("advisor-inherited admission scope on native combos", () => {
   });
 
   test("a JEV decisionModel denied by the inherited model allowlist is never invoked", async () => {
-    // Both providers are in scope, so only the model list can refuse b/m2: the scope
-    // decision must reach the resolved destination, not stop at the provider name.
     const { config, a, b } = decisionModelCombo("b/m2");
 
     const { response, text } = await send(config, { stream: false, reasoning_effort: "high" }, {

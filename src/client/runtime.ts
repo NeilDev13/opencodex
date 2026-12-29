@@ -7,7 +7,8 @@ import { siblingRuntimeField, withSiblingMarker } from "../codex/sibling-start";
 import { issueSiblingHandoff } from "../codex/sibling-handoff";
 import { loadConfig, withConfigMutationLockSync } from "../config";
 import { readRuntimePort, removePid, removeRuntimePort, writePid, writeRuntimePort, type ClientStopOwner, type RuntimePortState } from "../config/process-state";
-import { currentServingCommand } from "../config/serving-runtimes";
+import { currentServingCommand, recordServingRuntime } from "../config/serving-runtimes";
+import { packageVersion } from "../lib/package-version";
 import { installCrashGuards } from "../lib/crash-guard";
 import { observeLocalCredentials } from "../local-credentials/runtime-observation";
 import { verifiedHomeConnection } from "./link-connection";
@@ -24,9 +25,12 @@ import {
 import { findAvailablePort, isAddrInUse, PortUnavailableError, waitForPortAvailable } from "../server/ports";
 import type { ReplacementStartRequest } from "../server/restart-replacement";
 import type { OcxClientConnectionConfig } from "../types";
+import { resolveInboundBodyLimitBytes } from "../server/request-decompress";
+import { requestPolicyView } from "../server/auth-cors";
+import { createLinkedChildClaudeInterceptLifecycle, type LinkedChildClaudeInterceptLifecycle } from "./claude-intercept-child";
 import { createLinkKeySource } from "./link-ingress";
 import { HOME_INITIATED_LINK_TUNNEL } from "./link-relay";
-import { clientInitiatedLinkReadiness, createHomeInitiatedLinkReadiness } from "./link-readiness";
+import { createClientInitiatedLinkReadiness, createHomeInitiatedLinkReadiness } from "./link-readiness";
 import { createClientLinkSupervisor, type ClientLinkSupervisor } from "./link-tunnel";
 import { clientLinkStatePath, isChildInitiatedLink, recordChildInitiatedLink } from "./link-state";
 import { startMachineListener, type MachineListenerDeps } from "./machine-listener";
@@ -37,7 +41,7 @@ import { withClientLifecycleSync } from "./lifecycle-lock";
 import { clientConnectionEnded, clientRestartRollbackAction, clientRestartSupervisor, createClientRestartController, LEGACY_FLAG_RESTART_OWNER, restartOwnerEvidence, type ClientRestartController, type RecordedRestartOwner, type RestartOwner } from "./runtime-restart";
 import { createLinkParityReporter, type LinkParityReporter } from "./link-parity-reporter";
 import { restoreLinkClientRoutingBeforeExit } from "./stop-routing";
-import { observeClientStopOwner } from "./stop-teardown-owner";
+import { observeClientStopOwner, readClientStopProcessStart } from "./stop-teardown-owner";
 import { SUPERVISOR_MARKER_ENVS } from "../lib/supervisor-markers";
 import { isPublishedRuntimeStopping, markClientRuntimeStopping, markClientRuntimeStoppingWithRetry } from "./sync-runtime";
 import { startRouteIntentTick, type RouteIntentTick } from "../integrations/route-intent-tick";
@@ -51,6 +55,7 @@ let activeSupervisor: ClientLinkSupervisor | null = null;
 let activeReporter: LinkParityReporter | null = null;
 let activeRouteWatch: RouteIntentRuntimeWatch | null = null;
 let activeRouteSync: RouteIntentTick | null = null;
+let activeClaudeIntercept: LinkedChildClaudeInterceptLifecycle | null = null;
 let activeHubRelayRefresh: { stop(): void } | null = null;
 // The local-credential observer lives exactly while this process serves (status attestation).
 // Every path that stops serving stops it, including a recycle back to standalone.
@@ -127,10 +132,21 @@ export function clientRuntimeRecord(
 ): RuntimePortState {
   let command: string[] | undefined;
   try { command = currentServingCommand(); } catch { /* no reliable relaunch identity; update admission fails closed */ }
-  return { pid, port, hostname: "127.0.0.1", attestationSecret, ...(command ? { command } : {}), ...siblingRuntimeField(),
+  // Only this process can vouch for its own creation identity; a record for any other pid carries none.
+  const startTime = pid === process.pid ? readClientStopProcessStart(pid) : undefined;
+  return { pid, port, hostname: "127.0.0.1", attestationSecret, ...(startTime ? { startTime } : {}), ...(command ? { command } : {}), ...siblingRuntimeField(),
     ...(clientStopping ? { clientStopping: true as const } : {}),
     ...(explicitClientStopRequested !== undefined ? { clientStopRequested: explicitClientStopRequested } : {}),
     ...(explicitClientStopOwner ? { clientStopOwner: explicitClientStopOwner } : {}), ...(owner ? { restartOwner: owner } : {}) };
+}
+
+/** Publish census metadata only while this exact generation still owns the runtime record. */
+function recordClientServingRuntime(record: RuntimePortState, servingGeneration: string): void {
+  if (!record.command) return;
+  recordServingRuntime({ command: record.command, version: packageVersion(), servedAt: new Date().toISOString(), readsCompressedUsage: true }, undefined, () => {
+    const current = readRuntimePort(process.pid);
+    return !!current && !!record.attestationSecret && current.attestationSecret === record.attestationSecret && current.servingGeneration === servingGeneration;
+  });
 }
 
 /** Evaluated once: the launch environment and parent of this process do not change. */
@@ -226,6 +242,12 @@ export async function recycleStandalone(
     activeReporter?.stop(); activeReporter = null;
     activeRouteWatch?.stop(); activeRouteWatch = null;
     activeRouteSync?.stop(); activeRouteSync = null;
+    try {
+      await activeClaudeIntercept?.stop();
+    } catch (error) {
+      console.warn(`[client] claude intercept stop failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    activeClaudeIntercept = null;
     try {
       await activeSupervisor?.stop();
     } catch (error) {
@@ -422,11 +444,11 @@ export async function startClientRuntime(
     // What `/readyz` reports about the link: the supervisor's tunnel, or for a Home-initiated
     // link the shared relay preflight. A link with neither refuses every relayed request.
     const link = state.value.link;
+    const target = link && { tunnelPort: link.tunnelPort, linkId: link.linkId, apiKeyId: state.value.apiKeyId };
     const linkReadiness: MachineListenerDeps["linkReadiness"] = !linkMode ? undefined
-      : supervisor ? () => clientInitiatedLinkReadiness(supervisor.status())
-      : homeInitiated && link && linkKey
-        ? createHomeInitiatedLinkReadiness({ target: { tunnelPort: link.tunnelPort, linkId: link.linkId, apiKeyId: state.value.apiKeyId }, linkKey })
-        : () => ({ ready: false, reason: "tunnel_unavailable" });
+      : supervisor && target && linkKey ? createClientInitiatedLinkReadiness(supervisor, target, linkKey)
+      : homeInitiated && target && linkKey ? createHomeInitiatedLinkReadiness({ target, linkKey })
+      : () => ({ ready: false, reason: "tunnel_unavailable" });
     const { server, port: boundPort } = await bindClientListener({
       state: state.value,
       linkMode,
@@ -451,6 +473,10 @@ export async function startClientRuntime(
       servingGeneration = randomUUID();
       writeRuntimePort({ ...clientRuntimeRecord(process.pid, boundPort, attestationSecret), servingGeneration,
         clientLinkOwner });
+      const record = readRuntimePort(process.pid);
+      if (record?.attestationSecret === attestationSecret && record.servingGeneration === servingGeneration) {
+        recordClientServingRuntime(record, servingGeneration);
+      }
     };
     const activate = (): void => {
       activeLinkForRecycle = linkMode ? {
@@ -476,6 +502,29 @@ export async function startClientRuntime(
         });
         activeRouteSync = scheduler;
         activeRouteWatch = startRouteIntentWatch(state.value, linkKey, { requestSync: () => scheduler.requestSync() });
+        const linkTunnel = supervisor ?? (homeInitiated ? HOME_INITIATED_LINK_TUNNEL : undefined);
+        if (linkTunnel) {
+          const childIntercept = createLinkedChildClaudeInterceptLifecycle();
+          activeClaudeIntercept = childIntercept;
+          childIntercept.start({
+            config,
+            publicPort: boundPort,
+            requestedPort: preferred,
+            maxRequestBodySize: resolveInboundBodyLimitBytes(config.maxInboundBodyBytes),
+            linkIngress: {
+              tunnelPort: state.value.link.tunnelPort,
+              linkId: state.value.link.linkId,
+              apiKeyId: state.value.apiKeyId,
+              policy: requestPolicyView(config, "127.0.0.1"),
+              linkKey,
+              relay: {
+                diagnostic: recordLinkDiagnostic,
+                bodyLimitBytes: resolveInboundBodyLimitBytes(config.maxInboundBodyBytes),
+                tunnel: linkTunnel,
+              },
+            },
+          });
+        }
       }
     };
     if (!rollback) {
@@ -511,6 +560,12 @@ export async function startClientRuntime(
     activeReporter = null;
     activeRouteWatch?.stop(); activeRouteWatch = null;
     activeRouteSync?.stop(); activeRouteSync = null;
+    try {
+      await activeClaudeIntercept?.stop();
+    } catch (error) {
+      console.warn(`[client] claude intercept stop failed: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    activeClaudeIntercept = null;
     try {
       await activeSupervisor?.stop();
     } catch (error) {
@@ -683,6 +738,12 @@ export async function startClientRuntime(
       activeReporter = null;
       activeRouteWatch?.stop(); activeRouteWatch = null;
       activeRouteSync?.stop(); activeRouteSync = null;
+      try {
+        await activeClaudeIntercept?.stop();
+      } catch (error) {
+        console.warn(`[client] claude intercept stop failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      activeClaudeIntercept = null;
       try {
         await activeSupervisor?.stop();
       } catch (error) {

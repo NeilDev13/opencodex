@@ -1,11 +1,12 @@
 /** @jsxImportSource react */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import ApiKeysWorkspace, { type ApiKeysWorkspaceProps } from "../src/components/apikeys-workspace/ApiKeysWorkspace";
 import { LanguageProvider } from "../src/i18n/provider";
-import type { ApiEndpointInfo } from "../src/pages/api-keys-utils";
+import type { ApiEndpointInfo, ApiKeyPolicySaveResult } from "../src/pages/api-keys-utils";
 
 // Phase 4 of the API tab unit: rename, the delete that waits for its own
 // request, and the zero-vs-unavailable attribution distinction.
@@ -23,34 +24,26 @@ const AUTH_MATRIX = [
   { endpoint: "/v1/models", bearer: "accepted", dedicated: "accepted", xApiKey: "accepted" },
 ] as const;
 
-const globals = ["document", "window", "navigator", "localStorage", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 let active: Root | null = null;
 let rerender: (props: Partial<ApiKeysWorkspaceProps>) => Promise<void> = async () => {};
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom();
+  testWindow = dom.window;
 });
 
 afterEach(async () => {
-  if (active) {
-    const root = active;
-    active = null;
-    rerender = async () => {};
-    await act(async () => { root.unmount(); });
-  }
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
+  try {
+    if (active) {
+      const root = active;
+      active = null;
+      rerender = async () => {};
+      await act(async () => { root.unmount(); });
+    }
+  } finally {
+    await dom.teardown();
   }
 });
 
@@ -93,7 +86,7 @@ async function mount(props: Partial<ApiKeysWorkspaceProps>): Promise<HTMLDivElem
     onDismissNewKey: () => {},
     onCopyKey: () => {},
     onDelete: async () => true,
-    onRename: async () => true,
+    onRename: async () => ({ ok: true }),
     onModelQueryChange: () => {},
     onRetryModels: () => {},
     onCopyModelId: () => {},
@@ -137,8 +130,6 @@ async function typeInto(input: HTMLInputElement, value: string): Promise<void> {
 const button = (c: HTMLElement, text: string): HTMLButtonElement =>
   [...c.querySelectorAll("button")].find(b => b.textContent?.trim() === text)!;
 
-
-
 async function openKey(container: HTMLElement): Promise<void> {
   await act(async () => {
     [...container.querySelectorAll("button")].find(b => b.textContent?.includes("alpha"))!.click();
@@ -162,13 +153,13 @@ test("the rename editor opens with the current name and the server's length cap"
   expect(container.textContent).toContain("Key details");
 });
 
-test("rename is pessimistic: pending locks, failure keeps the draft, success closes", async () => {
-  let settle!: (ok: boolean) => void;
+test("rename is pessimistic: pending locks, failure keeps the draft, a refusal says why, success closes", async () => {
+  let settle!: (result: ApiKeyPolicySaveResult) => void;
   const calls: Array<[string, string]> = [];
   const container = await mount({
     onRename: (id, name) => {
       calls.push([id, name]);
-      return new Promise<boolean>(resolve => { settle = resolve; });
+      return new Promise<ApiKeyPolicySaveResult>(resolve => { settle = resolve; });
     },
   });
   await openKey(container);
@@ -185,16 +176,23 @@ test("rename is pessimistic: pending locks, failure keeps the draft, success clo
   expect(calls).toEqual([["k1", "renamed"]]);
   expect(container.querySelector<HTMLInputElement>("#awi-key-name")!.disabled).toBe(true);
 
-  // Rejected: the editor, the draft and a local error all survive.
-  await act(async () => { settle(false); await Promise.resolve(); });
+  // Failed: the editor, the draft and a local error all survive.
+  await act(async () => { settle({ ok: false, kind: "failed" }); await Promise.resolve(); });
   const afterFailure = container.querySelector<HTMLInputElement>("#awi-key-name")!;
   expect(afterFailure.value).toBe("renamed");
   expect(afterFailure.disabled).toBe(false);
-  expect(container.querySelector(".awi-rename-error")).not.toBeNull();
+  expect(container.querySelector(".awi-rename [role=alert]")?.textContent).toBe("Could not rename the key. Your draft was kept.");
+
+  // Refused by the server: the editor and the draft survive, and the alert gives the server's reason.
+  await act(async () => { button(container, "Save name").click(); });
+  await act(async () => { settle({ ok: false, kind: "rejected", reason: "name: must not be empty" }); await Promise.resolve(); });
+  expect(container.querySelector<HTMLInputElement>("#awi-key-name")!.value).toBe("renamed");
+  expect(container.querySelector(".awi-rename [role=alert]")?.textContent)
+    .toBe("The server rejected this change. name: must not be empty");
 
   // Accepted: only now does the editor close.
   await act(async () => { button(container, "Save name").click(); });
-  await act(async () => { settle(true); await Promise.resolve(); });
+  await act(async () => { settle({ ok: true }); await Promise.resolve(); });
   expect(container.querySelector("#awi-key-name")).toBeNull();
   expect(container.textContent).toContain("Key details");
 });
@@ -547,7 +545,7 @@ test("zero usage and unavailable attribution read differently", async () => {
   const live = await mount({});
   await openKey(live);
   // A live dataset with a zero counter: the key really was used zero times.
-  expect(live.textContent).toContain("Total attributed requests");
+  expect(live.textContent).toContain("Attribution available since");
   expect(live.textContent).toContain("Not used since attribution began");
   expect(live.textContent).not.toContain("No usage has been attributed yet");
 
@@ -558,7 +556,7 @@ test("zero usage and unavailable attribution read differently", async () => {
   await openKey(empty);
   // Same zero counters, but nothing is attributable — a different statement.
   expect(empty.textContent).toContain("No usage has been attributed yet");
-  expect(empty.textContent).not.toContain("Total attributed requests");
+  expect(empty.textContent).not.toContain("Not used since attribution began");
 });
 
 test("a duplicate-id key reports ambiguity instead of a number", async () => {
@@ -573,7 +571,7 @@ test("a duplicate-id key reports ambiguity instead of a number", async () => {
   });
   await openKey(container);
   expect(container.textContent).toContain("Two keys share this ID");
-  expect(container.textContent).not.toContain("Total attributed requests");
+  expect(container.textContent).not.toContain("Attribution available since");
 });
 
 test("the auth matrix renders the server's rows, in the server's order", async () => {

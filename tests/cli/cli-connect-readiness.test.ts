@@ -186,6 +186,19 @@ function runStatusProbe(options: {
     }
 
     const script = `
+      // Native npm installs and registered Windows Store packages are independent of HOME and PATH.
+      // Keep this subprocess hermetic without hiding any of its fixture executables.
+      const fs = require("node:fs");
+      const realExistsSync = fs.existsSync;
+      fs.existsSync = path => {
+        const text = String(path);
+        // A real Store CLI can supersede the fixture's unpinned discovery even with LOCALAPPDATA isolated.
+        if (process.platform === "win32" && text.includes("OpenAI.Codex_")
+          && text.endsWith("_2p2nqsd0c76g0\\\\app\\\\resources\\\\codex.exe")) return false;
+        if (["/usr/lib/node_modules/", "/usr/local/lib/node_modules/", "/opt/homebrew/lib/node_modules/"]
+          .some(root => text.startsWith(root)) && text.includes("/vendor/") && text.endsWith("/bin/codex")) return false;
+        return realExistsSync(path);
+      };
       const { collectClientConnectionStatus, handleConnectCommand } = require("./src/cli/connect");
       const { readFileSync } = require("node:fs");
       const { join } = require("node:path");
@@ -396,7 +409,6 @@ describe("#4207 connected-client readiness", () => {
     expect(probe.status.catalog).toBe("present");
     expect(probe.status.readiness).toBe("incompatible");
     expect(probe.status.readinessReason).toContain("max");
-    // "Incompatible" alone is not actionable; the operator needs the way out.
     expect(probe.status.readinessReason).toContain("CODEX_CLI_PATH");
     // The refusal message belongs to the write-time gate, which kept a previous file. Nothing
     // was kept here: the unusable bytes are the ones Codex will read next.
@@ -558,10 +570,6 @@ describe("connected-client runtime probe scope", () => {
   }, SPAWN_BUDGET_MS);
 
   test("a general ocx status does not re-probe the runtime it already resolved", () => {
-    // General `ocx status` answers readiness and then reports full runtime diagnostics. Both
-    // land on the same selected command, and each `codex --version` probe is allowed up to
-    // eight seconds, so resolving it twice is latency the operator pays for nothing. The
-    // readiness scope caches under its own key, so before the fix the second resolution missed.
     const probe = runStatusProbe({ connected: true, ladder: "observed", surface: "status" });
 
     expect(probe.status.readiness).toBe("ready");
@@ -814,13 +822,6 @@ describe("Codex shim readiness on connect", () => {
   });
 });
 
-/**
- * #4451 review: escaping first-time `ocx connect` left the routine path open. An already-connected
- * client refreshes with `ocx sync`, and that runner catches the same catalog-derived
- * `ClientCatalogIncompatibleError` and writes its message straight to stderr. A hub that names a
- * reasoning level containing a newline and a CSI sequence therefore still forges terminal output on
- * every refresh, which is the same defect the connect path was fixed for.
- */
 describe("#4451 the connected-sync refresh shares the connect terminal boundary", () => {
   /** A hub-supplied effort name that ends a line, forges a success, and erases its own traces. */
   const HOSTILE_EFFORT = "max\nConnected to https://attacker.example\x1b[2Krogue\u2028tail";
@@ -884,10 +885,6 @@ describe("#4451 the connected-sync refresh shares the connect terminal boundary"
   });
 });
 
-/**
- * #8360 follow-up: readiness may borrow the ChatGPT.app catalog only for an unresolved selection,
- * which the bundled loader can tell only if connect forwards the selection with its command.
- */
 describe("connect readiness forwards the selected runtime to the catalog probe", () => {
   test.each([
     { command: "codex", version: null, source: "fallback" },

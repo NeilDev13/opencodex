@@ -1,3 +1,5 @@
+import { BUILD_CHANGED_CODE, EXPECTED_BUILD_HEADER } from "../../src/protocols/runtime-capabilities";
+import { purgeHomeSessionCaches } from "./home-session-purge";
 import { promptForAdminToken, type AdminTokenVerifier } from "./admin-token-dialog";
 import { createBoundedFetch, withFetchDeadline } from "./bounded-fetch";
 import { adminTokenPromptAllowed, apiTargetIdentity, standaloneApiTargets, type ApiPlane, type ApiTarget, type ApiTargets } from "./api-targets";
@@ -15,11 +17,6 @@ export interface ApiTargetCapture {
   requestGeneration: number;
   transport: ApiTarget["transport"];
   relayTargetCheck?: "expected-target-v1";
-  /**
-   * An embedded component supplied its own base while this dashboard had no discovered
-   * topology. Such a capture is authoritative only until discovery configures a machine
-   * or shared plane; after that the live target wins and the capture is stale.
-   */
   standalone?: true;
 }
 
@@ -39,6 +36,7 @@ export function purgeLegacyUsageCache(): void {
 function changeUsageSession(blocked: boolean): void {
   usageSession = { generation: usageSession.generation + 1, blocked };
   purgeLegacyUsageCache();
+  purgeHomeSessionCaches();
   if (typeof window !== "undefined") {
     try { window.dispatchEvent(new window.Event(USAGE_SESSION_CHANGED)); } catch { /* Non-browser event environments. */ }
   }
@@ -50,6 +48,56 @@ export function denyUsageSession(generation: number): void {
 
 /** A successful management mutation may change the source-facet inventory. */
 export const USAGE_SOURCE_INVENTORY_CHANGED = "opencodex:usage-source-inventory-changed";
+
+const PROVIDER_ACCOUNT_AUTH_401_PATHS = new Set([
+  "/api/anthropic/reset-grants",
+  "/api/anthropic/reset-grants/consume",
+  "/api/grok/reset-coupons",
+  "/api/grok/reset-coupons/consume",
+]);
+
+function isProviderAccountAuth401Path(path: string | null): boolean {
+  return path !== null && PROVIDER_ACCOUNT_AUTH_401_PATHS.has(path);
+}
+
+async function isProviderAccountAuth401(
+  path: string | null,
+  response: Response,
+  signal?: AbortSignal | null,
+): Promise<boolean> {
+  if (response.status !== 401 || !isProviderAccountAuth401Path(path) || signal?.aborted) return false;
+  let cloned: Response;
+  try {
+    cloned = response.clone();
+  } catch {
+    return false;
+  }
+  let onAbort: (() => void) | null = null;
+  try {
+    const jsonPromise = cloned.json().catch(() => null);
+    const body = await (signal
+      ? new Promise<unknown>((resolve) => {
+          if (signal.aborted) {
+            resolve(null);
+            return;
+          }
+          onAbort = () => {
+            try { void cloned.body?.cancel?.().catch(() => {}); } catch { /* ignore */ }
+            resolve(null);
+          };
+          signal.addEventListener("abort", onAbort, { once: true });
+          void jsonPromise.then(resolve, () => resolve(null));
+        })
+      : jsonPromise) as { error?: unknown } | null;
+    const error = body?.error;
+    return typeof error === "object" && error !== null && !Array.isArray(error)
+      && (error as { code?: unknown }).code === "auth_failed";
+  } catch {
+    return false;
+  } finally {
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
 
 function sourceInventoryMutation(path: string | null, method: string): boolean {
   if (!path) return false;
@@ -67,10 +115,6 @@ export function sourceInventoryEventMatches(event: Event, apiBase: string): bool
   catch { return false; }
 }
 
-/**
- * Fired after an unauthorized request cannot recover a session. The shell synchronizes
- * its existing readiness state; cancelled callers and newer valid sessions emit no notice.
- */
 export const SESSION_UNAVAILABLE_EVENT = "opencodex:session-unavailable";
 /** Token identity changed; contains only the plane, never credential material. */
 export const SESSION_CHANGED_EVENT = "opencodex:session-changed";
@@ -113,6 +157,39 @@ interface RecoveryAttempt extends SessionRevision { plane: ApiPlane; active: boo
 type AdminTokenPrompt = (verifyToken: AdminTokenVerifier, rememberAllowed?: boolean) => Promise<string | null>;
 const defaultAdminTokenPrompt: AdminTokenPrompt = (verify, allowed) => promptForAdminToken(verify, undefined, allowed);
 type RebootstrapResult = { kind: "minted"; token: string } | { kind: "unavailable" } | { kind: "failed" };
+
+/** A management request about to be sent, described for the version guard. */
+export interface ManagementWrite {
+  plane: ApiPlane;
+  method: string;
+  /** Path below the plane's base URL. */
+  path: string;
+  /** The JSON text of the request, when it has one. */
+  body?: string;
+  signal?: AbortSignal;
+  /** False for Desktop operations: checking the server must not renew their session. */
+  renewSession?: boolean;
+}
+/** The build a write was cleared for (null when it does not depend on one), or the response the caller gets instead. */
+export type WriteDecision = { refused: Response } | {
+  build: string | null;
+  /** The server advertises that it refuses a write naming another build, and lets other origins name one. */
+  comparesBuilds?: boolean;
+  /** Nothing else ties this write to the checked server, so it names the build even with a session. */
+  nameBuild?: boolean;
+};
+interface ManagementWriteGuard {
+  check(write: ManagementWrite): Promise<WriteDecision>;
+  /** The answer for a write whose server could not be established. */
+  unverified(): Response;
+  /** The answer for a write that would have to name its build where the server does not allow that. */
+  cannotNameBuild(plane: ApiPlane): Response;
+}
+/** A session can be renewed while a check runs; the check is then repeated this often in all. */
+const WRITE_CHECK_ATTEMPTS = 3;
+let managementWriteGuard: ManagementWriteGuard | null = null;
+/** runtime-compatibility.ts registers itself here, so this module does not import it. */
+export function setManagementWriteGuard(guard: ManagementWriteGuard | null): void { managementWriteGuard = guard; }
 
 let installed = false;
 let rawFetch: typeof fetch | null = null;
@@ -214,15 +291,46 @@ function runtime(plane: ApiPlane): TargetRuntime {
   return runtimes.get(plane)!;
 }
 
-/**
- * Capture the logical target at the user action boundary, before any await.
- *
- * A component may be mounted with its own `apiBase` (the dashboard's public embedding
- * contract). While this page has no discovered topology that base is the target: the
- * dashboard is standalone and the prop names the server the component manages. Once
- * discovery configures a machine/shared plane the live target is authoritative, so a
- * caller cannot retarget a configured dashboard by passing a different base.
- */
+export function currentApiTargets(): ApiTargets { return ensureTargets(); }
+
+// Returns the plane's opaque session-generation token (null without a dashboard session); never exposes the credential.
+export function apiSessionRevision(plane: ApiPlane): object | null {
+  return hasApiSession(plane) ? runtime(plane).generation : null;
+}
+
+async function clearWrite(guard: ManagementWriteGuard, write: ManagementWrite): Promise<{ refused: Response } | { session: object; build: string | null; nameBuild?: boolean }> {
+  for (let attempt = 0; attempt < WRITE_CHECK_ATTEMPTS; attempt++) {
+    const targetGeneration = apiTargetGeneration;
+    const session = runtime(write.plane).generation;
+    const decision = await guard.check(write);
+    if ("refused" in decision) return decision;
+    // A browser asks a server on another origin before it sends an extra header. One that does not
+    // know the header would block the write, and without the header nothing ties an admin token to it.
+    if (decision.build !== null && !decision.comparesBuilds && !hasApiSession(write.plane)
+      && targetAbsoluteBase(runtime(write.plane).target).origin !== window.location.origin) return { refused: guard.cannotNameBuild(write.plane) };
+    if (apiTargetGeneration !== targetGeneration) return { refused: targetChangedResponse() };
+    if (runtime(write.plane).generation === session) return { session, build: decision.build, nameBuild: decision.nameBuild };
+  }
+  return { refused: guard.unverified() };
+}
+
+function nameExpectedBuild(
+  plane: ApiPlane, input: RequestInfo | URL, init: RequestInit | undefined, { build, nameBuild }: { build: string | null; nameBuild?: boolean },
+): RequestInit | undefined {
+  if (build === null || (hasApiSession(plane) && !nameBuild)) return init;
+  const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+  headers.set(EXPECTED_BUILD_HEADER, build);
+  return { ...init, headers };
+}
+
+/** The server was replaced after the check. Check the new one, so the user learns which one it is. */
+async function explainBuildChange(guard: ManagementWriteGuard, write: ManagementWrite, response: Response): Promise<Response> {
+  const body = await response.clone().json().catch(() => null) as { code?: unknown } | null;
+  if (body?.code !== BUILD_CHANGED_CODE) return response;
+  const decision = await guard.check(write);
+  return "refused" in decision ? decision.refused : response;
+}
+
 export function captureApiTarget(plane: ApiPlane = "shared", explicitBase?: string): ApiTargetCapture {
   const targets = ensureTargets();
   const state = runtime(plane);
@@ -272,11 +380,34 @@ export function isApiTargetCaptureCurrent(capture: ApiTargetCapture): boolean {
   return targetCaptureMatches(capture);
 }
 
+// A wire response with similar error text cannot prove that no request was sent.
+const localTargetCheckFailures = new WeakSet<Response>();
+const verifiedRequestTargets = new WeakMap<RequestInit, ApiTargetCapture>();
+
+export function supportsVerifiedApiTarget(capture: ApiTargetCapture): boolean {
+  return capture.transport !== "relay" || ensureTargets().relayTargetCheck === "expected-target-v1";
+}
+
+function canReplayTargetRequest(init: RequestInit | undefined): boolean {
+  const capture = init && verifiedRequestTargets.get(init);
+  return !capture || (targetCaptureMatches(capture) && supportsVerifiedApiTarget(capture));
+}
+
+export function isLocalTargetCheckFailure(response: Response): boolean {
+  return localTargetCheckFailures.has(response);
+}
+
+function targetCheckUnavailableResponse(): Response {
+  const response = Response.json({ error: "target_check_unavailable" }, { status: 503 });
+  localTargetCheckFailures.add(response);
+  return response;
+}
+
 async function legacyRelayPreflight(capture: ApiTargetCapture): Promise<Response | null> {
   try {
     const machineBase = runtime("machine").target.baseUrl;
     const response = await globalThis.fetch(`${machineBase}/api/machine/status`, { cache: "no-store" });
-    if (!response.ok) return Response.json({ error: "target_check_unavailable" }, { status: 503 });
+    if (!response.ok) return targetCheckUnavailableResponse();
     const status = await response.json().catch(() => null) as { sharedServerOrigin?: unknown } | null;
     if (typeof status?.sharedServerOrigin !== "string" || status.sharedServerOrigin !== capture.origin) {
       try { window.dispatchEvent(new window.Event(TARGET_CHANGED_EVENT)); } catch { /* non-browser */ }
@@ -287,24 +418,20 @@ async function legacyRelayPreflight(capture: ApiTargetCapture): Promise<Response
     } catch { /* non-browser */ }
     return null;
   } catch {
-    return Response.json({ error: "target_check_unavailable" }, { status: 503 });
+    return targetCheckUnavailableResponse();
   }
 }
 
-/**
- * Send a mutation through the target captured when the user acted. Authentication is read
- * only after the captured target is verified. The expected-target header carries the
- * capture's origin; whether that header is negotiated comes from the live target, so a
- * same-identity downgrade uses the fresh legacy preflight.
- */
 export async function targetFetch(
   capture: ApiTargetCapture,
   input: RequestInfo | URL,
   init?: RequestInit,
+  options?: { requireVerifiedTarget: boolean },
 ): Promise<Response> {
   // Every stale capture is refused before authentication or fetch, regardless of who
   // created it. A render-owned capture changes only the capture point, not the fence.
   if (!targetCaptureMatches(capture)) return targetChangedResponse();
+  if (options?.requireVerifiedTarget && !supportsVerifiedApiTarget(capture)) return targetCheckUnavailableResponse();
   let requestUrl: URL;
   try {
     requestUrl = new URL(input instanceof Request ? input.url : String(input), window.location.href);
@@ -333,7 +460,12 @@ export async function targetFetch(
       if (!targetCaptureMatches(capture)) return targetChangedResponse();
     }
   }
-  const response = await globalThis.fetch(input, { ...init, headers });
+  const requestInit: RequestInit = { ...init, headers };
+  if (options?.requireVerifiedTarget) {
+    requestInit.redirect = "error";
+    verifiedRequestTargets.set(requestInit, capture);
+  }
+  const response = await globalThis.fetch(input, requestInit);
   if (capture.transport === "relay" && response.status === 409) {
     const body = await response.clone().json().catch(() => null) as { error?: unknown } | null;
     if (body?.error === "target_changed") {
@@ -513,7 +645,7 @@ function clearLegacySessionToken(): void {
   } catch { /* do not read or migrate old bearer tokens */ }
 }
 
-export function canRememberDashboardDevice(plane: ApiPlane): boolean {
+function canRememberDashboardDevice(plane: ApiPlane): boolean {
   const target = runtime(plane).target;
   return target.transport !== "relay" && target.serverOrigin === window.location.origin
     && (window.location.protocol === "https:" || ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname));
@@ -526,11 +658,34 @@ export function hasRememberedDashboardDevice(plane: ApiPlane): boolean {
   catch { return false; }
 }
 
+const unsentWrites = new WeakSet<Response>();
+
+function markUnsent(response: Response): Response {
+  unsentWrites.add(response);
+  return response;
+}
+
+/** The dashboard refused this Desktop write itself: no server received it. A response body cannot claim that. */
+export function isUnsentWrite(response: Response): boolean {
+  return unsentWrites.has(response);
+}
+
 /** Sensitive Desktop operations never enter renewal, admin fallback or POST replay. */
-export function fetchDesktopSession(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
+export async function fetchDesktopSession(input: RequestInfo | URL, init: RequestInit): Promise<Response> {
   if (!installed) return globalThis.fetch(input, init);
   const state = runtime("machine"), url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
-  if (!targetMatchesUrl(state.target, url)) return Promise.reject(new Error("desktop_target_changed"));
+  if (!targetMatchesUrl(state.target, url)) throw new Error("desktop_target_changed");
+  const method = (init.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+  if (managementWriteGuard && method !== "GET" && method !== "HEAD") {
+    const guard = managementWriteGuard;
+    const cleared = await clearWrite(guard, {
+      plane: "machine", method, path: relativeTargetPath(state.target, url) ?? url.pathname,
+      signal: init.signal ?? undefined, renewSession: false,
+    });
+    if ("refused" in cleared) return markUnsent(cleared.refused);
+    if (runtime("machine").generation !== cleared.session) return markUnsent(guard.unverified());
+    return fetchApiSessionValidation("machine", input, nameExpectedBuild("machine", input, init, cleared) ?? init);
+  }
   return fetchApiSessionValidation("machine", input, init);
 }
 
@@ -741,16 +896,41 @@ export function installApiAuthFetch(): void {
   window.fetch = async (input: RequestInfo | URL, init?: RequestInit) => {
     const classified = classify(input);
     if (!classified) return originalFetch(input, init);
+    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    // A write is checked against the running server before it is sent, and again before each replay:
+    // a 401 can mean the server was replaced since the last check.
+    const guard = classified.bootstrap || method === "GET" || method === "HEAD" ? null : managementWriteGuard;
+    const describeWrite = (): ManagementWrite => {
+      const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
+      return {
+        plane: classified.plane, method, path: relativeTargetPath(runtime(classified.plane).target, url) ?? url.pathname,
+        ...(typeof init?.body === "string" ? { body: init.body } : {}),
+        signal: init?.signal ?? (input instanceof Request ? input.signal : undefined),
+      };
+    };
+    let checked: { build: string | null; nameBuild?: boolean } = { build: null };
+    // Nothing may be awaited between the last session comparison and the request inside this function.
+    const send = async (overrideToken?: string | null): Promise<Response> => {
+      const [sentInput, sentInit] = withAuth(classified.plane, input, nameExpectedBuild(classified.plane, input, init, checked), overrideToken);
+      const answer = await originalFetch(sentInput, sentInit);
+      return guard && answer.status === 412 ? explainBuildChange(guard, describeWrite(), answer) : answer;
+    };
+    if (guard) {
+      const cleared = await clearWrite(guard, describeWrite());
+      if ("refused" in cleared) return cleared.refused;
+      if (runtime(classified.plane).generation !== cleared.session) return guard.unverified();
+      checked = cleared;
+    }
     const state = runtime(classified.plane);
     const generation = state.generation;
     const usageGeneration = usageSession.generation;
     const token = state.session.token;
-    const method = (init?.method ?? (input instanceof Request ? input.method : "GET")).toUpperCase();
+    let path: string | null = null;
     let mutation = false;
     let usageRequest = false;
     try {
       const url = new URL(input instanceof Request ? input.url : String(input), window.location.href);
-      const path = relativeTargetPath(state.target, url);
+      path = relativeTargetPath(state.target, url);
       mutation = classified.plane === "shared" && sourceInventoryMutation(path, method);
       usageRequest = path === "/api/usage" || path === "/api/usage/devices" || path === "/api/usage/source-facets";
     } catch { /* A malformed URL cannot name an inventory mutation. */ }
@@ -765,22 +945,38 @@ export function installApiAuthFetch(): void {
     // Pairing exchanges must not carry the old shared-plane credential. The relay's
     // separate machine-session headers are still attached by sessionHeaders().
     const pairingExchange = classified.bootstrap && method === "POST";
-    const [firstInput, firstInit] = withAuth(classified.plane, input, init, pairingExchange ? null : undefined);
     const callerSignal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
-    const response = await originalFetch(firstInput, firstInit);
+    const response = await send(pairingExchange ? null : undefined);
     if (callerSignal?.aborted && (response.status === 401 || response.status === 403)) return response;
-    const recoverUsage = usageRequest && !callerSignal?.aborted;
-    if (!classified.bootstrap && classified.plane === "shared" && state.generation === generation
-      && response.status === 401) denyUsageSession(usageGeneration);
     if (classified.bootstrap || response.status !== 401) return finish(response);
-    if (runtimes.get(classified.plane) !== state || state.logoutBarrier) return response;
+    if (isProviderAccountAuth401Path(path)) {
+      if (await isProviderAccountAuth401(path, response, callerSignal)) return finish(response);
+      if (callerSignal?.aborted) return response;
+    }
+    // A retired target cannot recover this 401. Leave the current Usage session intact.
+    if (!canReplayTargetRequest(init)) return response;
+    const recoverUsage = usageRequest && !callerSignal?.aborted;
+    if (classified.plane === "shared" && state.generation === generation) denyUsageSession(usageGeneration);
+    // Usage invalidation synchronously notifies listeners that can change the target.
+    if (runtimes.get(classified.plane) !== state || state.logoutBarrier || !canReplayTargetRequest(init)) return response;
     const refreshed = state.session.token;
     if (refreshed && (refreshed !== token || state.generation !== generation)) {
+      if (guard) {
+        const cleared = await clearWrite(guard, describeWrite());
+        if ("refused" in cleared) return cleared.refused;
+        if (state.generation !== cleared.session || !state.session.token) return guard.unverified();
+        checked = cleared;
+      }
       const revision = sessionSnapshot(state);
-      const [retryInput, retryInit] = withAuth(classified.plane, input, init);
-      const retry = await originalFetch(retryInput, retryInit);
+      const retry = await send();
       if (!isCurrentRevision(classified.plane, revision)) return finish(retry);
       if (retry.status !== 401) return finish(retry);
+      if (isProviderAccountAuth401Path(path)) {
+        if (callerSignal?.aborted) return retry;
+        if (await isProviderAccountAuth401(path, retry, callerSignal)) return finish(retry);
+        if (callerSignal?.aborted) return retry;
+        if (!isCurrentRevision(classified.plane, revision)) return finish(retry);
+      }
       clearSessionIfCurrent(classified.plane, refreshed);
     } else {
       if (state.generation !== generation && !state.resolutionInFlight) return response;
@@ -808,10 +1004,23 @@ export function installApiAuthFetch(): void {
       if ((recoverUsage || !callerSignal?.aborted) && !hasApiSession(classified.plane)) reportSessionEvent(classified.plane, SESSION_UNAVAILABLE_EVENT);
       return response;
     }
-    if (callerSignal?.aborted) return response;
-    const [retryInput, retryInit] = withAuth(classified.plane, input, init, next.token);
-    const retry = await originalFetch(retryInput, retryInit);
+    if (callerSignal?.aborted || !canReplayTargetRequest(init)) return response;
+    if (guard) {
+      const cleared = await clearWrite(guard, describeWrite());
+      if ("refused" in cleared) return cleared.refused;
+      // The check can renew the session itself; the replay uses the one it was made under.
+      next = sessionSnapshot(state);
+      if (next.generation !== cleared.session || !next.token) return guard.unverified();
+      checked = cleared;
+      if (callerSignal?.aborted || !canReplayTargetRequest(init)) return response;
+    }
+    const retry = await send(next.token);
     if (retry.status === 401 && isCurrentRevision(classified.plane, next)) {
+      if (isProviderAccountAuth401Path(path)) {
+        if (callerSignal?.aborted) return finish(retry);
+        if (await isProviderAccountAuth401(path, retry, callerSignal)) return finish(retry);
+        if (callerSignal?.aborted || !isCurrentRevision(classified.plane, next)) return finish(retry);
+      }
       clearSessionIfCurrent(classified.plane, next.token);
       if (!callerSignal?.aborted && !hasApiSession(classified.plane)) reportSessionEvent(classified.plane, SESSION_UNAVAILABLE_EVENT);
     }
@@ -831,6 +1040,7 @@ export function fetchAudioUpload(endpoint: string, init: RequestInit): Promise<R
 
 export function resetApiAuthFetchForTests(adminTokenPrompt: AdminTokenPrompt = defaultAdminTokenPrompt): void {
   changeUsageSession(false);
+  managementWriteGuard = null;
   installed = false;
   rawFetch = null;
   configuredTargets = null;

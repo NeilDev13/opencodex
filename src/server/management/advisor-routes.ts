@@ -1,18 +1,10 @@
-/**
- * GET / PUT /api/advisor/settings — the advisor sidecar's management surface.
- *
- * GET answers the RESOLVED settings (defaults applied, sources marked) plus availability, so the
- * GUI/CLI show real runtime state rather than stored fields. PUT is a strict partial patch:
- * unknown keys and wrong types are refused, values are validated against the same resolver the
- * runtime reads, and the patch persists through the locked config writer with the snapshot-
- * restore discipline used by PATCH /api/protocols/settings — a refused or failed write never
- * leaves the live config serving a state the file does not hold.
- */
+import { isConfigWriteRefusal } from "../../config/write-refusal";
 import { activateAdvisor } from "../../lib/advisor-activation";
 import { jsonResponse } from "../auth-cors";
 import { readManagementJsonBodyOr } from "./body";
 import type { ManagementContext } from "./context";
-import { getConfigDir, withConfigDirHardeningSettled } from "../../config/paths";
+import { ConfigNewerVersionError } from "../../config/newer-version";
+import { getConfigDir, getConfigPath, withConfigDirHardeningSettled } from "../../config/paths";
 import { readConfigDiagnostics } from "../../config/diagnostics";
 import { adoptPersistedAdvisor, armDetachedConfigBaseline } from "../../config/live-reconcile";
 import {
@@ -46,6 +38,8 @@ const INVALID_BODY = Symbol("invalid-body");
 interface AdvisorPatch {
   enabled?: boolean;
   model?: string;
+  /** "" clears the secondary model. */
+  fallbackModel?: string;
   effort?: AdvisorEffort;
   policy?: AdvisorPolicy;
   contextMode?: AdvisorContextMode;
@@ -63,6 +57,7 @@ type ParsedPatch = { ok: true; patch: AdvisorPatch } | { ok: false; code: string
 const PATCH_KEYS = new Set([
   "enabled",
   "model",
+  "fallbackModel",
   "effort",
   "policy",
   "contextMode",
@@ -85,7 +80,7 @@ export function parseAdvisorSettingsPatch(body: unknown): ParsedPatch {
   if (Object.keys(body).length === 0) return { ok: false, code: "empty_body", message: "body must set at least one supported advisor setting or reset" };
   for (const key of Object.keys(body)) {
     if (!PATCH_KEYS.has(key)) {
-      return { ok: false, code: "unknown_field", message: "body accepts only enabled, model, effort, policy, contextMode, timeoutMs, maxConsultationsPerTask, contextSharingConsent, autoMountMcp, mcpClients and reset" };
+      return { ok: false, code: "unknown_field", message: "body accepts only enabled, model, fallbackModel, effort, policy, contextMode, timeoutMs, maxConsultationsPerTask, contextSharingConsent, autoMountMcp, mcpClients and reset" };
     }
   }
   const patch: AdvisorPatch = {};
@@ -100,9 +95,6 @@ export function parseAdvisorSettingsPatch(body: unknown): ParsedPatch {
     patch.enabled = body.enabled;
   }
   if (body.model !== undefined) {
-    // An empty or whitespace-only value is the supported "clear the model" state, not an error:
-    // the resolver defaults to an empty model and `advisorRunnable` requires a non-blank one. The
-    // only structural rules are the string type and the trimmed length bound.
     if (typeof body.model !== "string" || body.model.trim().length > 200) {
       return {
         ok: false,
@@ -111,6 +103,16 @@ export function parseAdvisorSettingsPatch(body: unknown): ParsedPatch {
       };
     }
     patch.model = body.model.trim();
+  }
+  if (body.fallbackModel !== undefined) {
+    if (typeof body.fallbackModel !== "string" || body.fallbackModel.trim().length > 200) {
+      return {
+        ok: false,
+        code: "invalid_fallback_model",
+        message: "fallbackModel must be a string whose trimmed value is at most 200 characters; an empty value clears the fallback model",
+      };
+    }
+    patch.fallbackModel = body.fallbackModel.trim();
   }
   if (body.effort !== undefined) {
     if (!isValidAdvisorEffort(body.effort)) {
@@ -205,6 +207,8 @@ function applyPatchInMemory(config: ManagementContext["config"], patch: AdvisorP
   const current: Rec = isRec(config.advisor) ? { ...config.advisor } : {};
   if (patch.enabled !== undefined) current.enabled = patch.enabled;
   if (patch.model !== undefined) current.model = patch.model;
+  if (patch.fallbackModel === "") delete current.fallbackModel;
+  else if (patch.fallbackModel !== undefined) current.fallbackModel = patch.fallbackModel;
   if (patch.effort !== undefined) current.effort = patch.effort;
   if (patch.policy !== undefined) current.policy = patch.policy;
   if (patch.contextMode !== undefined) current.contextMode = patch.contextMode;
@@ -267,6 +271,7 @@ async function putAdvisorSettings(ctx: ManagementContext): Promise<Response> {
   try {
     return await withConfigDirHardeningSettled(getConfigDir(), () => {
       const disk = ctx.deps.saveConfigPreservingClaudeCode ? undefined : readConfigDiagnostics();
+      if (disk?.newerVersion) throw new ConfigNewerVersionError(disk.newerVersion, getConfigPath());
       if (disk?.source === "fallback" || disk?.error) throw new Error("config_unavailable");
       const candidate = disk?.source === "file" ? disk.config : config;
       // This fresh authority owns no live socket. Arm the same object passed to the
@@ -288,7 +293,7 @@ async function putAdvisorSettings(ctx: ManagementContext): Promise<Response> {
       return jsonResponse(advisorInfo(config, mcpSync), 200, req, config);
     });
   } catch (error) {
-    if (published) throw error;
+    if (published || isConfigWriteRefusal(error)) throw error;
     return isConfigLockContention(error)
       ? jsonResponse({ error: { code: "config_busy", message: "Another process is saving the configuration. Try again in a moment." } }, 409, req, config)
       : jsonResponse({ error: { code: "write_failed", message: "The configuration could not be saved." } }, 500, req, config);

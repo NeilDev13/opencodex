@@ -1,11 +1,18 @@
 import { ROUTE_CLIENT_IDS, routeClientIntentDigest, routeIntentDigest, type HomeRouteIntentDocument, type RouteClientId, type RouteClientOutcome } from "../link/route-intent";
+import { compareStrictSemver, parseStrictSemver } from "../lib/strict-semver";
+
+/** Route intent was re-landed in 2.100.3; an unknown version proves nothing. */
+export function routeIntentUpgradeReason(version: string | null | undefined): string | undefined {
+  const parsed = parseStrictSemver(version);
+  if (!parsed || compareStrictSemver(parsed, parseStrictSemver("2.100.3")!) >= 0) return undefined;
+  return `Child ocx ${version} predates route intent; upgrade the Child to 2.100.3 or newer`;
+}
 
 export interface RouteToClientStatus {
   client: RouteClientId;
   /**
    * `unresolved`: only Aside, on a device that follows the Children's Aside default while the Home's
-   * existing Aside ownership cannot be named by stable userIds. Nothing decides it yet, so it is
-   * neither on nor off; the status carries a warning saying how to resolve it.
+   * existing Aside ownership cannot be named by stable userIds.
    */
   intent: "on" | "off" | "unresolved";
   /** `native`: a Home row governed by the Home's own persisted native switch. */
@@ -53,10 +60,7 @@ export function routeToAsideUnresolved(device: RouteToDeviceStatus): RouteToDevi
     ? { client: "aside", intent: "unresolved", source: row.source, applied: null } : row) };
 }
 
-/**
- * Compare receipts with today's intent: an outcome recorded for an earlier intent is stale, never
- * current. That includes an earlier conflict or failure, which says nothing about the new intent.
- */
+/** Compare receipts with today's intent: an outcome recorded for an earlier intent is stale, never current. */
 export function routeToDeviceStatus(
   id: string,
   alias: string,

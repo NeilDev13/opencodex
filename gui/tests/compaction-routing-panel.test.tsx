@@ -1,20 +1,24 @@
 /** @jsxImportSource react */
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act, StrictMode } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
 import CompactionRoutingPanel from "../src/components/CompactionRoutingPanel";
 
-const globals = ["document", "window", "navigator", "localStorage", "sessionStorage", "fetch", "HTMLElement", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previous: Record<string, PropertyDescriptor | undefined>;
+let dom: DomHarness;
 let win: Window;
 let root: Root | undefined;
 let container: HTMLDivElement;
 let setting: { model: string; reasoningEffort?: string; triggers?: string[]; sourceModels?: string[] } | null;
+let additionalInstructions: string | null;
+let supportsPromptSettings: boolean;
+const promptDefaults = { standard: "built-in standard prompt", preservePrefix: "built-in cache-preserving prompt", maxAdditionalInstructionsLength: 8192 };
 let failLoad: boolean;
 let failSave: boolean;
 let combosUnavailable: boolean;
+let combosDelay: Promise<void> | null;
 let writes: unknown[];
 const models = [{ id: "cheap", provider: "gateway", namespaced: "gateway/cheap" }, { id: "compact", provider: "combo", namespaced: "combo/compact" }];
 // A combo reached through an alias carries no `combo/` prefix, which is the shape #5216 was
@@ -22,39 +26,45 @@ const models = [{ id: "cheap", provider: "gateway", namespaced: "gateway/cheap" 
 const ALIASED_COMBO = { id: "fast", model: "quickpick", alias: "quickpick", targets: [{ provider: "xai", model: "a" }, { provider: "gateway", model: "b" }] };
 
 beforeEach(() => {
-  previous = Object.fromEntries(globals.map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]));
-  win = new Window({ url: "http://localhost/" });
-  for (const key of ["document", "window", "navigator", "localStorage", "sessionStorage", "HTMLElement"] as const) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: key === "window" ? win : win[key] });
-  }
-  Object.defineProperty(globalThis, "IS_REACT_ACT_ENVIRONMENT", { configurable: true, value: true });
-  win.localStorage.setItem("ocx-lang", "en");
-  setting = null; failLoad = false; failSave = false; combosUnavailable = false; writes = [];
-  Object.defineProperty(globalThis, "fetch", { configurable: true, writable: true, value: async (_input: unknown, init?: RequestInit) => {
-    if (String(_input).endsWith("/api/combos")) {
-      if (combosUnavailable) return Response.json({ error: "unavailable" }, { status: 503 });
-      return Response.json({ combos: [
-        { id: "compact", model: "combo/compact", targets: [{ provider: "gateway", model: "a" }, { provider: "openai-apikey", model: "b" }, { provider: "gateway", model: "c" }] },
-        ALIASED_COMBO,
-      ] });
-    }
-    if (init?.method === "PUT") {
-      const body = JSON.parse(String(init.body));
-      writes.push(body);
-      if (failSave) return Response.json({ error: "fixture failure" }, { status: 500 });
-      setting = body.compactionRouting;
-    } else if (failLoad) return Response.json({ error: "unavailable" }, { status: 503 });
-    return Response.json({ compactionRouting: setting });
-  } });
+  dom = installDom({ lang: "en", windowGlobals: ["sessionStorage", "HTMLElement"], saveGlobals: ["fetch"] });
+  win = dom.window;
+  setting = null;
+  additionalInstructions = null;
+  supportsPromptSettings = false;
+  failLoad = false;
+  failSave = false;
+  combosUnavailable = false;
+  combosDelay = null;
+  writes = [];
+  dom.setFetch((async (_input: unknown, init?: RequestInit) => {
+      if (String(_input).endsWith("/api/combos")) {
+        if (combosDelay) await combosDelay;
+        if (combosUnavailable) return Response.json({ error: "unavailable" }, { status: 503 });
+        return Response.json({ combos: [
+          { id: "compact", model: "combo/compact", targets: [{ provider: "gateway", model: "a" }, { provider: "openai-apikey", model: "b" }, { provider: "gateway", model: "c" }] },
+          ALIASED_COMBO,
+        ] });
+      }
+      if (init?.method === "PUT") {
+        const body = JSON.parse(String(init.body));
+        writes.push(body);
+        if (failSave) return Response.json({ error: "fixture failure" }, { status: 500 });
+        if ("compactionRouting" in body) setting = body.compactionRouting;
+        if ("compactionAdditionalInstructions" in body) additionalInstructions = body.compactionAdditionalInstructions;
+      } else if (failLoad) return Response.json({ error: "unavailable" }, { status: 503 });
+      return Response.json({
+        compactionRouting: setting,
+        ...(supportsPromptSettings ? {
+          compactionAdditionalInstructions: additionalInstructions,
+          ...(init?.method !== "PUT" ? { routedCompactionPromptDefaults: promptDefaults } : {}),
+        } : {}),
+      });
+    }) as typeof fetch);
 });
 
 afterEach(async () => {
-  if (root) await act(async () => { root!.unmount(); });
-  root = undefined; win.close();
-  for (const key of globals) {
-    if (previous[key]) Object.defineProperty(globalThis, key, previous[key]!);
-    else delete (globalThis as Record<string, unknown>)[key];
-  }
+  await dom.teardown(root);
+  root = undefined;
 });
 
 async function flush() { await act(async () => { await new Promise(resolve => setTimeout(resolve, 10)); }); }
@@ -93,6 +103,92 @@ test("saves model and optional effort, reloads, removes effort, and clears overr
   await save();
   expect(writes.at(-1)).toEqual({ compactionRouting: null });
   expect(container.querySelector<HTMLButtonElement>('#compaction-routing-effort')!.disabled).toBe(true);
+});
+
+test("shows server-provided defaults and saves or clears additional instructions without a routing override", async () => {
+  supportsPromptSettings = true;
+  await render();
+  const field = () => container.querySelector<HTMLTextAreaElement>("#compaction-additional-instructions")!;
+  const change = (value: string) => act(async () => {
+    const target = field();
+    Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(target, value);
+    target.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  const details = field().parentElement!.querySelector("details")!;
+  expect(details.open).toBe(false);
+  expect([...details.querySelectorAll("pre")].map(pre => pre.textContent)).toEqual([promptDefaults.standard, promptDefaults.preservePrefix]);
+  expect(field().parentElement!.textContent).toContain("Native compaction is unchanged.");
+  expect(saveButton().disabled).toBe(true);
+  // The server caps code points, not UTF-16 units, so an emoji-heavy paste must reach the same limit.
+  await change("🙂".repeat(8193));
+  expect([...field().value].length).toBe(8192);
+  await change("Keep unresolved tasks and failed checks.");
+  await save();
+  expect(writes).toEqual([{ compactionAdditionalInstructions: "Keep unresolved tasks and failed checks." }]);
+  expect(field().parentElement!.querySelector("details")).not.toBeNull();
+  await render("/reloaded");
+  expect(field().value).toBe("Keep unresolved tasks and failed checks.");
+  await change("   ");
+  await save();
+  expect(writes.at(-1)).toEqual({ compactionAdditionalInstructions: null });
+  expect(field().value).toBe("");
+});
+
+test("keeps Save disabled until the combo catalog settles so the first save is never lost", async () => {
+  supportsPromptSettings = true;
+  let release!: () => void;
+  combosDelay = new Promise<void>(resolve => { release = resolve; });
+  await render();
+  const field = container.querySelector<HTMLTextAreaElement>("#compaction-additional-instructions")!;
+  expect(field.disabled).toBe(true);
+  expect(saveButton().disabled).toBe(true);
+  release();
+  await flush();
+  expect(field.disabled).toBe(false);
+  expect(saveButton().disabled).toBe(true);
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(field, "draft");
+    field.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  expect(saveButton().disabled).toBe(false);
+});
+
+test("saves routing and additional instructions together, keeps draft on failure, and tolerates null prompt defaults", async () => {
+  supportsPromptSettings = true;
+  await render();
+  const field = () => container.querySelector<HTMLTextAreaElement>("#compaction-additional-instructions")!;
+  const change = (value: string) => act(async () => {
+    const target = field();
+    Object.getOwnPropertyDescriptor(win.HTMLTextAreaElement.prototype, "value")!.set!.call(target, value);
+    target.dispatchEvent(new win.Event("input", { bubbles: true }) as unknown as Event);
+  });
+  await choose("model", "gateway/cheap");
+  await change("Preserve rejected options.");
+  failSave = true;
+  await save();
+  expect(field().value).toBe("Preserve rejected options.");
+  failSave = false;
+  await save();
+  expect(writes.at(-1)).toEqual({
+    compactionRouting: { model: "gateway/cheap" },
+    compactionAdditionalInstructions: "Preserve rejected options.",
+  });
+
+  // Reloading when prompt defaults are omitted or explicitly null hides the prompt controls without breaking routing.
+  supportsPromptSettings = false;
+  await render("/legacy");
+  expect(container.querySelector("#compaction-additional-instructions")).toBeNull();
+  expect(container.querySelector('#compaction-routing-model')).not.toBeNull();
+  const prevFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown, init?: RequestInit) => {
+    if (String(input).endsWith("/api/settings")) {
+      return Response.json({ compactionRouting: setting, compactionAdditionalInstructions: null, routedCompactionPromptDefaults: null });
+    }
+    return prevFetch(input as RequestInfo, init);
+  }) as typeof fetch;
+  await render("/null-defaults");
+  expect(container.querySelector("#compaction-additional-instructions")).toBeNull();
+  expect(container.querySelector('#compaction-routing-model')).not.toBeNull();
 });
 
 test("names each control and the source grid so the summarizer and the covered sources are unmistakable", async () => {

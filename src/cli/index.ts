@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+import "./agy-delegation-env";
+import "../lib/process-holder-native";
 import { serviceStayOutExitCode } from "../service/windows-wrapper-exit";
 import { isSupervisedServiceChild, serviceChildOwnershipDecisionForClassifiedChild } from "../service/service-child-ownership";
 import { withoutSupervisorMarkers } from "../lib/supervisor-markers";
@@ -8,12 +10,15 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { currentServingCommand, deferServiceChildToNewerRuntime, markDelegatedServiceReady, recordServingRuntime } from "../config/serving-runtimes";
 import { packageVersion } from "../lib/package-version";
+import { startBackupConfirmation } from "../update/backup-confirmation";
 import { codexHomeIsAbsent } from "../codex/codex-home-owner";
 import { getCodexHome } from "../codex/paths";
+import { automaticCodexWriteSkip } from "../codex/change-record";
 import { admitUpdateRestartChild } from "./update-restart-child";
 import { HEALTH_SENTINEL_STANDALONE_ARG, startServiceHealthSentinel } from "../service/health-sentinel-launch";
 import { UpdateRestartRequired } from "./update-restart-candidate";
-import { reportUpdateRestartFailure, restartFromCurrentInstallation } from "./update-restart";
+import { restartFromCurrentInstallation } from "./update-restart";
+import { releaseStaleServiceOwner, finishUpdateRestartFailure } from "./stale-proxy-takeover";
 import { findGuiDist } from "../server/gui-static";
 import { inspectGuiBundleFreshness, staleGuiBundleLines } from "../server/gui-freshness";
 // Best-effort recovery for runtime execution and spawned children if launched
@@ -76,13 +81,14 @@ import {
   isPendingTeardownAbandoned,
   listPendingTeardowns,
   pendingTeardownPathFor,
+  pendingTeardownOutstanding,
   pendingTeardownsAreExactly,
   quarantinePendingTeardown,
 } from "../config/pending-teardown";
 import { collectStatus, detectMissingCodexCatalogPath, hubStatusLines, missingCodexCatalogLines, remoteHubBannerLine, remoteHubStatusLines, runtimeSupervisorLine, statusDeadProxyLines, statusProxyUp, statusUnusedProxyLines } from "./status";
 import { stopUninstallProxy } from "./uninstall-stop";
 import { captureUninstallEndpointProof, endpointsToProve, respawnWindowRequired, sharedTeardownAuthorized, uninstallServiceRemoval, type UninstallObservation } from "./uninstall-plan";
-import { takeFlag } from "./runtime-api";
+import { runStatusCommand } from "./status-command";
 import { parseStartOptions, StartArgsError } from "./start-args";
 
 import {
@@ -99,6 +105,9 @@ import { deferSupervisedRestart, reportRestartFailure, type RestartSupervisor } 
 import { requestBoundSystemRestart } from "./system-restart-client";
 import { installCrashGuards } from "../lib/crash-guard";
 import { SpendLedgerOwnerError } from "../lib/spend-ledger-owner";
+import { recordStateManifestAtStartup } from "../state/manifest";
+import { enableCliHomeLease, HomeLeaseError } from "../runtime/home-lease";
+import { clearSocks5Proxy, saveSelectedPort, saveSocks5Proxy } from "./start-config-write";
 import { redactUrlForLog } from "../lib/redact";
 import { dispatchCommand, decideBusyPreferredPort, decideStartExitTeardown, decideStartWithLiveOwner, startupLeftCodexNativeLine } from "./dispatch";
 import { probeOwnerPastRestartParent, takeRestartHandoffMarkers } from "./restart-handoff";
@@ -112,6 +121,7 @@ import {
   START_OWNERSHIP_LIVENESS,
   type LiveProxy,
 } from "../server/proxy-liveness";
+import { discoverRuntimeCapabilities } from "../server/runtime-discovery";
 import { createReadinessGate } from "../server/readiness";
 import { isApiAuthRequired } from "../server/auth-cors";
 import { runReady, type ReadyArgs } from "./ready";
@@ -133,9 +143,9 @@ import { isProcessAlive, ProxyOwnershipRefusedError, refusalNextStep, stopProxy 
 import { startupDataPlaneToken } from "../lib/service-secrets";
 import { assertNotAdminToken, diagnoseService, isServiceOwnershipError, serviceCommand, serviceEnvironmentOwnedHere, serviceStartableFromTray, serviceStatePaths, serviceStatusSummary, uninstallServiceIfInstalled, uninstallServiceDetailed } from "../service";
 import { completeWindowsServiceStopReceipt } from "../service/cli-windows-stop";
-import { acquireOwnershipMutationLease } from "../service/ownership-mutation-lease.mjs";
+import { acquireHomeMutationLease, acquireOwnershipMutationLease } from "../service/home-mutation-lease";
 import { formatStartupRoutingDetail, startupHealthSummary } from "../codex/autostart-health";
-import { injectSystemEnv, reconcileShellHook, revertSystemEnv, uninstallShellHook } from "../server/system-env";
+import { injectSystemEnv, reconcileShellHook, revertSystemEnv, systemEnvConfigured, uninstallShellHook } from "../server/system-env";
 import { startTokenGuardian } from "../oauth/token-guardian";
 import { startHistoryMigrationGuardian } from "../codex/history-migration-guardian";
 import { maybeShowStarPrompt } from "./star-prompt";
@@ -167,9 +177,10 @@ import { uninstallPrivilegeRefusal } from "../lib/config-ownership";
 import { withProcessRuntimeProvenance } from "../lib/bun-runtime";
 import { startArgv } from "../lib/self-launch-argv";
 import { initializeNodeLauncherContext } from "./launcher-context";
-import { abandonedTeardownProbeOncePerEndpoint, assertConnectedClientStopSupported, classifyStopRole, clearRestoredStopReceipts, configuredStopEndpoint, connectedClientStopSkipLine, inheritedTeardownProbeCount, isRegisteredServiceStopTarget, notOwnedTeardownIsAcceptable, preflightConnectedClientStop, preserveConnectedClientRoutingOnExit, proveStandaloneStopRecord, restoreBoundaryOwnership, restoreSharedClientStateAfterStop, settleUnrestoredStopBoundary, stopOwnershipRefused, unclassifiedStopTarget, unsupportedConnectedStop, verifyConnectedStopTarget, type LinkStopPreflight, type StopTargetProof } from "./stop-restore";
+import { abandonedTeardownProbeOncePerEndpoint, assertConnectedClientStopSupported, classifyStopRole, clearRestoredStopReceipts, configuredStopEndpoint, connectedClientStopSkipLine, inheritedTeardownProbeCount, isRegisteredServiceStopTarget, notOwnedTeardownIsAcceptable, preflightConnectedClientStop, preserveConnectedClientRoutingOnExit, proveStandaloneStopRecord, pruneRedundantStopReceipts, restoreBoundaryOwnership, restoreSharedClientStateAfterStop, settleUnrestoredStopBoundary, stopOwnershipRefused, unclassifiedStopTarget, unsupportedConnectedStop, verifyConnectedStopTarget, type LinkStopPreflight, type StopTargetProof } from "./stop-restore";
 import { stopRestoreWriteGuard } from "./stop-restore-guard";
 import { startConnectedClientWithOwnershipFence } from "./client-start-fence";
+import { settleInterruptedIntegrations } from "./start-interrupted-integrations";
 import { recoverStartJournalAfterOwnerRecheck, recoverStartStateUnderOwnershipLease } from "./start-owner-fence";
 import { handledSignalExitCode } from "../lib/handled-signal-exit";
 import { createLocalAttestationSecret } from "../lib/local-management-attestation";
@@ -242,6 +253,7 @@ if (process.argv[2] === "__codebuddy-mcp" || process.argv[2] === "__qoder-mcp") 
 // src/cli/root.ts (Phase 1 of the CLI deepening). runCli exits for
 // version/help and returns the dispatchable head otherwise; the switch below
 // owns command dispatch.
+enableCliHomeLease();
 const head = await runCli(process.argv.slice(2));
 const args = head.args;
 const command = head.command;
@@ -357,8 +369,7 @@ async function chooseListenPort(
       }
     }
     if (shouldPersistSelectedPort(config.port, selected, preferred, options)) {
-      config.port = selected;
-      saveConfig(config);
+      saveSelectedPort(selected, config.port);
     }
     return selected;
   } catch (err) {
@@ -422,23 +433,16 @@ async function handleStart(options: { block?: boolean } = {}) {
   const present = process.env.OPENCODEX_API_AUTH_TOKEN?.trim();
   if (present) assertNotAdminToken(present);
   const startOpts = parseStartCliOptions();
-  if (startOpts.socks5 !== undefined || startOpts.socks5Off) {
-    const proxyConfig = loadConfig();
-    if (startOpts.socks5Off) {
-      if (proxyConfig.proxy && !/^socks5h?:\/\//i.test(proxyConfig.proxy.trim())) {
-        console.error("Cannot use --socks5-off: config.proxy is not a SOCKS5 URL; it was left unchanged.");
-        process.exit(1);
-      }
-      if (proxyConfig.proxy) {
-        delete proxyConfig.proxy;
-        saveConfig(proxyConfig);
-        console.log("Cleared config.proxy (outbound SOCKS5 proxy off).");
-      }
-    } else {
-      proxyConfig.proxy = startOpts.socks5!;
-      saveConfig(proxyConfig);
-      console.log(`Outbound SOCKS5: ${redactUrlForLog(startOpts.socks5!)} (saved to config.proxy)`);
+  if (startOpts.socks5Off) {
+    const outcome = clearSocks5Proxy();
+    if (outcome === "not-socks5") {
+      console.error("Cannot use --socks5-off: config.proxy is not a SOCKS5 URL; it was left unchanged.");
+      process.exit(1);
     }
+    if (outcome === "cleared") console.log("Cleared config.proxy (outbound SOCKS5 proxy off).");
+  } else if (startOpts.socks5 !== undefined) {
+    saveSocks5Proxy(startOpts.socks5);
+    console.log(`Outbound SOCKS5: ${redactUrlForLog(startOpts.socks5)} (saved to config.proxy)`);
   }
   const requestedPort = startOpts.port;
   // Probe the configured port even without state files: a fallback sibling can remove them.
@@ -447,9 +451,10 @@ async function handleStart(options: { block?: boolean } = {}) {
   // A restart replacement waits out its draining parent instead of refusing it, and bounds its handoff log (restart-handoff.ts).
   const restartParent = { restartParentPid: takeRestartHandoffMarkers(process.env), requestedPort, ocxService: process.env.OCX_SERVICE };
   const owner = await probeOwnerPastRestartParent(() => findProxyOwnerBeforeJournalRecovery({ probeConfiguredPort: true, deferPidCleanup: true }), restartParent);
+  owner.live = await releaseStaleServiceOwner(owner.live, { ...restartParent, supervised: supervisedServiceChild }); // stale-proxy-takeover.ts
   if (!owner.live) siblingStart = await recoverStartStateUnderOwnershipLease({
     supervised: supervisedServiceChild,
-    acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+    acquireLease: acquireHomeMutationLease,
     decide: () => serviceChildOwnershipDecisionForClassifiedChild(supervisedServiceChild),
     stayOut: refusal => { console.error("❌ " + refusal); process.exit(serviceStayOutExitCode()); },
     recover: () => recoverStartJournalAfterOwnerRecheck(owner, siblingStart),
@@ -484,6 +489,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   }
 
   updateRestartChild?.check();
+  startBackupConfirmation(); // confirm this npm activation once this proxy serves
   const clientState = readClientConnectionState();
   if (clientState.kind === "invalid" || clientState.kind === "mismatched") {
     throw new Error(`client startup refused: ${clientState.reason}`);
@@ -520,7 +526,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   let boundStart: BoundStart;
   try {
     boundStart = await bindAndPublishStartOwnership({
-      acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+      acquireLease: acquireHomeMutationLease,
       bind: async () => {
         const leasedChildOwnership = serviceChildOwnershipDecisionForClassifiedChild(supervisedServiceChild);
         if (leasedChildOwnership.kind === "stay-out") {
@@ -579,7 +585,7 @@ async function handleStart(options: { block?: boolean } = {}) {
             catch (rollbackError) {
               throw new StartOwnershipRollbackUncertainError([err, rollbackError]);
             }
-            if (err instanceof SpendLedgerOwnerError) {
+            if (err instanceof SpendLedgerOwnerError || err instanceof HomeLeaseError) {
               console.error(`❌ ${err.message}`);
               throw new StartCommandExit(1);
             }
@@ -622,8 +628,9 @@ async function handleStart(options: { block?: boolean } = {}) {
   const { server, serverModule, port, readinessGate, config } = boundStart;
   const { drainAndShutdown, isRecyclingForExit, noteExplicitShutdownRequested } = serverModule;
   markDelegatedServiceReady();
+  recordStateManifestAtStartup(packageVersion()); // the server holds the spend-ledger owner lock from here on
   // Register the relaunch command the service-child deferral consults on a later takeover.
-  recordServingRuntime({ command: currentServingCommand(), version: packageVersion(), servedAt: new Date().toISOString() });
+  recordServingRuntime({ command: currentServingCommand(), version: packageVersion(), servedAt: new Date().toISOString(), readsCompressedUsage: true });
   // Records are visible now; background work may observe this runtime without a gap.
   scheduleCatalogPrewarm();
   installCrashGuards();
@@ -663,10 +670,13 @@ async function handleStart(options: { block?: boolean } = {}) {
     }
     removePid(process.pid);
     removeRuntimePort(process.pid);
-    if (teardown.restoreNativeCodex) {
+    // A signal is no decision about an interrupted write that may have changed config.toml. ocx stop decides itself.
+    const interrupted = teardown.restoreNativeCodex ? automaticCodexWriteSkip() : null;
+    if (interrupted) console.error(`⚠️  ${interrupted.message}`);
+    else if (teardown.restoreNativeCodex) {
       try {
         if (!codexHomeIsAbsent(getCodexHome())) {
-          const restored = restoreNativeCodex({ withWriteGuard: restoreGuard.run });
+          const restored = restoreNativeCodex({ stopping: true, withWriteGuard: restoreGuard.run });
           if (!restored.success) {
             cleanupSucceeded = false;
             console.error(`⚠️  Native Codex restore failed during shutdown: ${restored.message}`);
@@ -733,7 +743,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   // The hook is useful only for an installed Claude Code CLI. Reconcile instead of
   // appending unconditionally so stale OpenCodex-owned hooks are removed as well. A sibling
   // skips it: reconciling to "not injected" would uninstall the live owner's ~/.zshrc hook.
-  if (!siblingStart) reportShellHookFailure(reconcileShellHook(systemEnv.injected));
+  if (!siblingStart) reportShellHookFailure(reconcileShellHook(systemEnv.injected, !systemEnvConfigured(config)));
   await maybeShowStarPrompt(); // once-only Yes/No GitHub-star prompt on first interactive start
   // Codex sync owns the ready/failed verdict, but its successful transition is
   // deferred until the best-effort Claude roster and Desktop registry settle. This
@@ -759,6 +769,7 @@ async function handleStart(options: { block?: boolean } = {}) {
   if (!startupSync.ran) console.log(startupLeftCodexNativeLine(localClientSkipReason(config), server.port ?? port));
   // #7423: routing an update kept in place for this proxy is ours once the startup sync published.
   if (!siblingStart && startupSync.published) completeUpdateTeardownHandover(pid => isProcessAlive(pid) && isLikelyOcxProcess(pid));
+  await settleInterruptedIntegrations(); // before the refresh below, which only touches what the records name
   await refreshOwnedRaycastCatalog(config, port);
   if (!cleaned && !shuttingDown) healthSentinel = startServiceHealthSentinel(config); // after startup reconciliation; never mid-boot or mid-drain
   // #1046: one warning per startup, after BOTH writes. The server's cache
@@ -767,8 +778,8 @@ async function handleStart(options: { block?: boolean } = {}) {
   // both would warn twice.
   const { consumeStartupCacheInvalidationWrite } = await import("../server");
   if (consumeStartupCacheInvalidationWrite() || startupSync.catalogWritten || startupSync.cacheSynced) {
-    const { warnIfStaleCodexAppServersAfterStartupWrite } = await import("../codex/app-server-processes");
-    warnIfStaleCodexAppServersAfterStartupWrite({ log: console });
+    const { warnIfStaleCodexAppServersAfterStartupWriteAsync } = await import("../codex/app-server-processes");
+    await warnIfStaleCodexAppServersAfterStartupWriteAsync({ log: console });
   }
   if (!siblingStart && !currentExternalCodexModelProvider() && !shouldInjectApiAuthHeader(config) && config.syncResumeHistory !== false) {
     historyGuardian = startHistoryMigrationGuardian();
@@ -809,11 +820,8 @@ async function handleStart(options: { block?: boolean } = {}) {
 
 function detachedStartEnvironment(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = withoutSupervisorMarkers(withoutSiblingMarker(process.env));
-  // Only a real service wrapper may claim supervision. A detached ensure/tray child is an
-  // ordinary owner, never a sibling: while live it maintains routing, and on exit restores it.
-  // The supervisor markers ride along whenever this runs inside a service child's
-  // environment, so they must leave with OCX_SERVICE — otherwise the child would
-  // answer the ownership gate as a managed job it is not.
+  // Detached ensure/tray children own routing and restore it on exit. Drop OCX_SERVICE
+  // and the supervisor markers together so only the service wrapper claims supervision.
   delete env.OCX_SERVICE;
   return withProcessRuntimeProvenance(env);
 }
@@ -822,7 +830,7 @@ async function handleEnsure(options: { existingIsSuccess?: boolean; forceStart?:
   const owner = await findProxyOwnerBeforeJournalRecovery({ probeConfiguredPort: true, deferPidCleanup: true });
   if (!owner.live) await recoverStartStateUnderOwnershipLease({
     supervised: false,
-    acquireLease: () => acquireOwnershipMutationLease(serviceStatePaths()),
+    acquireLease: acquireHomeMutationLease,
     decide: () => ({ kind: "proceed" }),
     stayOut: () => { throw new Error("ordinary ensure has no service stay-out decision"); },
     recover: () => recoverStartJournalAfterOwnerRecheck(owner),
@@ -847,6 +855,7 @@ async function handleEnsure(options: { existingIsSuccess?: boolean; forceStart?:
       console.error("Proxy appeared while restart was confirming absence; no start was attempted.");
       return false;
     }
+      await discoverRuntimeCapabilities(live);
       const synced = await syncModelsToCodex(live.port).catch(e => {
         console.error(`⚠️  Model sync skipped: ${e instanceof Error ? e.message : String(e)}`);
         return null;
@@ -859,7 +868,7 @@ async function handleEnsure(options: { existingIsSuccess?: boolean; forceStart?:
       // owns catalog refresh; ensure must not overwrite a working destination.
       // Ensure env file exists for already-running proxy (may have been deleted or pre-dates this feature).
       const systemEnv = await injectSystemEnv(live.port, config).catch(() => ({ injected: false }));
-      if (siblingOfLivePort() === null) reportShellHookFailure(reconcileShellHook(systemEnv.injected));
+      if (siblingOfLivePort() === null) reportShellHookFailure(reconcileShellHook(systemEnv.injected, !systemEnvConfigured(config)));
       if (!systemEnv.injected) await syncClaudeAgentDefsAtProxyStartup(config, live.port);
       // Refresh the Grok Build fence too (same contract as start). Keep the observed
       // bind scope for admission and its responding address for the destination.
@@ -887,7 +896,9 @@ async function handleEnsure(options: { existingIsSuccess?: boolean; forceStart?:
   child.unref();
 
   // A cold start can outlast 8 s on a busy Windows host; see ensure-readiness.ts.
-  const port = (await waitForProxy(ENSURE_READY_TIMEOUT_MS, ensureKeepWaiting(spawnedAt, () => childExited)))?.port;
+  const started = await waitForProxy(ENSURE_READY_TIMEOUT_MS, ensureKeepWaiting(spawnedAt, () => childExited));
+  if (started) await discoverRuntimeCapabilities(started);
+  const port = started?.port;
   if (!port) {
     console.error("❌ Proxy did not become healthy after starting.");
     process.exitCode = 1;
@@ -939,17 +950,15 @@ async function handleTrayProxyStart(existingIsSuccess = true): Promise<boolean> 
       });
       child.unref();
     },
-    // serviceCommand("start") already spends up to 20s confirming the supervised
-    // child. Slow Windows hosts can still be publishing native-main state after that
-    // first window, so keep one shared follow-up budget instead of returning a false
-    // failure while Task Scheduler is still starting the approved child.
+    // serviceCommand("start") already spends up to 20s confirming the supervised child. Slow Windows hosts
+    // can still be publishing native-main state after that first window, so keep one shared follow-up
+    // budget instead of returning a false failure while Task Scheduler is still starting the approved child.
     waitForProxy: () => waitForProxy(40_000),
     info: message => console.log(message),
     error: message => console.error(message),
   });
-  // serviceCommand("start") can set exitCode=1 after its own 20s probe, while
-  // the coordinator's bounded follow-up observes the same service become live.
-  // The final observed state, not the earlier probe, owns this command result.
+  // serviceCommand("start") can set exitCode=1 after its own 20s probe, while the coordinator's bounded
+  // follow-up observes the same service become live. The final observed state owns this command result.
   process.exitCode = ok ? 0 : 1;
   return ok;
 }
@@ -983,7 +992,7 @@ async function handleProxyRestart(
     console.log(`🔄 Running proxy ${candidate.target.version} is older than this CLI (${candidate.cliVersion}); restarting it from the current installation...`);
     const update = await restartFromCurrentInstallation(candidate, deadlineAt, detachedStartEnvironment());
     if (update.ok) console.log(`✅ Proxy updated to ${update.live.version} (PID ${update.live.pid}).`);
-    else reportUpdateRestartFailure(update);
+    else return await finishUpdateRestartFailure(update, () => serviceCommand("restart"));
     process.exitCode = update.ok ? 0 : 1;
     return update.ok;
   }
@@ -1093,8 +1102,14 @@ async function handleStopUnlocked(snapshot: GuardedStopSnapshot | undefined, onF
   // process is one of ours. Recognizing the receipt as abandoned only admits it to the
   // recovery loop below, which still has to prove the recorded endpoint is down before
   // anything is restored.
-  const teardownOwnerStillRunning = (ownerPid: number): boolean =>
-    isProcessAlive(ownerPid) && isLikelyOcxProcess(ownerPid);
+  const teardownOwnerCache = new Map<number, boolean>();
+  const teardownOwnerStillRunning = (ownerPid: number): boolean => {
+    const cached = teardownOwnerCache.get(ownerPid);
+    if (cached !== undefined) return cached;
+    const running = isProcessAlive(ownerPid) && isLikelyOcxProcess(ownerPid);
+    teardownOwnerCache.set(ownerPid, running);
+    return running;
+  };
   const savedLink = connectedClientState.kind === "connected" && connectedClientState.value.transport === "link";
   const pendingTeardowns = savedLink ? [] : listPendingTeardowns();
   const inheritedTeardownSnapshot = savedLink
@@ -1470,10 +1485,17 @@ async function handleStopUnlocked(snapshot: GuardedStopSnapshot | undefined, onF
       if (restore.other) stopFailed = true;
       else if (restore.historyDeferred) historyDeferredNonces = teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces;
       else if (restore.historyOnly) historyOnlyFailure = true;
+      if (restore.other && restore.failures?.length) record.sharedTeardownFailures = restore.failures;
       // A history preflight refusal restored nothing, so the obligation survives (#4718).
       if (restore.historyDeferred) {
         console.error("   The shared teardown was refused before it changed anything, so it is still owed.");
         console.error("   Its receipt is preserved; run 'ocx stop' again once Codex is closed to retry the restore.");
+      }
+      if ((restore.other || restore.historyDeferred) && !connectedStop && recoveredNonces.length > 0) {
+        const pruned = pruneRedundantStopReceipts(inheritedTeardowns, recoveredNonces, teardownNonce);
+        if (historyDeferredNonces && pruned.size > 0) {
+          historyDeferredNonces = historyDeferredNonces.filter(nonce => !pruned.has(nonce));
+        }
       }
       if (!restore.other && !restore.historyDeferred) {
         stopFailed = clearRestoredStopReceipts(record, teardownNonce ? [teardownNonce, ...recoveredNonces] : recoveredNonces) || stopFailed;
@@ -1525,6 +1547,7 @@ async function handleStopUnlocked(snapshot: GuardedStopSnapshot | undefined, onF
     historyDeferred: historyDeferredNonces !== null,
     exitCode: Number(process.exitCode ?? 0),
   };
+  if (record.settlementEvidence || historyOnlyFailure) record.teardownObligationsRemain = pendingTeardownOutstanding();
   const summary = summarizeStopRun(record, signals);
   if (snapshot && !stopFailed) {
     return guardFinalStopSummary(record, () => observeGuardedStopped(snapshot.manager),
@@ -1693,6 +1716,13 @@ async function handleUninstall() {
     console.error(`⚠️  Codex autostart shim removed failed: ${err instanceof Error ? err.message : String(err)}`);
   }
 
+  if (process.platform === "linux" || process.platform === "darwin") {
+    await runStep("Claude command shim removed", async () => {
+      const { manageClaudeShim } = await import("../claude/command-shim");
+      if (manageClaudeShim(["uninstall"]) !== 0) throw new Error("Claude shim was not removed safely");
+    });
+  }
+
   if (failures.length === 0) {
     await runStep("opencodex config removed", async () => {
       const result = await removeOwnedConfigAfterDesktopCleanup(observed);
@@ -1712,184 +1742,6 @@ async function handleUninstall() {
     process.exit(1);
   }
   console.log("\n✅ opencodex local state removed. Remove the package with: npm uninstall -g @bitkyc08/opencodex");
-}
-
-async function handleStatus() {
-  const statusArgs = args.slice(1);
-  // Order-independent: the previous form only honoured `--json` as the LONE argument, so
-  // `ocx status --json --anything` silently printed human output to a caller that asked
-  // for JSON. Take the flag out of argv, then reject whatever is left over -- which keeps
-  // the strict unknown-argument behaviour rather than trading one defect for another.
-  const wantsJson = takeFlag(statusArgs, "--json");
-  if (statusArgs.length > 0) {
-    console.error("Usage: ocx status [--json]");
-    process.exit(1);
-  }
-
-  const status = await collectStatus({ mainAccountPolicy: wantsJson });
-  if (wantsJson) {
-    console.log(JSON.stringify(status.json, null, 2));
-    return;
-  }
-
-  // First line of the report, above the proxy line, deliberately (#4236): on a connected client
-  // the provider/login/model lines describe the HUB, and the lines that describe this machine
-  // are tagged `(local)`. A reader who sees neither draws the wrong conclusion from a correct
-  // report — an agent read `xai ✗ not logged in` off a client and decided the hub could not
-  // serve grok.
-  const remoteHubBanner = remoteHubBannerLine(status.json.remoteHub, status.json.connection.transport);
-  if (remoteHubBanner) console.log(remoteHubBanner);
-  // `(local)` only while connected: on a standalone install every line is local, and tagging
-  // them all would be noise that trains the reader to skip the tag.
-  const local = status.json.remoteHub.connected ? " (local)" : "";
-  if (statusProxyUp(status.json)) {
-    console.log(`✅ Proxy: ${status.proxyLabel}${local}`);
-  } else {
-    console.log(`❌ Proxy: ${status.proxyLabel}${local}`);
-  }
-  console.log(`   Health: ${status.healthLabel}${local}`);
-  if (status.json.claudeDesktop.desiredEnabled && !status.json.claudeDesktop.policy.ok) {
-    console.log(`   ⚠️  Claude Desktop 3P health: ${status.json.claudeDesktop.policy.status}`);
-    console.log(`      ${status.json.claudeDesktop.policy.message}`);
-    console.log(`      Action: ${status.json.claudeDesktop.policy.action}`);
-  }
-  // Printed here, not only in --json: a stale ocx on PATH is exactly the situation where
-  // the operator is reading human output and wondering why the CLI disagrees with the
-  // dashboard. Adding the JSON field alone would satisfy a test and help nobody (#2701).
-  if (status.json.versionSkew.warning) {
-    console.log(`   ⚠️  ${status.json.versionSkew.warning}`);
-  }
-  for (const line of statusUnusedProxyLines(status.json)) {
-    console.log(`   ${line}`);
-  }
-  if (!statusProxyUp(status.json)) {
-    // The service summary a few lines below already tells a registered-but-not-serving
-    // user to repair. Printing "install the persistent service" unconditionally
-    // contradicted it in the same report, and install re-registers: UAC on Windows and a
-    // possible WinSW-to-scheduler switch for someone who already has a service.
-    const installed = status.json.startup.serviceInstalled && !status.json.startup.serviceConflict;
-    // #1419: the records outliving the process is the only evidence the user gets that a
-    // previous run ended without cleanup. Deliberately hedged and cause-neutral — cleanup
-    // ignores unlink failures and the records carry no session provenance, so this cannot
-    // prove a crash, only that the last run left state behind. The restart advice below is
-    // not repeated here; one recommendation per report.
-    if (status.json.proxy.staleProcessState) {
-      console.log("     Stale process records remain, so the previous run may have exited unexpectedly.");
-      if (!installed) {
-        console.log("     No background service was available to restart it.");
-      }
-    }
-    console.log(installed
-      ? "     Restart with 'ocx start', or refresh the installed service: 'ocx service repair'."
-      : "     Restart with 'ocx start', or install the persistent service: 'ocx service install'.");
-    // Restarting is only half the choice. A user who cannot sign in to Codex at all needs the
-    // way out that does not require this proxy to come back (#5261).
-    for (const line of statusDeadProxyLines(status.json)) {
-      console.log(`     ${line}`);
-    }
-  }
-  console.log(`   Dashboard: ${status.json.dashboard.url}${local}`);
-  // The dashboard is a build artifact, so a checkout that moved without `bun run build:gui` keeps
-  // serving the previous bundle and every feature added since simply does not appear (#5196's
-  // usage panel was invisible this way for five days). Reported next to the dashboard URL, which
-  // is where someone looks when the page is wrong.
-  for (const line of staleGuiBundleLines(inspectGuiBundleFreshness({
-    bundlePath: findGuiDist(),
-    sourcePath: join(import.meta.dir, "..", "..", "gui", "src"),
-  }))) {
-    console.log(`     ${line}`);
-  }
-  console.log(`   Config: ${status.json.paths.config}${local}`);
-  console.log(`   PID file: ${status.json.paths.pid}${local}`);
-  console.log(`   Runtime: ${status.json.paths.runtime}${local}`);
-  if (runtimeSupervisorLine(status.json.startup)) console.log(`   ${runtimeSupervisorLine(status.json.startup)}`);
-  console.log(`   Runtime source: ${status.json.runtime.source}${status.json.runtime.overrideEnv ? ` (${status.json.runtime.overrideEnv})` : ""}${local}`);
-  // On a client this is the local default, which routing does not use — the hub applies its own.
-  console.log(`   Default provider: ${status.json.defaultProvider}${local}`);
-  // One block rather than six scattered lines, and only on a hub: `hubStatusLines` owns the
-  // sentences so they are testable without spawning the CLI. It prints no token value.
-  if (status.json.hub) {
-    for (const line of hubStatusLines(status.json.hub)) console.log(`   ${line}`);
-  }
-  console.log(status.json.remoteHub.link
-    ? `   Remote Link Home: ${status.json.connection.state} (${status.json.remoteHub.link.homePhrase}, ${status.json.remoteHub.link.linkId})`
-    : `   ${status.json.connection.transport === "link" ? "Remote Link Home" : "Remote hub"}: ${status.json.connection.state}${status.json.connection.serverUrl ? ` (${status.json.connection.serverUrl})` : ""}`);
-  if (status.json.connection.state === "invalid" || status.json.connection.state === "mismatched") {
-    console.log(`   ⚠️  ${status.json.connection.reason}`);
-  }
-  console.log(`   Codex autostart: ${status.json.codexAutostart ? "enabled" : "disabled"}${local}`);
-  console.log(`   Restart safety: ${startupHealthSummary(status.json.startup)}${local}`);
-  console.log(`   ${formatStartupRoutingDetail(status.json.startup)}${local}`);
-  // Independent of whether the proxy is up: a catalog pointer whose file is gone stops Codex
-  // loading its config at all, and presents as the same blank wall as dead routing (#5261).
-  // Tagged `(local)` on its header like every other local-state line, so a connected client
-  // cannot read a finding about its own Codex home as something the hub reported.
-  missingCodexCatalogLines(detectMissingCodexCatalogPath())
-    .forEach((line, index) => console.log(`   ${line}${index === 0 ? local : ""}`));
-  if (status.json.startup.routingKind === "native") {
-    let retainedProviderTable = false;
-    try {
-      retainedProviderTable = readOcxProviderTableBlock() !== null;
-    } catch {
-      // The routing snapshot owns unreadable-config reporting. A later read race must not
-      // turn this diagnostic command into a teardown failure.
-    }
-    if (retainedProviderTable) {
-      console.log(`   ⚠️  Codex provider table retained${local}: [model_providers.opencodex] remains while root routing is native. Remove with 'ocx restore --remove-codex-provider-table'; tagged conversations will stop opening.`);
-    }
-  }
-  console.log(`   Service: ${status.json.service.summary}${local}`);
-  console.log(`   ${status.json.codexShim.summary}${local}`);
-  console.log(`   Codex runtime: ${status.json.codexRuntime.path}${local}`);
-  console.log(`   Codex version: ${status.json.codexRuntime.version ?? "unknown"}${local}`);
-  console.log(`   Codex source: ${status.json.codexRuntime.source}${local}`);
-  console.log(`   Codex home: ${status.json.codexHome.effectiveCodexHome}${local}`);
-  if (status.json.codexHome.warning) {
-    console.log(`   ⚠️  ${status.json.codexHome.warning}`);
-    console.log(`      Action: ${status.json.codexHome.action}`);
-  }
-  console.log(`   Catalog clamp: ${status.json.codexRuntime.catalogClamp.active ? "active" : "inactive"}`);
-  if (status.json.codexRuntime.catalogClamp.removedEfforts.length > 0) {
-    console.log(`   Removed efforts: ${status.json.codexRuntime.catalogClamp.removedEfforts.join(", ")}`);
-  }
-  if (status.json.codexRuntime.warning) {
-    console.log(`   ⚠️  ${status.json.codexRuntime.warning}`);
-  }
-  if (status.json.codexPlugins.applicable) {
-    const icon = status.json.codexPlugins.stale ? "⚠️ " : "✅";
-    console.log(`   ${icon} Codex bundled plugins: ${status.json.codexPlugins.summary}`);
-    if (status.json.codexPlugins.suggestedRepair) {
-      console.log(`      Suggested: ${status.json.codexPlugins.suggestedRepair}`);
-    }
-  }
-  const { collectOAuthHealthEntriesForCli, oauthLoginSummary } = await import("../oauth");
-  const { emailMaskingEnabled } = await import("../lib/privacy");
-  const { formatOAuthHealthForStatus } = await import("./status-oauth");
-  // On a connected client the HUB's providers and logins come first, because they are the ones
-  // that decide what a request can route to. The local block still prints — an operator debugging
-  // a half-migrated machine needs to see it — but under a heading that says it is not in use, and
-  // below the hub's, so the hub's is what a reader (or an agent) encounters first (#4236).
-  for (const line of remoteHubStatusLines(status.json.remoteHub, status.json.connection.transport)) console.log(`   ${line}`);
-  if (status.json.remoteHub.connected) {
-    console.log(status.json.remoteHub.stateSource === "unavailable"
-      ? status.json.connection.transport === "link"
-        ? "   Local-only credential state (Home state is unavailable over Remote Link):"
-        : "   Local-only credential state (this is NOT the hub's; the hub's state could not be read):"
-      : "   Local-only (not used for routing while connected):");
-  }
-  console.log(`   OAuth logins${local}:`);
-  // The operator's own `privacy.maskEmails` decision applies to the CLI too: `ocx status` is not
-  // the dashboard, but it reads the same stored addresses, and a flag that only moved one of the
-  // two would leave the operator unable to tell which surface they had configured.
-  for (const e of oauthLoginSummary(emailMaskingEnabled(loadConfig()))) {
-    console.log(`     ${e.provider.padEnd(10)} ${e.loggedIn ? `✓ logged in${e.email ? ` (${e.email})` : ""}` : "✗ not logged in"}`);
-  }
-  const oauthHealthBlock = formatOAuthHealthForStatus(await collectOAuthHealthEntriesForCli());
-  if (oauthHealthBlock) {
-    for (const line of oauthHealthBlock.split("\n")) {
-      console.log(`   ${line}`);
-    }
-  }
 }
 
 async function handleRecoverHistory() {
@@ -1991,7 +1843,7 @@ process.exit(await dispatchCommand(head, {
   handleRestartStartWhenStopped,
   handleProxyRestart,
   handleUninstall,
-  handleStatus,
+  handleStatus: () => runStatusCommand(args),
   handleRecoverHistory,
   handleReady,
   serviceCommand,

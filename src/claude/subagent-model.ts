@@ -7,22 +7,13 @@ import { knownModelIdsForProvider } from "../router";
 import { decodeRoutedModelIdOrThrow } from "../providers/slug-codec";
 import { SAFE_AGENT_MODEL_ID } from "../config/subagent-models";
 import { resolveDesktop3pAlias } from "./desktop-3p";
+import { COMBO_NAMESPACE, isNativeAliasCombo, preservesPhysicalComboProvider, resolveComboId } from "../combos/identifiers";
 export { SAFE_AGENT_MODEL_ID } from "../config/subagent-models";
 
-/** Roster entry -> alias + display parts. Entries are bare native slugs or "provider/id".
- * Codex-facing encoded ids (`provider/vendor-model`) decode to the native slash id first
- * so the alias joins the raw-native context-window map (context-windows.ts). */
+/** Roster entry -> alias + display parts. Entries are bare native slugs, configured combo aliases,
+ * or "provider/id". Codex-facing encoded ids (`provider/vendor-model`) decode to the native slash
+ * id first so the alias joins the raw-native context-window map (context-windows.ts). */
 
-/**
- * Generated subagent defs cannot rely on the parent's auto-context compaction
- * pairing, so their [1m] marker follows the unpaired long-context rule
- * (long-context.ts): mark when the effective window (exact selector, then the
- * canonical [1m] form, then bare) is >= 1M or can host the default compact window,
- * whose overflow Claude Code compacts on as `prompt is too long`; strip an inherited
- * marker the window cannot carry; with no window information, keep the selector as it
- * was. Genuine routed [1m] ids are preserved through the canonical-exact lookup.
- * (#854; devlog/_plan/261009_claude_1m_default/020)
- */
 /**
  * The marking mode a subagent selector gets: real Anthropic models (a bare `claude-*` passthrough
  * id, or a Claude row on either Anthropic pool) need a genuine 1M; everything else follows the
@@ -38,10 +29,6 @@ function subagentSelectorMode(bare: string): AutoContextMode {
   return anthropic ? AUTO_CONTEXT_OFF : UNPAIRED_AUTO_CONTEXT;
 }
 
-/**
- * `accounting200k` (claudeCode.contextAccounting "200k") stops automatic marking only: an unmarked
- * selector stays bare, while an explicit [1m] still follows its selector's safety rule.
- */
 export function withSubagentContextMarker(selector: string, windows: Record<string, number>, accounting200k = false): string {
   const bare = stripOneMillionMarker(selector);
   const wasMarked = selector !== bare;
@@ -56,7 +43,42 @@ export function withSubagentContextMarker(selector: string, windows: Record<stri
   }
   return wasMarked ? selector : bare;
 }
+function isComboDisabled(config: OcxConfig, comboId: string): boolean {
+  const canonical = `${COMBO_NAMESPACE}/${comboId}`.toLowerCase();
+  return (config.disabledModels ?? []).some(disabled =>
+    stripOneMillionMarker(disabled).toLowerCase() === canonical,
+  );
+}
+
+function bareNativeAliasComboId(entry: string, config: OcxConfig): string | null {
+  if (preservesPhysicalComboProvider(config)) return null;
+  const bare = stripOneMillionMarker(entry);
+  if (bare.startsWith(`${COMBO_NAMESPACE}/`)) return null;
+  const comboId = resolveComboId(config, bare);
+  return comboId && isNativeAliasCombo(config.combos?.[comboId] ?? {}) ? comboId : null;
+}
+
+function nativePreservingEntryAlias(value: string, config: OcxConfig): string {
+  if (bareNativeAliasComboId(value, config)) return claudeCodeNativeAlias(value);
+  return entryParts(value, config).alias;
+}
+
 export function entryParts(entry: string, config: OcxConfig): { alias: string; id: string; provider: string } {
+  const bare = stripOneMillionMarker(entry);
+  const suffix = entry.slice(bare.length);
+  if (!preservesPhysicalComboProvider(config)) {
+    const comboId = resolveComboId(config, bare);
+    if (comboId) {
+      const bareNativeAlias = !bare.startsWith(`${COMBO_NAMESPACE}/`)
+        && isNativeAliasCombo(config.combos?.[comboId] ?? {});
+      if (!bareNativeAlias || !isComboDisabled(config, comboId)) {
+        const canonical = `${comboId}${suffix}`;
+        const aliasSlash = entry.indexOf("/");
+        const id = bare.startsWith(`${COMBO_NAMESPACE}/`) ? canonical : entry.slice(aliasSlash + 1);
+        return { alias: claudeCodeAlias(COMBO_NAMESPACE, canonical), id, provider: COMBO_NAMESPACE };
+      }
+    }
+  }
   const slash = entry.indexOf("/");
   if (slash > 0) {
     const provider = entry.slice(0, slash);
@@ -80,25 +102,28 @@ function selectorIdentity(selector: string): string {
   return fullSelectorIdentity(stripOneMillionMarker(selector));
 }
 
-/** Whether the config opted into 200k accounting (shared by roster, self and force markers). */
 export function accountsAt200k(config: OcxConfig): boolean {
   return config.claudeCode?.contextAccounting === "200k";
 }
 
-/** Resolve only currently exposed entries; retained roster rows are not exposure proof. */
 export function resolveSubagentForceModel(config: OcxConfig, windows: Record<string, number>, available: SubagentForceExposure): string | null {
   const entry = config.claudeCode?.subagentModelForce;
   if (typeof entry !== "string" || !SAFE_AGENT_MODEL_ID.test(entry)) return null;
   try {
-    const parts = entryParts(entry, config);
-    if ((config.disabledModels ?? []).some(disabled => {
-      try { return selectorIdentity(entryParts(disabled, config).alias) === selectorIdentity(parts.alias); } catch { return false; }
-    })) return null;
+    let parts = entryParts(entry, config);
     const selectors = "selectors" in available ? available.selectors : available.entries.flatMap(candidate => {
-      try { return [entryParts(candidate, config).alias]; } catch { return []; }
+      try { return [nativePreservingEntryAlias(candidate, config)]; } catch { return []; }
     });
-    const exposed = selectors.some(candidate => selectorIdentity(candidate) === selectorIdentity(parts.alias));
-    if (!exposed) return null;
+    const isExposed = (alias: string) => selectors.some(candidate => selectorIdentity(candidate) === selectorIdentity(alias));
+    if (!isExposed(parts.alias) && bareNativeAliasComboId(entry, config)) {
+      const nativeAlias = claudeCodeNativeAlias(entry);
+      if (isExposed(nativeAlias)) parts = { alias: nativeAlias, id: entry, provider: "native" };
+    }
+    const targetIdentity = selectorIdentity(parts.alias);
+    if ((config.disabledModels ?? []).some(disabled => {
+      try { return selectorIdentity(nativePreservingEntryAlias(disabled, config)) === targetIdentity; } catch { return false; }
+    })) return null;
+    if (!isExposed(parts.alias)) return null;
     const bare = stripOneMillionMarker(parts.alias);
     const requestedMarker = bare !== parts.alias;
     const exactMarkedExposure = requestedMarker && selectors.some(candidate =>

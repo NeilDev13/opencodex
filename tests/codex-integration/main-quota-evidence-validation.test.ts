@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAIN_CODEX_ACCOUNT_ID as MAIN } from "../../src/codex/account-id";
+import { CodexMainAccountHardLockError } from "../../src/codex/auth-context";
 import { getMainAccountHardLockStatus } from "../../src/codex/main-account-hard-lock";
 import { captureMainQuotaWriter, clearMainAccountInfoCache, observeMainQuotaIdentity } from "../../src/codex/main-account-cache";
 import {
@@ -30,7 +31,6 @@ afterEach(() => {
   removeTreeWithRetry(home);
 });
 
-/** Observe a synthetic main identity and capture the live writer used to publish its fixture quota. */
 function writerFor(accountId = "fixture-main-a") {
   observeMainQuotaIdentity(accountId);
   const writer = captureMainQuotaWriter(accountId);
@@ -39,6 +39,28 @@ function writerFor(accountId = "fixture-main-a") {
 }
 
 describe("raw policy evidence validation", () => {
+  test.each(["seconds", "milliseconds", "unknown", "out-of-range"] as const)("keeps a blocking reading with a %s reset", unit => {
+    const resetMs = Math.ceil(Date.now() / 1000) * 1000 + 60 * 60 * 1000;
+    const outOfRange = 8_640_000_000_000_001;
+    const resetAt = unit === "unknown" ? undefined
+      : unit === "out-of-range" ? outOfRange
+        : unit === "seconds" ? resetMs / 1000 : resetMs;
+    const data: WhamUsageResponse = { rate_limit: { primary_window: { used_percent: 99, reset_at: resetAt } } };
+    const expected = unit === "unknown" || unit === "out-of-range" ? { weeklyPercent: 99 } : { weeklyPercent: 99, weeklyResetAt: resetAt };
+    expect(parseUsageQuota(data)).toEqual(expected);
+    const policyQuota = parseMainPolicyUsageQuota(data);
+    expect(policyQuota).toEqual(expected);
+    setAccountQuotaFromParsed(MAIN, parseUsageQuota(data), undefined, writerFor(), policyQuota);
+    const status = getMainAccountHardLockStatus({ codexMainAccountHardLock: true });
+    expect(status.state).toBe("blocked");
+    expect(status.resetAt).toBe(unit === "unknown" || unit === "out-of-range" ? undefined : resetMs);
+    if (unit === "out-of-range") {
+      const error = new CodexMainAccountHardLockError(outOfRange);
+      expect(error.resetAt).toBeUndefined();
+      expect(error.message).toContain("reset time unknown");
+    }
+  });
+
   for (const slot of ["primary_window", "secondary_window", "tertiary_window"] as const) {
     test.each([
       -1, "-1", " -0.01 ", 101, "101", 100.01, " 100.01 ",
@@ -150,16 +172,14 @@ describe("main policy window replacement", () => {
   const weeklySeconds = 7 * 24 * 60 * 60;
   const monthlySeconds = 30 * 24 * 60 * 60;
 
-  /** Publish the same fixture through display normalization and strict policy validation. */
   function publish(data: WhamUsageResponse) {
     setAccountQuotaFromParsed(MAIN, parseUsageQuota(data), undefined, writerFor(), parseMainPolicyUsageQuota(data));
   }
 
-  /** Hydrate a sixteen-day-old short-window block and assert the replacement test's initial state. */
   function retainedShort() {
     const old = Date.now() - 16 * 24 * 60 * 60_000;
     writeColdPolicy({ shortPercent: 100, shortWindowSeconds: 18_000,
-      shortObservedAt: old, shortResetAt: old / 1000 + 300, weeklyPercent: 35 });
+      shortObservedAt: old, shortResetAt: Math.floor(Date.now() / 1000) + 300, weeklyPercent: 35 });
     expect(getMainAccountHardLockStatus(cfg).state).toBe("blocked");
   }
 
@@ -298,7 +318,6 @@ describe("cold partial writers hydrate only the surviving legacy cache", () => {
         writeFileSync(join(home, "codex-quota-cache.json"), JSON.stringify({
           version: 1, quotas: { [MAIN]: quota }, mainPolicyQuota: { identityKey: writer.identityKey, quota },
         }));
-        // Do not read either cache before this first write: that would hide the cold-start defect.
         if (writerKind === "parsed") setAccountQuotaFromParsed(MAIN, { resetCredits: 0 }, undefined, writer);
         else updateAccountQuota(MAIN, undefined, undefined, undefined, undefined, 0);
         expect(getAccountQuota(MAIN)).toEqual(expired
@@ -312,7 +331,6 @@ describe("cold partial writers hydrate only the surviving legacy cache", () => {
   }
 });
 
-/** Write external disk input without priming either cache through a getter or setter. */
 function writeColdPolicy(fields: Record<string, unknown>) {
   clearAccountQuota();
   const writer = writerFor();
@@ -350,7 +368,7 @@ describe("cold persisted policy percentage ranges", () => {
     test.each([0, 97.99, 98, 99, 100])(`${field}=%s survives disk hydration without clamping`, value => {
       const disk = writeColdPolicy({ [field]: value });
       expect(getMainPolicyQuota()).toEqual(disk);
-      expect(getMainAccountHardLockStatus(cfg).state).toBe(value < (field === "shortPercent" ? 90 : 98) ? "ready" : "blocked");
+      expect(getMainAccountHardLockStatus(cfg).state).toBe(value < 98 ? "ready" : "blocked");
     });
   }
 

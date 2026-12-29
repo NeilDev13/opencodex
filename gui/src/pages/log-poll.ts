@@ -1,10 +1,12 @@
-export interface ParsedLogPollResponse<T> {
+interface ParsedLogPollResponse<T> {
   rows: T[];
   cursor: string | null;
   reset: boolean;
   generatedAt?: unknown;
   timeZone?: string;
   total?: number;
+  /** Raw live snapshots; the Logs page validates each entry before display. */
+  active?: unknown[];
 }
 
 /** Legacy responses replace the window; malformed cursor responses keep last-good data. */
@@ -27,6 +29,7 @@ export function parseLogPollResponse<T>(body: unknown): ParsedLogPollResponse<T>
     ...(typeof value.timeZone === "string" ? { timeZone: value.timeZone } : {}),
     ...(typeof value.total === "number" && Number.isFinite(value.total) && value.total >= 0
       ? { total: value.total } : {}),
+    ...(Array.isArray(value.active) ? { active: value.active } : {}),
   };
 }
 

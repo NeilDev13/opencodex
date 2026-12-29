@@ -1,27 +1,12 @@
-/**
- * Anthropic-flavor /v1/models entries in the official ModelInfo shape
- * (anthropic-sdk-typescript@9e46760 src/resources/models.ts — devlog 131).
- *
- * Why full ModelInfo: Claude Desktop 3P discovery is the only channel that can
- * carry per-model capabilities (effort ladder / thinking types); the static
- * inferenceModels schema has no capability fields. Claude Code CLI 2.1.207 strips
- * unknown fields, so the richer shape is backward-safe (audit 133 R1#4).
- *
- * Honesty rules (audit 133 R2#1/R2#2/R3#2/R4#1):
- *  - native ladders start from the injected catalog but advertise ONLY rungs that
- *    survive nativeEffortClamp as identity (`(clamp(r) ?? r) === r`), ultra excluded;
- *  - routed ladders use the adapter-reported CatalogModel.reasoningEfforts only —
- *    no ladder means effort.supported:false, never a guess;
- *  - created_at is a fixed constant; max_input_tokens is authoritative-or-null;
- *    max_tokens is always null (no authoritative output limit exists proxy-side).
- */
 import { orderForModelPicker, catalogModelEfforts, nativeEffortClamp, nativeOpenAiContextWindow, nativeOpenAiMaxInputTokens, type CatalogModel, type NativeContextLimitsInput } from "../codex/catalog";
 import { claudeCodeAlias, claudeCodeNativeAlias } from "./alias";
 import { cursorFastIdFor } from "../adapters/cursor/catalog";
 import { desktop3pAlias } from "./desktop-3p";
 import { AUTO_CONTEXT_OFF, shouldMarkOneMillion, UNPAIRED_AUTO_CONTEXT, type AutoContextMode } from "./context-windows";
 import { isAnthropicClaudeRoute } from "./long-context";
-import { configuredModelDisplayName } from "../codex/catalog/model-hints";
+import { configuredRoutedModelLabel } from "../codex/catalog/model-hints";
+import { nativeModelSupportsPersistent } from "../codex/catalog/persistent-reasoning";
+import { persistentSelectorId } from "./persistent-mode";
 import type { OcxConfig } from "../types";
 
 const MODEL_INFO_CREATED_AT = "2026-01-01T00:00:00Z";
@@ -127,16 +112,12 @@ function modelInfo(
 }
 
 /**
- * Routed-row label resolver for `buildAnthropicModelInfos`: the provider's exact
- * `modelDisplayNames` entry, nothing else. `CatalogModel.displayName` is not used because it
- * also carries Codex-only names (a model alias as `<provider>/<alias>`, catalog metadata), and a
- * row without an operator label must keep its `<model id> (<provider>)` label.
+ * Routed-row label resolver for `buildAnthropicModelInfos`: `customModels[].displayName` first,
+ * then the provider's `modelDisplayNames` entry. `CatalogModel.displayName` is not used because
+ * it also carries Codex-only alias and catalog-metadata names.
  */
-export function configuredRoutedDisplayName(config: Pick<OcxConfig, "providers">): (model: CatalogModel) => string | undefined {
-  return model => {
-    const provider = config.providers[model.provider];
-    return provider ? configuredModelDisplayName(provider, model.id) : undefined;
-  };
+export function configuredRoutedDisplayName(config: Pick<OcxConfig, "providers" | "customModels">) {
+  return (model: Pick<CatalogModel, "provider" | "id">) => configuredRoutedModelLabel(config, model.provider, model.id);
 }
 
 /**
@@ -147,7 +128,6 @@ export function configuredRoutedDisplayName(config: Pick<OcxConfig, "providers">
  */
 export type AnthropicIdStyle = "desktop3p" | "readable";
 
-/** Build discovery rows; a Desktop resolver can return undefined to withhold an unbound ID. */
 export function buildAnthropicModelInfos(
   nativeSlugs: readonly string[],
   routedModels: readonly CatalogModel[],
@@ -159,17 +139,14 @@ export function buildAnthropicModelInfos(
   // Presence is the feature gate: the caller passes undefined when `fastRows` is off, so a
   // default install publishes nothing. The predicate answers ELIGIBILITY, not enablement.
   fastRows?: (model: CatalogModel | { provider: string; id: string }) => boolean,
-  ordering?: { modelPickerOrder?: readonly string[]; featured?: readonly string[] },
+  ordering?: { modelPickerOrder?: readonly string[]; modelPickerOrderMode?: OcxConfig["modelPickerOrderMode"]; featured?: readonly string[] },
   // Operator label for a routed row (`providers.<p>.modelDisplayNames`); undefined keeps the
   // raw-id label. Native rows never consult it, so a configured name cannot rename a native.
   routedDisplayName?: (model: CatalogModel) => string | undefined,
+  nativePersistentEligible?: (slug: string) => boolean,
 ): AnthropicModelInfo[] {
   const out: AnthropicModelInfo[] = [];
   const seen = new Set<string>();
-  // Every id the loops below will really emit, computed BEFORE either runs. `seen` alone is
-  // not enough: it grows as they run, so whether a synthetic id collided with a real one
-  // would depend on iteration order. With both `foo` and a real `foo--fast` in the roster,
-  // the synthetic id for `foo` IS the real model's id, and whichever ran first would win it.
   const realDiscoveryIds = new Set<string>([
     ...nativeSlugs.map(slug => (
       idStyle === "readable" ? claudeCodeNativeAlias(slug) : aliasForRoute("native", slug)
@@ -186,14 +163,9 @@ export function buildAnthropicModelInfos(
         : aliasForRoute(m.provider, m.id);
     }),
   ].filter((id): id is string => typeof id === "string" && id.length > 0));
-  // [1m] picker variant (devlog 260712 B1; widened in devlog/_plan/261009_claude_1m_default/020):
-  // Claude Code accounts exactly 1M for ids carrying the marker (2.1.207 binary: /\[1m\]/i -> 1e6,
-  // compaction preserved). A discovery client may lack CLAUDE_CODE_AUTO_COMPACT_WINDOW, so the
-  // rule is the fixed unpaired one (long-context.ts), not the configurable launch compact window:
-  // a custom 350k window must not re-admit a 372k route (#854). The server's auto mode only turns
-  // widening off (autoContext: false / maxContextTokens), falling back to >= 1M. Base and Fast
-  // rows stay unmarked: this list is a choice list. Guards (audit R1#11): same dedupe set, never
-  // double-suffix.
+  // A discovery client may lack CLAUDE_CODE_AUTO_COMPACT_WINDOW, so the rule is the fixed unpaired
+  // one (long-context.ts), not the configurable launch compact window: a custom 350k window must not
+  // re-admit a 372k route.
   const variantMode = auto.enabled ? UNPAIRED_AUTO_CONTEXT : AUTO_CONTEXT_OFF;
   const push1mVariant = (
     base: AnthropicModelInfo,
@@ -209,24 +181,13 @@ export function buildAnthropicModelInfos(
     const id = selectorId ?? `${base.id}[1m]`;
     if (seen.has(id)) return;
     seen.add(id);
-    // The marker fixes Claude Code's accounting at 1e6, but a model may accept less input
-    // than that — a routed GPT-5.6 row runs a 1,050,000 window while refusing past 922,000
-    // (measured — see devlog/_plan/260817_native_gpt56_1m_context/001_measurement_evidence.md).
-    // Advertising the flat 1e6 there would invite mid-session context_length_exceeded, so the
-    // variant reports whichever of the two is smaller.
-    // A long window under 1M must not be advertised as 1e6 input either.
     const ceiling = typeof maxInputTokens === "number" && maxInputTokens > 0 ? maxInputTokens : contextWindow;
     const advertised = typeof ceiling === "number" && ceiling > 0 ? Math.min(ONE_MILLION, ceiling) : ONE_MILLION;
     out.push({ ...base, id, display_name: `${base.display_name} · 1M`, max_input_tokens: advertised });
   };
-  /**
-   * Publish a Fast sibling beside a row, following `push1mVariant` rather than the
-   * `fastMode` rewrite below: `fastMode` is a global switch with no per-request choice, so
-   * it REPLACES the listed id, while a selector has to leave the default pickable beside it.
-   *
-   * Because it only ADDS a row, it is safe for the Desktop 3P hashed style too — the
-   * exclusion `fastMode` needs exists because rewriting a hash strands a saved selection.
-   */
+  // Publish a Fast sibling beside a row, following `push1mVariant` rather than the `fastMode`
+  // rewrite below: `fastMode` is a global switch with no per-request choice, so it REPLACES the
+  // listed id, while a selector has to leave the default pickable beside it.
   const pushFastVariant = (base: AnthropicModelInfo) => {
     const id = `${base.id}--fast`;
     // A real model always wins its own id, whatever the iteration order.
@@ -241,6 +202,19 @@ export function buildAnthropicModelInfos(
     };
     out.push(fast);
     return fast;
+  };
+  const pushPersistentVariant = (base: AnthropicModelInfo) => {
+    const id = persistentSelectorId(base.id);
+    if (realDiscoveryIds.has(id) || seen.has(id)) return;
+    seen.add(id);
+    const persistent = {
+      ...base,
+      id,
+      display_name: `${base.display_name} · Persistent`,
+      ...(base.description === undefined ? {} : { description: `${base.description} · Persistent` }),
+    };
+    out.push(persistent);
+    return persistent;
   };
   for (const slug of nativeSlugs) {
     const id = idStyle === "readable" ? claudeCodeNativeAlias(slug) : aliasForRoute("native", slug);
@@ -259,6 +233,10 @@ export function buildAnthropicModelInfos(
     if (fastRows?.({ provider: "native", id: slug }) === true) {
       const fast = pushFastVariant(info);
       if (fast) push1mVariant(fast, nativeWindow, nativeMaxInput);
+    }
+    if (idStyle === "readable" && nativeModelSupportsPersistent(slug) && (nativePersistentEligible?.(slug) ?? true)) {
+      const persistent = pushPersistentVariant(info);
+      if (persistent) push1mVariant(persistent, nativeWindow, nativeMaxInput);
     }
   }
   const nativeEnd = out.length;
@@ -309,12 +287,12 @@ export function buildAnthropicModelInfos(
     if (fastRows?.(m) === true) pushFastVariant(info);
     routedGroups.set(m, out.slice(groupStart));
   }
-  if (!ordering?.modelPickerOrder?.length) return out;
+  if (!ordering?.modelPickerOrder?.length && !ordering?.modelPickerOrderMode) return out;
   // Sort only after deduplication, preserving the registry's original collision winner
   // and keeping each model's base/1M/Fast siblings together.
   return [
     ...out.slice(0, nativeEnd),
-    ...orderForModelPicker([...routedGroups.keys()], ordering.modelPickerOrder, ordering.featured)
+    ...orderForModelPicker([...routedGroups.keys()], ordering.modelPickerOrder, ordering.featured, ordering.modelPickerOrderMode)
       .flatMap(model => routedGroups.get(model)!),
   ];
 }

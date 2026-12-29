@@ -2,7 +2,8 @@
 
 ## App shell and navigation
 
-- 데스크톱은 232px sidebar와 main content의 2열 구조다.
+- 데스크톱은 232px sidebar와 main content의 2열 구조이며, 접힘 시 56px icon rail(`.app--nav-collapsed`)로 축소된다.
+- 접힌 56px rail에서는 상단에 중앙 로고 마크(macOS는 네이티브 신호등 옆 토글 유지)와 검색 버튼을 두고, 일상 메뉴 8개는 중앙 정렬 아이콘과 왼쪽 3.5px `--ocx-highlight` 활성 인디케이터로 표시한다. `Fine-tuning`은 슬라이더 아이콘 + 오른쪽 삼각 캐럿(`▸`)으로 표시하며 클릭 시 부유 flyout 메뉴로 3개 세부 항목을 연다. 하단 footer는 프록시 상태 팝오버, 환경설정·GitHub·업데이트 팝오버, 펼치기 버튼(non-macOS)으로 압축한다.
 - sidebar는 Dashboard, Connect, Codex, Providers, Models, Subagents, Usage & Logs, Remote Link 순서의 8개 행이다. Codex는 기존 Codex Set의 이름이며 `#codex-set`을 유지하고, Startup(`#startup`)은 sidebar 밖에 둔다.
 - Connect는 제목이 Connect인 Integrations 페이지를 열며 자체 tab strip에서 Codex, Claude, Claude Desktop, Grok Build 순서로 탭을 둔다. Claude에는 하위 탭이 없고 Claude Code 설정을 안쪽 사이드바 없이 한 페이지로 보여 준다. 섹션은 1P 스위치, 시작하기, 일반, 백그라운드 보조 모델, 모델 가로채기, 사용 가능한 모델 순서이고, 즉시 반영되는 Claude 연결 스위치가 맨 아래, 그 아래에 하단 고정 저장 바(변경 상태, 되돌리기, 저장)가 온다. Claude Desktop은 기본 모델과 빠른 작업 모델 카드, 모델 목록을 먼저 보여 주고 Opus/Fable/Sonnet/Haiku 등급 배치는 접힌 고급 영역에 둔다. 화면이 하나뿐일 때는 탭 줄을 두지 않는다. `#claude/code`는 유지하고 예전 `#claude/settings`는 Code로 리디렉션하며, Claude Desktop은 `#claude/desktop`의 독립 Connect 탭이다. 계정 관리는 Providers > Anthropic > Accounts에서만 제공하며 기존 `#claude/account`는 `#providers?provider=anthropic&tab=accounts`로 리디렉션한다. Connect에는 section switcher가 없다. 마지막 행인 Remote Link는 Remote Link(`#remote`)와 사용 가능한 경우 Remote Workspace(`#remote-workspace`)를 묶는다. Usage & Logs는 Usage(첫 페이지), Logs & Debug, Storage를 묶으며 모든 기존 URL과 hash를 유지한다.
 - 그룹 페이지 위의 section switcher는 Remote Link와 Usage & Logs에서 사용하며, 밑줄형 `.page-tabs`와 구분되는 pill 탐색이다. 이름 있는 `<nav>`와 `aria-current="page"` 버튼을 쓰고 Left/Right/Home/End로 포커스를 이동한다. 페이지를 바꿔도 활성화한 버튼의 포커스가 유지되도록 페이지마다 다시 마운트되는 error boundary 밖에 렌더링하며 모바일 터치 영역은 44px 이상이다. 스타일은 `gui/src/styles/section-switcher.css`에 둔다.
@@ -33,6 +34,7 @@
 - placeholder는 `--faint`, 값은 `--text`, 오류는 `--red`를 사용한다.
 - focus는 border와 `--accent-soft` ring을 함께 사용한다.
 - 네이티브 select를 새로 만들기보다 `ui.tsx`의 `Select`를 우선한다.
+- 값이 비어 있고 맞는 옵션도 없으면 `Select`는 빈 버튼 대신 `—`를 표시한다.
 
 ## Cards and panels
 
@@ -47,6 +49,13 @@
 - 본문은 control text, 헤더는 label text + medium weight다.
 - 숫자 열은 `.num` 또는 `.mono`로 tabular 숫자를 사용한다.
 - 작은 화면에서는 열을 억지로 접지 않고 `.tbl-wrap`에서 가로 스크롤한다.
+
+## Version mismatch banner
+
+- 대시보드와 실행 중인 opencodex의 버전이 다를 때 `RuntimeCompatibilityBanner`(`.runtime-banner`)를 본문 위에 한 번만 표시한다. 색은 중립 표면을 쓰고 경고는 아이콘과 글로 전달한다.
+- 데스크톱에서는 상단에 고정한다. 760px 이하에서는 페이지와 함께 스크롤되고, 변경이 거부된 뒤에만 고정된다.
+- 누르는 순간(pointerdown) 배너 높이가 바뀌면 페이지가 밀려 클릭이 빗나간다. 입력 상태에 따라 줄을 추가하지 않는다.
+- 버전 표시는 두 버전을 모두 보여 준다. 사이드바에서는 GitHub 행 아래 별도 줄(`.sidebar-version-pair`)을 쓴다.
 
 ## Badges and status
 
@@ -63,6 +72,8 @@
 
 - 버튼형: `ui.tsx`의 `Switch`, `.switch`, `.knob`
 - label/input형: `.toggle`, `.slider`
+
+`.switch` 마크업을 페이지에서 직접 다시 그리지 않고 `Switch`를 쓴다(`tests/switch-rule.test.ts`). 저장 중에도 포커스를 유지해야 하면 `disabled` 대신 `busy`를 넘긴다.
 
 `Switch`의 이진 상태는 `role="switch"`와 `aria-checked`로 제공한다. 일부만 선택된 상태를 표현할 수 있는 일괄 제어는 세 상태 모두 토글 버튼의 `aria-pressed`를 유지한다.
 
@@ -82,6 +93,9 @@
 - 640px 이하: dashboard stat 2열
 - 데이터 표와 heatmap은 정보 손실보다 가로 스크롤을 우선한다.
 - 모바일에서 제목/본문 크기를 임의 축소하지 않는다. 같은 역할은 같은 type token을 유지한다.
+- `body`는 `overflow-x: clip`이므로 오른쪽으로 넘친 요소는 스크롤해도 볼 수 없고 `document.scrollWidth`에도 나타나지 않는다. 넘침은 요소의 `getBoundingClientRect()`로 확인한다.
+- 한 열 grid는 `1fr`이 아니라 `minmax(0, 1fr)`로 적는다. `1fr`은 내용의 최소 폭 아래로 줄지 않는다.
+- 좁은 폭에서는 이름을 줄이지 말고 이름 옆의 동작 버튼을 다음 줄로 내린다.
 
 ## Provider workspace
 

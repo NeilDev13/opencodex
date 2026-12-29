@@ -1,4 +1,7 @@
 import { Component, type ReactNode } from "react";
+import { ChunkLoadError } from "../lib/chunk-recovery";
+import { resetFailedLazyRoutes } from "../lib/retryable-lazy";
+import { ChunkLoadNotice } from "./chunk-load-notice";
 
 interface ErrorBoundaryProps {
   children: ReactNode;
@@ -22,12 +25,22 @@ export default class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBo
     };
   }
 
+  componentWillUnmount() {
+    if (this.state.error) {
+      resetFailedLazyRoutes();
+    }
+  }
+
   private reload = () => {
+    resetFailedLazyRoutes();
     this.setState({ error: null });
   };
 
   render() {
     if (!this.state.error) return this.props.children;
+    if (this.state.error instanceof ChunkLoadError) {
+      return <ChunkLoadNotice pageName={this.props.pageName} reason={this.state.error.reason} onRetry={this.reload} />;
+    }
 
     return (
       <section

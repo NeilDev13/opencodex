@@ -41,7 +41,7 @@ import {
   fastPolicyForModel,
   serviceTierSupportFromPolicy,
 } from "../../providers/service-tier";
-import type { FastPolicyAuthority } from "../../providers/fastwire";
+import { decideTier, resolveFastPolicy, tierValueAfterDecision, type FastPolicyAuthority } from "../../providers/fastwire";
 import { effectiveGoogleMode, getProviderRegistryEntry, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../../providers/registry";
 import { parseAntigravityAvailableModels, registerAntigravityDiscoveredWireModels } from "../../providers/antigravity-models";
 import { applyProviderContextCap, providerContextCap, resolveUnknownRoutedContextWindow } from "../../providers/context-cap";
@@ -65,6 +65,7 @@ import {
   targetKey,
 } from "../../combos";
 import type { NormalizedComboConfig } from "../../combos/types";
+import { resolveComboTargetProvider } from "../../combos/target-provider";
 import {
   ProviderOutboundPolicyError,
   providerOutboundGet,
@@ -100,34 +101,70 @@ import type {
   CatalogSourceEvidence,
   CatalogTrustedOpenAiApiPolicySnapshot,
 } from "../convergence-types";
-import { applyProviderConfigHints, configuredAutoCompactTokenLimit, positiveSafeInteger, withVisionSidecarInput } from "./model-hints";
+import { applyProviderConfigHints, catalogModelPolicy, hostedSearchType, configuredAutoCompactTokenLimit, positiveSafeInteger, withVisionSidecarInput } from "./model-hints";
+import type { RouteResult } from "../../router";
+import { resolveConcreteRoute } from "./concrete-route";
+import { UPSTREAM_NATIVE_ENTRIES } from "./metadata";
+import { NATIVE_ULTRAFAST_MODELS } from "./native-ultrafast";
+import { supportsConfiguredUltraFast } from "./configured-tiers";
+
+interface ComboMemberSpeed {
+  readonly supportsServiceTier: boolean;
+  readonly supportsUltraFastTier: boolean;
+  readonly changedProvider?: true;
+}
+
+export function comboMemberSpeed(
+  target: { provider: string; model: string },
+  config: OcxConfig,
+  authorities: ReadonlyMap<string, FastPolicyAuthority>,
+  nativeUltraFastEnabled: boolean,
+): ComboMemberSpeed {
+  const unsupported = { supportsServiceTier: false, supportsUltraFastTier: false };
+  let route: RouteResult;
+  try {
+    route = resolveConcreteRoute(config, targetKey(target));
+  } catch {
+    return unsupported;
+  }
+  const authority = authorities.get(route.providerName);
+  if (!authority) return unsupported;
+  const policy = resolveFastPolicy(authority, route.modelId);
+  if (policy.eligibility !== "eligible") return unsupported;
+  const changedProvider = route.credentialDomainRewrite;
+
+  const native = route.providerName === OPENAI_CODEX_PROVIDER_ID && isCanonicalOpenAiForwardProvider(route.provider);
+  if (!native) {
+    return { supportsServiceTier: true, supportsUltraFastTier: supportsConfiguredUltraFast(policy), changedProvider };
+  }
+  const fast = UPSTREAM_NATIVE_ENTRIES.get(route.modelId)?.additional_speed_tiers;
+  const supportsServiceTier = Array.isArray(fast) && fast.includes("fast");
+  const supportsUltraFastTier = nativeUltraFastEnabled && NATIVE_ULTRAFAST_MODELS.has(route.modelId)
+    && policy.fastWire?.kind === "service-tier"
+    && tierValueAfterDecision(decideTier(policy, undefined, "ultrafast"), "ultrafast") === "ultrafast";
+  return { supportsServiceTier, supportsUltraFastTier, changedProvider };
+}
 
 /** Model ids each provider must retain for combo catalog derivation (OCX-111). */
 export function configuredComboTargetModelsByProvider(
-  config: Pick<OcxConfig, "combos">,
+  config: Pick<OcxConfig, "combos" | "providers" | "codexAccountNamespaces">,
 ): Map<string, ReadonlySet<string>> {
   const byProvider = new Map<string, Set<string>>();
   for (const id of listComboIds(config)) {
     const combo = getCombo(config, id);
     if (!combo) continue;
     for (const target of combo.targets) {
-      let models = byProvider.get(target.provider);
+      const providerName = resolveComboTargetProvider(config, target).providerName;
+      let models = byProvider.get(providerName);
       if (!models) {
         models = new Set();
-        byProvider.set(target.provider, models);
+        byProvider.set(providerName, models);
       }
       models.add(target.model);
     }
   }
   return byProvider;
 }
-/**
- * Last-resort context window for combo member synthesis when discovery,
- * provider config, and an enabled Context cap all omit one. Matches the
- * catalog entry default in `normalizeRoutedCatalogEntry` so incomplete live
- * rows still catalog. An enabled Context cap is the operator-facing window,
- * not a clamp on this placeholder.
- */
 const COMBO_MEMBER_CONTEXT_FALLBACK = 128_000;
 
 interface ComboCatalogMemberFallback {
@@ -147,12 +184,6 @@ interface ComboCatalogMemberFallback {
  */
 const ROUTED_COMBO_MEMBER_REASONING_EFFORTS: readonly string[] = ["low", "medium", "high", "xhigh", "max"];
 
-/**
- * Vendor-table lookup tolerant of point releases and date pins. Configured combo
- * targets often name a variant the table does not carry (`claude-fable-5-1`,
- * `claude-opus-4-5-20251101`); the base family row still describes its modality
- * and reasoning capability, so fall back to it before giving up.
- */
 function comboMemberVendorMetadata(provider: string, modelId: string): ModelMetadata | undefined {
   const exact = getModelMetadataCaseInsensitive(provider, modelId);
   if (exact) return exact;
@@ -166,18 +197,6 @@ function comboMemberVendorMetadata(provider: string, modelId: string): ModelMeta
   }
 }
 
-/**
- * Combo members are usually thin discovery rows (id + context window). Without a
- * capability source the combo intersection collapses to text-only / no effort ladder,
- * and the Codex app then refuses image attachments and hides the effort picker for
- * every Claude combo. The generated vendor table knows both, so use it as the
- * last-resort fallback when the caller supplied none.
- *
- * `ModelMetadata.maxTokens` is the OUTPUT ceiling, so it fills `maxOutputTokens`.
- * Mapping it onto `maxInputTokens` would be read by the combo intersection
- * (`aggregation.ts` `Math.min` over member input ceilings) as a 128k input limit and
- * shrink a 1M Claude combo window to 128k, taking autoCompactTokenLimit down with it.
- */
 function vendorMetadataComboFallback(target: { provider: string; model: string }): ComboCatalogMemberFallback | undefined {
   const metadataProvider = resolveMetadataProvider(target.provider);
   // Custom OpenAI-compatible routes commonly retain the canonical OpenAI model id
@@ -201,16 +220,9 @@ function vendorMetadataComboFallback(target: { provider: string; model: string }
   };
 }
 
-/**
- * Resolve a combo target to a catalog member for derivation.
- * Prefer discovery metadata; when the target is missing from the gather map or
- * lacks a positive contextWindow, synthesize from the (registry-enriched)
- * provider config so combos remain catalogued when targets are configured but
- * discovery metadata is incomplete. Disabled providers stay unresolved.
- * When hints still omit contextWindow, prefer known maxInputTokens, else the
- * enabled Context cap, else COMBO_MEMBER_CONTEXT_FALLBACK so a live row
- * without ctx does not drop the whole combo from the public catalog.
- */
+// When hints still omit contextWindow, prefer known maxInputTokens, else the enabled Context cap,
+// else COMBO_MEMBER_CONTEXT_FALLBACK so a live row without ctx does not drop the whole combo from
+// the public catalog.
 export function resolveComboCatalogMember(
   target: { provider: string; model: string },
   memberByKey: ReadonlyMap<string, CatalogModel>,
@@ -221,12 +233,16 @@ export function resolveComboCatalogMember(
   metadataConfigDir?: string,
   visionSidecarEnabled = true,
 ): CatalogModel | undefined {
-  const existing = memberByKey.get(targetKey(target));
+  let existing = memberByKey.get(targetKey(target));
   const prov = providers.get(target.provider);
   const fallback = callerFallback ?? vendorMetadataComboFallback(target);
   // Disabled providers never contribute members — even a complete discovery row
   // is unusable for catalog derivation while the provider is off.
   if (prov?.disabled === true) return undefined;
+  if (!prov && existing?.webSearchToolType !== undefined) {
+    const { webSearchToolType: _stale, ...rest } = existing;
+    existing = rest;
+  }
 
   /** Preserve custom modality overrides while filling missing provider metadata. */
   const withProviderHints = (model: CatalogModel): CatalogModel => {
@@ -286,9 +302,17 @@ export function resolveComboCatalogMember(
     // Live discovery can explicitly say text-only even when configured routing
     // supplies a vision sidecar. Apply the same provider hints used for thin
     // rows before deriving a combo from this complete row.
-    const hinted = prov && isModelVisionSidecarConsumer(prov, existing.id)
-      ? withProviderHints(existing)
-      : existing;
+    let hinted = existing;
+    if (prov && isModelVisionSidecarConsumer(prov, existing.id)) {
+      hinted = withProviderHints(existing);
+    } else if (prov) {
+      // Complete custom rows bypass general hinting to preserve their own context and effort.
+      const search = hostedSearchType(catalogModelPolicy(target.provider, prov, existing.id));
+      if (search !== existing.webSearchToolType) {
+        const { webSearchToolType: _stale, ...rest } = existing;
+        hinted = search ? { ...rest, webSearchToolType: search } : rest;
+      }
+    }
     const capped = applyProviderContextCap(hinted.contextWindow, contextCap);
     if (capped === undefined || capped === existing.contextWindow) {
       return withFallbackMetadata(hinted);
@@ -351,8 +375,6 @@ export function resolveComboCatalogMember(
     ?? (fallback?.reasoningEfforts ? [...fallback.reasoningEfforts] : undefined);
   const maxOutputTokens = positiveSafeInteger(hinted.maxOutputTokens, base.maxOutputTokens)
     ?? (existing || prov ? positiveSafeInteger(fallback?.maxOutputTokens) : undefined);
-  // The model's own measured input ceiling still applies when discovery gave us nothing:
-  // GPT-5.6 advertises a 1.05M window but refuses input past 922k.
   const effectiveMaxInput = knownMaxInput ?? fallbackMaxInput;
   const maxInputTokens = effectiveMaxInput !== undefined
     ? Math.min(effectiveMaxInput, contextWindow)

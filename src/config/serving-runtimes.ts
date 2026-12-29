@@ -32,7 +32,7 @@ import { compareStrictSemver, parseStrictSemver } from "../lib/strict-semver";
 import { assertNotRealHomeUnderTest } from "../lib/test-home-guard";
 import { atomicWriteFile } from "./atomic-write";
 import { getConfigDir } from "./paths";
-import { ConfigMutationLockError, withConfigMutationLockSync } from "./mutation-lock";
+import { configGenerationFailureReason, ConfigMutationLockError, withConfigMutationLockSync } from "./mutation-lock";
 import {
   inspectServiceManagerInstallation,
   queryWinswBinaryPathName,
@@ -47,6 +47,11 @@ export function servingRuntimesPath(dir: string = getConfigDir()): string {
   return join(dir, "serving-runtimes.json");
 }
 
+/** Every install that was ever seen in serving-runtimes.json. Versions that cannot read compressed history do not know this file. */
+export function seenRuntimesPath(dir: string = getConfigDir()): string {
+  return join(dir, "serving-runtimes-seen.json");
+}
+
 /**
  * The argv prefix that relaunches THIS install's proxy: `[exe]` for a compiled
  * standalone binary, `[bun, cli/index.ts]` for a package install. Lives here because
@@ -57,24 +62,23 @@ export function currentServingCommand(): string[] {
     .map(part => (isAbsolute(part) ? part : join(process.cwd(), part)));
 }
 
-/** One installation's relaunch command and the version it last served. */
 export interface ServedRuntimeRecord {
-  /**
-   * The argv prefix that relaunches this install's proxy: `[exe]` for a compiled
-   * standalone binary, `[bun, cli/index.ts]` for a package install. Absolute paths only.
-   */
   readonly command: readonly string[];
   readonly version: string;
   readonly servedAt: string;
+  readonly readsCompressedUsage?: true;
 }
 
 /** Bound on retained installs; the file is operator-facing state, not a log. */
 const MAX_SERVING_RUNTIME_RECORDS = 16;
-
+const MAX_SEEN_RUNTIME_RECORDS = 64;
 /**
- * Probe budget for re-verifying a recorded binary. Runs once per service-child start,
- * so a short ceiling keeps a wedged sibling binary from delaying every relaunch.
+ * How long a start waits for others that write their entry. On Windows each of them can take more than 100 ms.
+ * The wait stops the whole process, so a lock that fails for another reason gets much less.
  */
+const RECORD_BUSY_WAIT_MS = 2_000;
+const RECORD_RETRY_MS = 200;
+
 const RUNTIME_VERSION_PROBE_TIMEOUT_MS = 3_000;
 
 /**
@@ -108,7 +112,44 @@ function isValidRecord(value: unknown): value is ServedRuntimeRecord {
   return typeof record.servedAt === "string";
 }
 
-/** Read the census. Malformed entries are dropped; a malformed file reads as empty. */
+type InstallCensus = { runtimes: ServedRuntimeRecord[]; incompleteSince?: string };
+const isDate = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
+
+/** Null when it is unreadable or has an entry nobody can interpret, undefined when it is missing. */
+function readCensusFile(path: string): InstallCensus | null | undefined {
+  try {
+    const { runtimes, incompleteSince } = JSON.parse(readFileSync(path, "utf-8")) as { runtimes?: unknown; incompleteSince?: unknown };
+    if (!Array.isArray(runtimes) || !runtimes.every((record): record is ServedRuntimeRecord => isValidRecord(record) && isDate(record.servedAt))) return null;
+    if (incompleteSince === undefined) return { runtimes };
+    return isDate(incompleteSince) ? { runtimes, incompleteSince } : null;
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code === "ENOENT" ? undefined : null;
+  }
+}
+
+function mergeInstalls(...lists: ServedRuntimeRecord[][]): ServedRuntimeRecord[] {
+  const installs = new Map<string, ServedRuntimeRecord>();
+  for (const record of lists.flat()) {
+    const key = servingRuntimeCommandKey(record.command);
+    const known = installs.get(key);
+    if (!known || Date.parse(record.servedAt) > Date.parse(known.servedAt)) installs.set(key, record);
+  }
+  return [...installs.values()];
+}
+
+/**
+ * The census for a decision that every install has to survive: null when one of its two files is missing or
+ * cannot be read. An install could then have served this home without being listed. Older versions write
+ * only serving-runtimes.json, and only what they know about it, so the second file keeps what they drop.
+ * `incompleteSince` says until when an install may have served this home that neither file lists: a damaged
+ * file was written again then, which forgot its entries, or a full list dropped an install that last served then.
+ */
+export function readCompleteServingRuntimes(dir: string = getConfigDir()): InstallCensus | null {
+  const listed = readCensusFile(servingRuntimesPath(dir));
+  const seen = readCensusFile(seenRuntimesPath(dir));
+  return listed && seen ? { ...seen, runtimes: mergeInstalls(listed.runtimes, seen.runtimes) } : null;
+}
+
 export function readServingRuntimes(dir: string = getConfigDir()): ServedRuntimeRecord[] {
   try {
     const parsed = JSON.parse(readFileSync(servingRuntimesPath(dir), "utf-8"));
@@ -129,6 +170,7 @@ export function readServingRuntimes(dir: string = getConfigDir()): ServedRuntime
 export function recordServingRuntime(
   record: ServedRuntimeRecord,
   dir: string = getConfigDir(),
+  stillOwner?: () => boolean,
 ): void {
   if (!isValidRecord(record)) return;
   try {
@@ -136,20 +178,34 @@ export function recordServingRuntime(
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
     // The complete read/merge/replace is one cross-process transaction. Briefly retry
     // SQLITE_BUSY because this best-effort startup write must not drop a concurrent serve.
-    for (let attempt = 0; attempt < 20; attempt++) {
+    for (const begun = performance.now(); ;) {
       try {
         withConfigMutationLockSync(() => {
+          if (stillOwner && !stillOwner()) return;
           const key = servingRuntimeCommandKey(record.command);
           const merged = [record, ...readServingRuntimes(dir).filter(entry => servingRuntimeCommandKey(entry.command) !== key)];
+          const known = [servingRuntimesPath(dir), seenRuntimesPath(dir)].map(readCensusFile);
+          const installs = [record, ...mergeInstalls(...known.map(census => census?.runtimes ?? [])).filter(entry => servingRuntimeCommandKey(entry.command) !== key)];
+          const forgotten = installs.slice(MAX_SEEN_RUNTIME_RECORDS).filter(entry => entry.readsCompressedUsage !== true).map(entry => entry.servedAt);
+          const incompleteSince = [...known.map(census => census === null ? new Date().toISOString() : census?.incompleteSince), ...forgotten]
+            .filter(isDate).toSorted((a, b) => Date.parse(a) - Date.parse(b)).at(-1);
+          // First, because the other write is what forgets a damaged list.
+          atomicWriteFile(seenRuntimesPath(dir), JSON.stringify({ runtimes: installs.slice(0, MAX_SEEN_RUNTIME_RECORDS), incompleteSince }, null, 2) + "\n");
           atomicWriteFile(servingRuntimesPath(dir), JSON.stringify({ runtimes: merged.slice(0, MAX_SERVING_RUNTIME_RECORDS) }, null, 2) + "\n");
         }, dir);
         break;
       } catch (error) {
-        if (!(error instanceof ConfigMutationLockError) || attempt === 19) throw error;
+        if (!(error instanceof ConfigMutationLockError)) throw error;
+        const limit = configGenerationFailureReason(error) === "busy" ? RECORD_BUSY_WAIT_MS : RECORD_RETRY_MS;
+        if (performance.now() - begun > limit) throw error;
         Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
       }
     }
-  } catch { /* census loss must never fail a start */ }
+  } catch (error) {
+    // Census loss must never fail a start. The message of the error can hold a path, its code does not.
+    const { code } = ((error instanceof ConfigMutationLockError ? error.cause : error) ?? {}) as { code?: unknown };
+    console.warn(`[opencodex] Could not add this install to the list of installs that use this home (${typeof code === "string" ? code : "unknown error"}). The next start tries again.`);
+  }
 }
 
 export interface SyncRunResult {
@@ -219,16 +275,7 @@ export interface NewerServingRuntimeDeps {
   readonly run?: SyncRunner;
 }
 
-/**
- * The newest recorded install that can actually replace this one, or null.
- *
- * "Recorded" alone never suffices: the probe re-asks the binary for its version, so a
- * record left behind by a replaced or partially removed install demotes itself instead of
- * handing the port to a stale executable. Candidates probe best-recorded-version first
- * and a dead or demoting candidate falls through to the next one — a rolled-back top
- * record must not keep a good install beneath it from serving. Self is excluded by
- * command identity, not by version, so an equal-version sibling is never a candidate.
- */
+/** The newest recorded install that can actually replace this one, or null. */
 export function selectNewerServingRuntime(
   selfVersion: string,
   selfCommand: readonly string[],
@@ -317,16 +364,9 @@ export function markDelegatedServiceReady(): void {
  */
 const DELEGATED_SIGNAL_GRACE_MS = 5_000;
 
-/**
- * Run the delegated install in the foreground and wait for its exit.
- *
- * The service manager tracks THIS process, so termination must reach the child:
- * signals are forwarded, and a parent exit (including a manager kill that never
- * signals the child) still terminates it through the exit hook. A manager that
- * force-kills the parent without a signal remains the one uncovered case — the
- * port-holding child then outlives the registration, which the next service start
- * sees through the usual live-owner path.
- */
+// The service manager tracks THIS process, so termination must reach the child: signals are
+// forwarded, and a parent exit (including a manager kill that never signals the child) still
+// terminates it through the exit hook.
 async function inheritedRunner(command: readonly string[], args: readonly string[]): Promise<DelegatedExit> {
   const nonce = randomUUID();
   const marker = readyMarkerPath(nonce);
@@ -372,15 +412,6 @@ async function inheritedRunner(command: readonly string[], args: readonly string
   }
 }
 
-/**
- * Hand this service child's serve to a strictly newer recorded install.
- *
- * Resolves to the delegated child's exit code when a handoff happened, null when this
- * process should serve itself. The foreground wait keeps the service contract intact:
- * the wrapper sees the real child's exit (including the stay-out code) and restart
- * ownership stays exactly where the manager put it. Only called on the `OCX_SERVICE`
- * path — an interactive `ocx start` already picked its binary on PATH.
- */
 export async function deferToNewerServiceRuntime(
   selfVersion: string,
   selfCommand: readonly string[],
@@ -417,11 +448,6 @@ export async function deferToNewerServiceRuntime(
   }
 }
 
-/**
- * The `handleStart` gate: only a service child defers, and only before it binds.
- * A sibling owns nothing shared, and an interactive start picked its binary on PATH —
- * the manager's baked definition is the one place "which install serves" can drift.
- */
 export async function deferServiceChildToNewerRuntime(options: {
   readonly sibling: boolean;
   readonly env: NodeJS.ProcessEnv;

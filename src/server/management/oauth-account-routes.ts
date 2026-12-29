@@ -1,11 +1,24 @@
+import { ConfigMutationLockError } from "../../config/mutation-lock";
+import { commitPoolPatch } from "./provider-patch-transaction";
+import { genericPoolSnapshot } from "../../providers/account-pool/unified-pool-contract";
+import { MUSE_PROVIDER_ID } from "../../providers/quota-unified/muse-observation";
+import { rosterCircuits } from "./roster-circuits";
+import { handleProviderKeyRoutes } from "./provider-key-routes";
+export {
+  issueApiKeyInProcess,
+  revokeApiKeyInProcess,
+  type IssuedApiKey,
+} from "./provider-key-routes";
 import { hasHumanDashboardSession } from "./consent-session";
 import { runPassiveReadSync } from "../../lib/passive-read";
 import { isAnthropicOAuthInstance, configuredAnthropicInstance, type AnthropicInstanceId } from "../../providers/anthropic-instance";
 import { resolveAnthropicAccountPoolConfig } from "../../oauth/anthropic-pool-config";
 import { persistAnthropicPoolPatch, writeAnthropicPoolSettings } from "./anthropic-pool-settings";
-import { parseAnthropicModelRoutes, readAnthropicModelRoutes } from "../../oauth/anthropic-model-routes";
+import { parseAnthropicModelRoutes } from "../../oauth/anthropic-model-routes";
 import { effectiveAnthropicAccountThresholdForInstance } from "../../oauth/anthropic-account-threshold";
 import { handleAnthropicAccountThreshold } from "./anthropic-account-threshold";
+import { handleAnthropicAccountPriority } from "./anthropic-account-priority";
+import { normalizeAccountPriority } from "../../oauth/pool-kernel";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import type { CatalogModel } from "../../codex/catalog";
@@ -13,8 +26,6 @@ import { catalogModelSlug, invalidateCodexModelsCache, nativeModelRows, uniqueCa
 import {
   DEFAULT_SUBAGENT_MODELS,
   codexAutoStartEnabled,
-  hasOwnProvider,
-  isValidProviderName,
   multiAgentGuidanceEnabled,
   providerBaseUrlConfigError,
   providerHeadersConfigError,
@@ -56,17 +67,14 @@ import { enrichProviderFromCatalog, listKeyLoginProviders } from "../../oauth/ke
 import { deriveProviderPresets } from "../../providers/derive";
 import { providerCodexAccountMode } from "../../providers/registry";
 import { routedSlug, slugEquals } from "../../providers/slug-codec";
-import { clearAccountQuotaCache, clearProviderQuotaCache, clearProviderQuotaCacheFor, fetchProviderAccountQuotas, fetchProviderApiKeyQuotas, fetchProviderQuotaReports, providerOAuthAccountQuotaMode, providerApiKeyQuotaMode, readPassiveProviderAccountQuotas } from "../../providers/quota";
+import { clearAccountQuotaCache, clearProviderQuotaCache, clearProviderQuotaCacheFor, fetchProviderAccountQuotas, fetchProviderQuotaReports, providerOAuthAccountQuotaMode, readPassiveProviderAccountQuotas } from "../../providers/quota";
 import { isCanonicalOpenAiForwardProvider } from "../../providers/openai-tiers";
 import { clearThreadAccountMap } from "../../codex/routing";
 import {
-  normalizeAccountPoolStickyLimit,
-  normalizeAccountPoolStrategy,
-  parseAccountPoolStickyLimit,
   parseAccountPoolStrategy,
   parseCodexAccountPoolStrategy,
 } from "../../codex/pool-rotation";
-import { normalizeAccountPoolQuotaWindow, parseAccountPoolQuotaWindow } from "../../oauth/anthropic-routing";
+import { parseAccountPoolQuotaWindow } from "../../oauth/anthropic-routing";
 import { primeCodexPoolQuotas } from "../../codex/auth-api";
 import { DEFAULT_PROVIDER_CONTEXT_CAP, globalContextCapValue, providerContextCap, providerContextCaps, setAllProviderContextCaps, setGlobalContextCapValue, setProviderContextCap } from "../../providers/context-cap";
 import { resolveCodexHomeDir } from "../../codex/home";
@@ -84,36 +92,22 @@ import {
   setDebugSettings,
   type DebugFlag,
 } from "../../lib/debug-settings";
-import type { OcxApiKeyEntry, OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
+import type { OcxClaudeCodeConfig, OcxConfig, OcxCustomModel, OcxProviderConfig } from "../../types";
 import { drainAndShutdown } from "../lifecycle";
 import { filterRequestLogs, getRequestLogEntries, type RequestLogEntry } from "../request-log";
 import { estimateComboCost, estimateRequestCost, normalizeCostTokens, tokensPerSecond } from "../../usage/cost";
 import type { PersistedUsageAttempt } from "../../usage/log";
-import { AUTH_MATRIX, isAllowedRequestOrigin, jsonResponse, providerManagementConfigError, publicProviderBaseUrl, safeConfigDTO } from "../auth-cors";
+import { isAllowedRequestOrigin, jsonResponse, providerManagementConfigError, publicProviderBaseUrl, safeConfigDTO } from "../auth-cors";
 import { applySystemEnvToggle } from "../system-env";
-import { buildApiAccessEndpoints } from "./api-access";
-import {
-  abortApiKeyRotation,
-  commitApiKeyRotation,
-  removeExpiredApiKeyRotations,
-  startApiKeyRotation,
-} from "./api-key-rotation";
 
 import { isPlainRecord, parseDebugLogQuery, tokPerSecondResult, unavailableCostReason, costResult, requestLogDto, stripRegistryOnlyStaticHeaders, fetchAllModels } from "./shared";
 import type { MetricUnavailableReason, TokPerSecondResult, CostEstimateReason, CostResult, MetricSource } from "./shared";
 import type { ManagementContext } from "./context";
-import { readManagementJsonBody, readManagementJsonBodyOr, rethrowManagementBodyTooLarge } from "./body";
+import { readManagementJsonBodyOr, readManagementJsonFields } from "./body";
 import { codexAccountNamespaceProviderCollisionError } from "../../codex/account-namespace-match";
 
-/**
- * Provider ids that share the Devin cloud-direct client, and therefore share its
- * process-memory caches.
- *
- * `devin-cli` is a deprecated alias for the merged `devin` provider, but a
- * config row the startup migration has not rekeyed yet can still arrive here —
- * and its logout/removal must clear the same caches, because both ids hand the
- * same api_key to the same client and one cache serves both.
- */
+// Provider ids that share the Devin cloud-direct client, and therefore share its process-memory
+// caches.
 function isDevinCloudDirectProvider(provider: string): boolean {
   return provider === "devin" || provider === "devin-cli";
 }
@@ -140,95 +134,6 @@ async function clearDevinCloudDirectCaches(): Promise<void> {
 }
 import { ACCOUNT_IMPORT_DEADLINE_MS, ACCOUNT_IMPORT_MAX_REQUEST_BYTES } from "../../oauth/account-import";
 import { readBoundedJsonRequestBody } from "../request-decompress";
-
-// ACCOUNT_IMPORT_DEADLINE_MS is the shared CLI/server import window. Individual
-// provider requests keep their own shorter timeouts; this is only the server-side
-// backstop for the admitted batch. A disconnected request aborts immediately
-// through req.signal below.
-
-/**
- * Parses a bounded JSON object body, or null. Malformed JSON is swallowed; an
- * oversized body still throws so the management dispatcher can return 413.
- * a malformed body, which used to surface as a 500 from the key routes.
- */
-async function readJsonBody(req: Request): Promise<Record<string, unknown> | null> {
-  try {
-    const parsed: unknown = await readManagementJsonBody(req);
-    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? parsed as Record<string, unknown>
-      : null;
-  } catch (error) {
-    rethrowManagementBodyTooLarge(error);
-    return null;
-  }
-}
-
-/**
- * The single place key-name rules live. The config read schema is deliberately
- * permissive so an existing config can never become unloadable; this is the write
- * boundary that keeps new junk out. A non-string name used to reach `.trim()` and
- * throw.
- */
-function validateKeyName(
-  raw: unknown,
-  opts: { required: boolean },
-): { value: string } | { error: string } {
-  if (raw === undefined || raw === null) {
-    return opts.required ? { error: "name required" } : { value: "" };
-  }
-  if (typeof raw !== "string") return { error: "name must be a string" };
-  // Check the RAW string: trimming first would silently accept "deploy\n" by
-  // deleting the very character being rejected.
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(raw)) return { error: "invalid name" };
-  const value = raw.trim();
-  if (opts.required && !value) return { error: "name required" };
-  if (value.length > 64) return { error: "name too long" };
-  return { value };
-}
-
-export type IssuedApiKey = Pick<OcxApiKeyEntry, "id" | "name" | "key" | "createdAt">;
-
-/** Shared one-time data-key issuance used by the dashboard and link transactions. */
-export function issueApiKeyInProcess(config: OcxConfig, name: string, reservedId?: string): IssuedApiKey {
-  const checked = validateKeyName(name, { required: true });
-  if ("error" in checked) throw new Error(checked.error);
-  // An operation journal reserves the id before it issues the key, so a crash can be matched to it later.
-  if (reservedId !== undefined && (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(reservedId) || (config.apiKeys ?? []).some(key => key.id === reservedId))) {
-    throw new Error("The reserved key id is invalid or already in use.");
-  }
-  const entry: IssuedApiKey = {
-    id: reservedId ?? randomUUID(),
-    name: checked.value,
-    key: `ocx_data_${randomBytes(20).toString("hex")}`,
-    createdAt: new Date().toISOString(),
-  };
-  const previous = config.apiKeys;
-  config.apiKeys = [...(previous ?? []), entry];
-  try {
-    saveConfigPreservingClaudeCode(config);
-    reconcileLiveStateStores();
-  } catch (error) {
-    config.apiKeys = previous;
-    throw error;
-  }
-  return entry;
-}
-
-/** Revoke and persist one data key; callers can retain their own record on false. */
-export function revokeApiKeyInProcess(config: OcxConfig, id: string): boolean {
-  const before = config.apiKeys ?? [];
-  if (!before.some(key => key.id === id)) return false;
-  config.apiKeys = before.filter(key => key.id !== id);
-  try {
-    saveConfigPreservingClaudeCode(config);
-    reconcileLiveStateStores();
-  } catch (error) {
-    config.apiKeys = before;
-    throw error;
-  }
-  return true;
-}
 
 function canStartManagementOAuth(provider: string, ctx: ManagementContext): boolean {
   return provider !== "meta-muse" || hasHumanDashboardSession(ctx);
@@ -276,7 +181,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   // the provider's loopback callback server (inside this process) captures the redirect in the
   // background, then the credential is persisted. The GUI opens the URL and polls /api/oauth/status.
   if (url.pathname === "/api/oauth/login" && req.method === "POST") {
-    const body = await readManagementJsonBodyOr(req, {}) as { provider?: string; row?: unknown; addAccount?: boolean; accountId?: string; reauth?: boolean; openBrowser?: unknown; method?: unknown; mode?: unknown; device?: unknown; startUrl?: unknown; region?: unknown; flowId?: unknown; profileArn?: unknown };
+    const body = await readManagementJsonFields(req) as { provider?: string; row?: unknown; addAccount?: boolean; accountId?: string; reauth?: boolean; openBrowser?: unknown; method?: unknown; mode?: unknown; device?: unknown; startUrl?: unknown; region?: unknown; flowId?: unknown; profileArn?: unknown };
     const provider = (body.provider ?? "").trim().toLowerCase();
     if (!isPublicOAuthProvider(provider)) return jsonResponse({ error: "unknown oauth provider" }, 400);
     // `row`: the sibling provider row this login publishes (Kimi (Responses) through the Kimi login).
@@ -360,7 +265,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       const persistedBaseline = readConfigDiagnostics().config;
       // addAccount / reauth forces a fresh browser identity (skips local-CLI token import).
       // The xAI device caller also needs its own flow identity for polling.
-      const flowId = codeMode || provider === "m365-copilot" || (provider === "xai" && device) ? randomUUID() : undefined;
+      const flowId = codeMode || provider === "m365-copilot" || provider === "grok-legacy-oauth" || (provider === "xai" && device) ? randomUUID() : undefined;
       const { url: authUrl, instructions, deviceCode, expiresAt } = await startLoginFlow(provider, {
         forceLogin: body.addAccount === true || reauth,
         ...(accountId ? { reauthAccountId: accountId } : {}),
@@ -377,18 +282,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
           reconcileLiveStateStores();
         },
       });
-      // Open the browser server-side (the proxy runs on the user's machine) — the GUI's
-      // window.open is popup-blocked because it runs after an await, not a direct click.
-      //
-      // The operator can decline, which is the only way to finish a login in a
-      // browser profile other than the OS default, or on a different machine
-      // than the proxy. Declining changes nothing else: the URL is still
-      // returned below and every login surface renders it with a copy button.
-      //
-      // The launch outcome is returned rather than discarded, the same contract the Codex
-      // account login already keeps: a login whose browser never opened otherwise reads as one
-      // that did, and the dashboard can only say so if it is told. `openUrl` answers within its
-      // short settle window and never rejects.
+      // Open the browser server-side (the proxy runs on the user's machine) — the GUI's window.open
+      // is popup-blocked because it runs after an await, not a direct click.
       const { shouldOpenBrowserForLogin } = await import("../../oauth/open-browser-choice");
       let browserLaunch: "started" | "failed" | "skipped" = "skipped";
       if (authUrl && !deviceCode && shouldOpenBrowserForLogin(body.openBrowser, config)) {
@@ -417,7 +312,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   // Cancel an in-progress browser/device OAuth login (GUI "Cancel" / modal close). Guarded by
   // the same public predicate as /api/oauth/login — only publicly startable flows are cancellable.
   if (url.pathname === "/api/oauth/login/cancel" && req.method === "POST") {
-    const body = await readManagementJsonBodyOr(req, {}) as { provider?: string; flowId?: unknown };
+    const body = await readManagementJsonFields(req) as { provider?: string; flowId?: unknown };
     const provider = (body.provider ?? "").trim().toLowerCase();
     if (!isPublicOAuthProvider(provider)) return jsonResponse({ error: "unknown oauth provider" }, 400);
     if (provider === "kiro" && body.flowId !== undefined) {
@@ -425,7 +320,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       const result = cancelKiroDeviceLogin(body.flowId, principal ?? "admin-token");
       return result ? jsonResponse(result) : jsonResponse({ error: "unknown login flow" }, 404);
     }
-    if ((provider === "m365-copilot" || (provider === "xai" && body.flowId !== undefined))
+    if ((provider === "m365-copilot" || ((provider === "xai" || provider === "grok-legacy-oauth") && body.flowId !== undefined))
       && (typeof body.flowId !== "string" || !body.flowId.trim() || body.flowId.length > 128)) return jsonResponse({ error: "unknown login flow" }, 404);
     const { cancelLoginFlow } = await import("../../oauth");
     // Without a flow id this cancels the provider's newest in-flight login, which is what the
@@ -444,7 +339,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   // not merely with "accepted". A hosted caller has one paste box and no second channel, so
   // "accepted" is indistinguishable from "worked" to the person typing.
   if (url.pathname === "/api/oauth/login/code" && req.method === "POST") {
-    const body = await readManagementJsonBodyOr(req, {}) as { provider?: string; input?: string; code?: string; flowId?: unknown };
+    const body = await readManagementJsonFields(req) as { provider?: string; input?: string; code?: string; flowId?: unknown };
     const provider = (body.provider ?? "").trim().toLowerCase();
     if (!isPublicOAuthProvider(provider)) return jsonResponse({ error: "unknown oauth provider" }, 400);
     const consentRequired = metaMuseConsentRequired(provider, ctx);
@@ -522,7 +417,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       const status = getLoginStatus(provider, maskEmails, flowId);
       return status.flowId === flowId ? jsonResponse(status) : jsonResponse({ error: "unknown login flow" }, 404);
     }
-    const status = getLoginStatus(provider, emailMaskingEnabled(config), provider === "xai" ? flowId : undefined);
+    const status = getLoginStatus(provider, emailMaskingEnabled(config), provider === "xai" || provider === "grok-legacy-oauth" ? flowId : undefined);
     return jsonResponse(status);
   }
 
@@ -541,11 +436,6 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     clearGatherRoutedModelsInflight();
     // Drop cached/last-good quota rows tied to the removed credential.
     clearQuotaCachesAfterAccountMutation(provider, true);
-    // The cached user_jwt's payload contains the api_key, and the catalog is
-    // keyed by that key. Without this they outlive the credential in process
-    // memory until the JWT's own ~24 minute expiry. `devin-cli` is a deprecated
-    // alias whose unmigrated rows share the one cache, so gating on `devin`
-    // alone left a CLI-imported key's JWT resident after its own logout.
     if (isDevinCloudDirectProvider(provider)) await clearDevinCloudDirectCaches();
     return jsonResponse({ success: true });
   }
@@ -568,35 +458,41 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     const {
       oauthAccountHealthFields,
       projectOAuthAccountHealth,
-      projectStoredOAuthAccountHealth,
+      projectStoredOAuthAccountStatus,
     } = await import("../../oauth/health");
     const projectAccounts = () => {
       const set = getAccountSet(provider);
       const maskEmails = emailMaskingEnabled(config);
       const current = getLoginStatus(provider, maskEmails);
+      const now = Date.now();
+      const snapshot = provider === MUSE_PROVIDER_ID
+        ? runPassiveReadSync(() => genericPoolSnapshot(config, provider, now, set)) : undefined;
+      const accounts = (current.accounts ?? []).map(({ organizationName, ...summary }) => {
+        const full = set?.accounts.find(account => account.id === summary.id);
+        const status = full ? projectStoredOAuthAccountStatus(provider, full, now, {
+          genericCooldown: snapshot?.cooldowns.get(full.id),
+        }) : undefined;
+        const health = status?.health ?? projectOAuthAccountHealth({
+          needsReauth: summary.needsReauth === true,
+          reauthReason: summary.needsReauth === true ? "refresh_failed" : undefined,
+        });
+        const maskedLabel = maskedAccountLabel(full?.credential.email);
+        // `maskedLabel` stays masked for tray surfaces; `accountLabel` follows privacy.maskEmails.
+        const accountLabel = accountDisplayLabel(full?.credential.email, maskEmails);
+        return { ...summary, ...(maskedLabel ? { maskedLabel } : {}), ...(accountLabel ? { accountLabel } : {}),
+          ...(showOrganizationName && organizationName ? { organizationName } : {}),
+          ...oauthAccountHealthFields(provider, summary.id, health), circuitState: status?.circuitState, quotaMode,
+          ...(supportsPause ? { paused: full?.paused === true, ...(full?.pauseDetails ? { pauseDetails: full.pauseDetails,
+            ...(full.pauseEvidence ? { pauseEvidence: full.pauseEvidence } : {}) } : {}) } : {}),
+          ...(isAnthropicOAuthInstance(provider) && supportsPause ? { autoSwitchThresholdOverride: full?.autoSwitchThresholdOverride ?? null,
+            effectiveAutoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config, full),
+            autoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config),
+            priority: normalizeAccountPriority(full?.priority) } : {}),
+          ...(provider === "kiro" && full ? kiroAutoSelection(full) : {}) };
+      });
       return {
         ...(provider === "anthropic2" ? { provider } : {}), activeAccountId: current.activeAccountId ?? null,
-        accounts: (current.accounts ?? []).map(({ organizationName, ...summary }) => {
-          const full = set?.accounts.find(account => account.id === summary.id);
-          const health = full
-            ? projectStoredOAuthAccountHealth(provider, full)
-            : projectOAuthAccountHealth({
-              needsReauth: summary.needsReauth === true,
-              reauthReason: summary.needsReauth === true ? "refresh_failed" : undefined,
-            });
-          const maskedLabel = maskedAccountLabel(full?.credential.email);
-          // `maskedLabel` stays masked for tray surfaces; `accountLabel` follows privacy.maskEmails.
-          const accountLabel = accountDisplayLabel(full?.credential.email, maskEmails);
-          return { ...summary, ...(maskedLabel ? { maskedLabel } : {}), ...(accountLabel ? { accountLabel } : {}),
-            ...(showOrganizationName && organizationName ? { organizationName } : {}),
-            ...oauthAccountHealthFields(provider, summary.id, health), quotaMode,
-            ...(supportsPause ? { paused: full?.paused === true, ...(full?.pauseDetails ? { pauseDetails: full.pauseDetails,
-              ...(full.pauseEvidence ? { pauseEvidence: full.pauseEvidence } : {}) } : {}) } : {}),
-            ...(isAnthropicOAuthInstance(provider) && supportsPause ? { autoSwitchThresholdOverride: full?.autoSwitchThresholdOverride ?? null,
-              effectiveAutoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config, full),
-              autoSwitchThreshold: effectiveAnthropicAccountThresholdForInstance(provider as AnthropicInstanceId, config) } : {}),
-            ...(provider === "kiro" && full ? kiroAutoSelection(full) : {}) };
-        }),
+        accounts, ...rosterCircuits(req, config, provider, accounts, snapshot?.circuits),
       };
     };
     // Per-account rate limits: Anthropic reports usage per credential, so every logged-in
@@ -622,7 +518,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     const byId = new Map(rows.map(row => [row.accountId, row]));
     const projected = projectAccounts();
     return jsonResponse({
-      ...(provider === "anthropic2" ? { provider } : {}), activeAccountId: projected.activeAccountId,
+      ...projected,
       accounts: projected.accounts.map(account => {
         const row = byId.get(account.id);
         // #8397: a passive provider with no observation for this account yet says so.
@@ -654,7 +550,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     return jsonResponse({ ok: true, provider, affinityResetConfirmed: true });
   }
   if (url.pathname === "/api/oauth/accounts/active" && req.method === "PUT") {
-    const body = await readManagementJsonBodyOr(req, {}) as { provider?: string; accountId?: string };
+    const body = await readManagementJsonFields(req) as { provider?: string; accountId?: string };
     const provider = oauthCredentialSlot((body.provider ?? "").trim().toLowerCase());
     if (!isPublicOAuthProvider(provider)) return jsonResponse({ error: "unknown oauth provider" }, 400);
     if (provider === "anthropic2" && !configuredAnthropicInstance(config, provider)) return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
@@ -682,7 +578,6 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     const { clearModelCache } = await import("../../codex/model-cache");
     const { clearGatherRoutedModelsInflight } = await import("../../codex/catalog");
     clearModelCache(provider);
-    // A shared-login row (kimi-responses) caches its roster under its own name.
     for (const row of oauthCredentialSiblingsOf(provider)) clearModelCache(row);
     clearGatherRoutedModelsInflight();
     clearQuotaCachesAfterAccountMutation(provider, false);
@@ -695,6 +590,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   }
 
   if (url.pathname === "/api/oauth/accounts/auto-switch" && req.method === "PUT") return handleAnthropicAccountThreshold(req, config);
+  if (url.pathname === "/api/oauth/accounts/priority" && req.method === "PUT") return handleAnthropicAccountPriority(req, config);
   if (url.pathname === "/api/oauth/accounts/pause" && req.method === "PUT") {
     const body = await readManagementJsonBodyOr(req, {});
     if (!isPlainRecord(body)) return jsonResponse({ error: "body must be an object" }, 400);
@@ -789,53 +685,72 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     });
   }
 
-  // The unified pool-settings contract (#695 wp5c). The three legacy paths keep working and
-  // keep their own shapes -- goldens pin them -- but this is the one an operator or a dashboard
-  // should read, because it answers with the same keys for every kind and DECLARES which of
-  // them that kind honours.
-  if (url.pathname === "/api/pool/settings" && (req.method === "GET" || req.method === "PUT" || req.method === "PATCH")) {
+  if (url.pathname === "/api/pool/settings" && (req.method === "GET" || req.method === "PUT")) {
     const {
       poolSettingsCapability, parseGenericPoolStrategy, parseGenericAutoSwitchThreshold, parseGenericStickyLimit, parseKiroAccountCap,
       unifiedPoolSettingsDto,
     } = await import("../../oauth/pool-settings-capability");
-    const rawBody = req.method === "GET" ? {} : await readManagementJsonBodyOr(req, {});
+    const { parseApiKeyCacheAffinity, parseApiKeyPoolStrategy } = await import("../../providers/account-pool/unified-pool-contract");
+    const rawBody = req.method === "GET" ? {} : await readManagementJsonBodyOr(req, undefined);
+    if (rawBody === undefined) return jsonResponse({ error: "Invalid JSON" }, 400);
     if (req.method !== "GET" && !isPlainRecord(rawBody)) {
       return jsonResponse({ error: "body must be an object" }, 400);
     }
-    const fields = rawBody as { provider?: unknown; enabled?: unknown; strategy?: unknown; stickyLimit?: unknown; autoSwitchThreshold?: unknown; quotaWindow?: unknown; maxConcurrentPerAccount?: unknown; routes?: unknown; nativeMessages?: unknown };
+    const fields = rawBody as { provider?: unknown; enabled?: unknown; strategy?: unknown; stickyLimit?: unknown; autoSwitchThreshold?: unknown; quotaWindow?: unknown; maxConcurrentPerAccount?: unknown; routes?: unknown; nativeMessages?: unknown; cacheAffinity?: unknown; upstreamFailoverThreshold?: unknown };
     const provider = req.method === "GET"
       ? (url.searchParams.get("provider") ?? "").trim().toLowerCase()
       : (typeof fields.provider === "string" ? fields.provider.trim().toLowerCase() : "");
     const kind = provider ? poolSettingsCapability(provider, config.providers?.[provider]) : null;
     if (!provider || !kind) {
-      return jsonResponse({ error: "pool settings are only available for the codex, anthropic and generic OAuth pools" }, 400);
+      return jsonResponse({ error: "pool settings are only available for the codex, anthropic, generic OAuth and api-key pools" }, 400);
+    }
+    const failover = fields.upstreamFailoverThreshold;
+    if (failover !== undefined && (kind !== "codex" || typeof failover !== "number"
+      || !Number.isInteger(failover) || failover < 0 || failover > 20)) {
+      return jsonResponse({ error: "upstreamFailoverThreshold requires Codex and an integer 0-20" }, 400);
     }
     if (Object.hasOwn(fields, "nativeMessages")) {
       if (kind !== "anthropic") return jsonResponse({ error: "nativeMessages is only part of the anthropic pool contract" }, 400);
       if (typeof fields.nativeMessages !== "boolean") return jsonResponse({ error: "nativeMessages must be a boolean" }, 400);
     }
-    // Validate the strategy for this pool kind before any write.
-    let strategy: string | undefined;
+    let cacheAffinity: "auto" | "session" | "turn" | "off" | undefined;
+    if (Object.hasOwn(fields, "cacheAffinity")) {
+      if (kind !== "api-key") return jsonResponse({ error: "cacheAffinity is only part of the api-key pool contract" }, 400);
+      const parsed = parseApiKeyCacheAffinity(fields.cacheAffinity);
+      if (parsed === null) return jsonResponse({ error: "cacheAffinity must be one of: auto, session, turn, off" }, 400);
+      cacheAffinity = parsed;
+    }
+    let strategy: string | null | undefined;
     if (fields.strategy !== undefined) {
-      const parsed = kind === "codex" ? parseCodexAccountPoolStrategy(fields.strategy)
-        : kind === "generic" ? parseGenericPoolStrategy(fields.strategy, provider)
-        : parseAccountPoolStrategy(fields.strategy);
-      if (parsed === null) {
-        const extra = kind === "anthropic" ? "reset-near-weighted"
-          : kind === "codex" ? "reset-first, reset-near-weighted"
-          : provider === "kiro" ? "reset-first, least-loaded" : "reset-first";
-        return jsonResponse({ error: `strategy must be one of: quota, round-robin, fill-first, ${extra}` }, 400);
+      if ((kind === "api-key" || kind === "generic") && fields.strategy === null) {
+        strategy = null;
+      } else {
+        const parsed = kind === "codex" ? parseCodexAccountPoolStrategy(fields.strategy)
+          : kind === "generic" ? parseGenericPoolStrategy(fields.strategy, provider)
+          : kind === "api-key" ? parseApiKeyPoolStrategy(fields.strategy)
+          : parseAccountPoolStrategy(fields.strategy);
+        if (parsed === null) {
+          if (kind === "api-key") {
+            return jsonResponse({ error: "strategy must be one of: round-robin, fill-first, quota, or null" }, 400);
+          }
+          const extra = kind === "anthropic" ? "reset-near-weighted"
+            : kind === "codex" ? "reset-first, reset-near-weighted, preserve-long-quota"
+            : provider === "kiro" ? "reset-first, sticky-cache, least-loaded" : "reset-first, sticky-cache";
+          return jsonResponse({ error: `strategy must be one of: quota, round-robin, fill-first, ${extra}` }, 400);
+        }
+        strategy = parsed;
       }
-      strategy = parsed;
     }
     let stickyLimit: number | undefined;
-    if (fields.stickyLimit !== undefined) {
+    if (fields.stickyLimit !== undefined && !(kind === "generic" && fields.stickyLimit === null)) {
+      if (kind === "api-key") return jsonResponse({ error: "stickyLimit is not part of the api-key pool contract" }, 400);
       const parsed = parseGenericStickyLimit(fields.stickyLimit);
       if (parsed === null) return jsonResponse({ error: "stickyLimit must be an integer 1-100" }, 400);
       stickyLimit = parsed;
     }
     let autoSwitchThreshold: number | undefined;
-    if (fields.autoSwitchThreshold !== undefined) {
+    if (fields.autoSwitchThreshold !== undefined && !(kind === "generic" && fields.autoSwitchThreshold === null)) {
+      if (kind === "api-key") return jsonResponse({ error: "autoSwitchThreshold is not part of the api-key pool contract" }, 400);
       const parsed = parseGenericAutoSwitchThreshold(fields.autoSwitchThreshold);
       if (parsed === null) return jsonResponse({ error: "autoSwitchThreshold must be an integer 0-100" }, 400);
       autoSwitchThreshold = parsed;
@@ -854,7 +769,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
       quotaWindow = parsed;
     }
     if (fields.enabled !== undefined) {
-      if (kind === "codex") return jsonResponse({ error: "enabled is not part of the codex pool contract" }, 400);
+      if (kind === "codex" || kind === "api-key") return jsonResponse({ error: `enabled is not part of the ${kind} pool contract` }, 400);
       if (typeof fields.enabled !== "boolean") return jsonResponse({ error: "enabled must be a boolean" }, 400);
     }
     let accountCap: number | null | undefined;
@@ -865,11 +780,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     }
 
     if (req.method !== "GET") {
-      if (kind === "codex") {
-        if (strategy !== undefined) config.accountPoolStrategy = strategy as never;
-        if (stickyLimit !== undefined) config.accountPoolStickyLimit = stickyLimit;
-        if (autoSwitchThreshold !== undefined) config.autoSwitchThreshold = autoSwitchThreshold;
-      } else if (kind === "anthropic") {
+      if (kind === "anthropic") {
         const patchPool = (target: OcxConfig) => {
           const pool = { ...resolveAnthropicAccountPoolConfig(target, provider as AnthropicInstanceId) };
           if (fields.nativeMessages !== undefined) pool.nativeMessages = fields.nativeMessages as boolean;
@@ -888,216 +799,69 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
         const saved = persistAnthropicPoolPatch(config, provider as AnthropicInstanceId, patchPool);
         if (saved.status === "failed") return saved.response;
         return jsonResponse({ ...unifiedPoolSettingsDto(config, provider, kind), ...(saved.warning ? { warning: saved.warning } : {}) });
-      } else {
-        const prov = config.providers[provider]!;
-        const next = { ...(prov.oauthAccountFailover ?? {}) };
-        if (fields.enabled !== undefined) next.enabled = fields.enabled as boolean;
-        if (strategy !== undefined) next.strategy = strategy as never;
-        if (accountCap === null) delete next.maxConcurrentPerAccount;
-        else if (accountCap !== undefined) next.maxConcurrentPerAccount = accountCap;
-        if (stickyLimit !== undefined) next.stickyLimit = stickyLimit;
-        if (autoSwitchThreshold !== undefined) next.autoSwitchThreshold = autoSwitchThreshold;
-        if (Object.keys(next).length > 0) prov.oauthAccountFailover = next;
-        else delete prov.oauthAccountFailover;
       }
-      saveConfigPreservingClaudeCode(config);
+      const poolChanged = new Error("Pool provider changed before save");
+      try {
+        commitPoolPatch(config, () => {
+          if (poolSettingsCapability(provider, config.providers[provider]) !== kind) throw poolChanged;
+          if (kind === "codex") {
+            if (failover !== undefined) config.upstreamFailoverThreshold = failover;
+            if (strategy !== undefined) config.accountPoolStrategy = strategy as never;
+            if (stickyLimit !== undefined) config.accountPoolStickyLimit = stickyLimit;
+            if (autoSwitchThreshold !== undefined) config.autoSwitchThreshold = autoSwitchThreshold;
+          } else if (kind === "api-key") {
+            const prov = config.providers[provider]!;
+            if (strategy === null) delete prov.apiKeyPoolStrategy;
+            else if (strategy !== undefined) prov.apiKeyPoolStrategy = strategy as "round-robin" | "fill-first" | "quota";
+            if (cacheAffinity !== undefined) prov.cacheAffinity = cacheAffinity;
+          } else {
+            const prov = config.providers[provider]!;
+            const next = { ...(prov.oauthAccountFailover ?? {}) };
+            if (fields.enabled !== undefined) next.enabled = fields.enabled as boolean;
+            if (strategy === null) delete next.strategy;
+            else if (strategy !== undefined) next.strategy = strategy as never;
+            if (accountCap === null) delete next.maxConcurrentPerAccount;
+            else if (accountCap !== undefined) next.maxConcurrentPerAccount = accountCap;
+            if (fields.stickyLimit === null) delete next.stickyLimit;
+            else if (stickyLimit !== undefined) next.stickyLimit = stickyLimit;
+            if (fields.autoSwitchThreshold === null) delete next.autoSwitchThreshold;
+            else if (autoSwitchThreshold !== undefined) next.autoSwitchThreshold = autoSwitchThreshold;
+            if (Object.keys(next).length > 0) prov.oauthAccountFailover = next;
+            else delete prov.oauthAccountFailover;
+          }
+        });
+      } catch (error) {
+        if (error === poolChanged) return jsonResponse({ error: poolChanged.message }, 409);
+        if (error instanceof ConfigMutationLockError) {
+          return jsonResponse({ error: "Configuration is busy; retry shortly", code: "CONFIG_MUTATION_LOCK_UNAVAILABLE" }, 503);
+        }
+        throw error;
+      }
       reconcileLiveStateStores();
     }
     return jsonResponse(unifiedPoolSettingsDto(config, provider, kind));
   }
 
-
-  // Opt-in Anthropic OAuth account pool (#294): enable/threshold/strategy + clear cooldown.
-  if (url.pathname === "/api/oauth/accounts/pool" && req.method === "GET") {
-    const provider = (url.searchParams.get("provider") ?? "").trim().toLowerCase();
-    if (!isAnthropicOAuthInstance(provider)) {
-      // Generic OAuth pool-settings contract (#695 slice 1): persisted per provider. `strategy`
-      // and `autoSwitchThreshold` stay inert until the selector consumes them; `enabled` already
-      // governs the pre-dispatch account preference. Codex keeps /api/codex-auth; api-key
-      // providers have no pool.
-      const { poolSettingsCapability, genericPoolSettingsDto } = await import("../../oauth/pool-settings-capability");
-      const prov = config.providers[provider];
-      if (!provider || !prov || poolSettingsCapability(provider, prov) !== "generic") {
-        return jsonResponse({ error: "pool config is only supported for anthropic and generic OAuth providers" }, 400);
-      }
-      return jsonResponse(genericPoolSettingsDto(provider, prov, config.pool?.kernel === true));
-    }
-    if (provider === "anthropic2" && !configuredAnthropicInstance(config, provider)) return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
-    const pool = resolveAnthropicAccountPoolConfig(config, provider);
-    return jsonResponse({
-      provider,
-      enabled: pool.enabled === true,
-      autoSwitchThreshold: typeof pool.autoSwitchThreshold === "number" ? pool.autoSwitchThreshold : 80,
-      strategy: normalizeAccountPoolStrategy(pool.strategy),
-      stickyLimit: normalizeAccountPoolStickyLimit(pool.stickyLimit),
-      quotaWindow: normalizeAccountPoolQuotaWindow(pool.quotaWindow),
-      ...readAnthropicModelRoutes(pool.routes),
-      nativeMessages: !Object.hasOwn(pool, "nativeMessages") || pool.nativeMessages === true,
-      experimental: true,
-    });
-  }
-  if (url.pathname === "/api/oauth/accounts/pool" && (req.method === "PUT" || req.method === "PATCH")) {
-    const parsedBody = await readManagementJsonBodyOr(req, {});
-    if (!isPlainRecord(parsedBody)) {
-      return jsonResponse({ error: "body must be an object" }, 400);
-    }
-    const body = parsedBody as {
-      provider?: unknown;
-      enabled?: unknown;
-      autoSwitchThreshold?: unknown;
-      strategy?: unknown;
-      stickyLimit?: unknown;
-      quotaWindow?: unknown;
-      maxConcurrentPerAccount?: unknown;
-      routes?: unknown;
-      nativeMessages?: unknown;
-    };
-    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
-    if (Object.hasOwn(body, "nativeMessages")) {
-      if (!isAnthropicOAuthInstance(provider)) return jsonResponse({ error: "nativeMessages is only part of the anthropic pool contract" }, 400);
-      if (typeof body.nativeMessages !== "boolean") return jsonResponse({ error: "nativeMessages must be a boolean" }, 400);
-    }
-    if (!isAnthropicOAuthInstance(provider)) {
-      const {
-        poolSettingsCapability, genericPoolSettingsDto, parseGenericPoolStrategy, parseGenericAutoSwitchThreshold,
-        parseGenericStickyLimit, parseKiroAccountCap,
-      } = await import("../../oauth/pool-settings-capability");
-      const prov = config.providers[provider];
-      if (!provider || !prov || poolSettingsCapability(provider, prov) !== "generic") {
-        return jsonResponse({ error: "pool config is only supported for anthropic and generic OAuth providers" }, 400);
-      }
-      if (Object.hasOwn(body, "routes")) return jsonResponse({ error: "routes are only part of the anthropic pool contract" }, 400);
-      if (body.quotaWindow !== undefined) {
-        return jsonResponse({ error: "quotaWindow is not part of the generic pool contract yet" }, 400);
-      }
-      const next = { ...(prov.oauthAccountFailover ?? {}) };
-      if (body.enabled !== undefined) {
-        if (typeof body.enabled !== "boolean") return jsonResponse({ error: "enabled must be a boolean" }, 400);
-        next.enabled = body.enabled;
-      }
-      if (body.strategy !== undefined) {
-        if (body.strategy === null) delete next.strategy;
-        else {
-          const parsed = parseGenericPoolStrategy(body.strategy, provider);
-          if (parsed === null) return jsonResponse({ error: `strategy must be one of: quota, round-robin, fill-first, reset-first${provider === "kiro" ? ", least-loaded" : ""}` }, 400);
-          next.strategy = parsed;
-        }
-      }
-      if (body.autoSwitchThreshold !== undefined) {
-        if (body.autoSwitchThreshold === null) delete next.autoSwitchThreshold;
-        else {
-          const parsed = parseGenericAutoSwitchThreshold(body.autoSwitchThreshold);
-          if (parsed === null) return jsonResponse({ error: "autoSwitchThreshold must be an integer 0-100" }, 400);
-          next.autoSwitchThreshold = parsed;
-        }
-      }
-      if (body.stickyLimit !== undefined) {
-        if (body.stickyLimit === null) delete next.stickyLimit;
-        else {
-          const parsed = parseGenericStickyLimit(body.stickyLimit);
-          if (parsed === null) return jsonResponse({ error: "stickyLimit must be an integer 1-100" }, 400);
-          next.stickyLimit = parsed;
-        }
-      }
-      if (body.maxConcurrentPerAccount !== undefined) {
-        if (provider !== "kiro") return jsonResponse({ error: "maxConcurrentPerAccount is only supported for Kiro OAuth" }, 400);
-        const cap = body.maxConcurrentPerAccount === null ? null : parseKiroAccountCap(body.maxConcurrentPerAccount);
-        if (cap === null && body.maxConcurrentPerAccount !== null) return jsonResponse({ error: "maxConcurrentPerAccount must be an integer 1-100 or null" }, 400);
-        if (cap === null) delete next.maxConcurrentPerAccount;
-        else next.maxConcurrentPerAccount = cap;
-      }
-      if (Object.keys(next).length > 0) prov.oauthAccountFailover = next;
-      else delete prov.oauthAccountFailover;
-      saveConfigPreservingClaudeCode(config);
-      return jsonResponse({ ok: true, ...genericPoolSettingsDto(provider, prov, config.pool?.kernel === true) });
-    }
-    if (provider === "anthropic2" && !configuredAnthropicInstance(config, provider)) return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
-    let enabled = resolveAnthropicAccountPoolConfig(config, provider)?.enabled === true;
-    if (body.enabled !== undefined) {
-      if (typeof body.enabled !== "boolean") return jsonResponse({ error: "enabled must be a boolean" }, 400);
-      enabled = body.enabled;
-    }
-    let threshold = resolveAnthropicAccountPoolConfig(config, provider)?.autoSwitchThreshold ?? 80;
-    if (body.autoSwitchThreshold !== undefined) {
-      if (
-        typeof body.autoSwitchThreshold !== "number"
-        || !Number.isInteger(body.autoSwitchThreshold)
-        || body.autoSwitchThreshold < 0
-        || body.autoSwitchThreshold > 100
-      ) {
-        return jsonResponse({ error: "autoSwitchThreshold must be an integer 0-100" }, 400);
-      }
-      threshold = body.autoSwitchThreshold;
-    }
-    let strategy = resolveAnthropicAccountPoolConfig(config, provider)?.strategy;
-    if (body.strategy !== undefined) {
-      const parsed = parseAccountPoolStrategy(body.strategy);
-      if (parsed === null) {
-        return jsonResponse({ error: "strategy must be one of: quota, round-robin, fill-first, reset-near-weighted" }, 400);
-      }
-      strategy = parsed;
-    }
-    let stickyLimit = resolveAnthropicAccountPoolConfig(config, provider)?.stickyLimit;
-    if (body.stickyLimit !== undefined) {
-      const parsed = parseAccountPoolStickyLimit(body.stickyLimit);
-      if (parsed === null) {
-        return jsonResponse({ error: "stickyLimit must be an integer 1-100" }, 400);
-      }
-      stickyLimit = parsed;
-    }
-    let quotaWindow = resolveAnthropicAccountPoolConfig(config, provider)?.quotaWindow;
-    if (body.quotaWindow !== undefined) {
-      const parsed = parseAccountPoolQuotaWindow(body.quotaWindow);
-      if (parsed === null) {
-        return jsonResponse({ error: "quotaWindow must be one of: five-hour, weekly, max-utilization" }, 400);
-      }
-      quotaWindow = parsed;
-    }
-    const parsedLegacyRoutes = Object.hasOwn(body, "routes") && body.routes !== null
-      ? parseAnthropicModelRoutes(body.routes) : null;
-    if (parsedLegacyRoutes && !parsedLegacyRoutes.ok) return jsonResponse({ error: parsedLegacyRoutes.error }, 400);
-    const legacyPatch = (target: OcxConfig) => {
-      const pool = { ...resolveAnthropicAccountPoolConfig(target, provider as AnthropicInstanceId) };
-      if (body.enabled !== undefined) pool.enabled = enabled;
-      else if (pool.enabled === undefined) pool.enabled = false;
-      if (body.nativeMessages !== undefined) pool.nativeMessages = body.nativeMessages as boolean;
-      if (body.autoSwitchThreshold !== undefined) pool.autoSwitchThreshold = threshold;
-      else if (pool.autoSwitchThreshold === undefined) pool.autoSwitchThreshold = 80;
-      if (body.strategy !== undefined) pool.strategy = strategy;
-      if (body.stickyLimit !== undefined) pool.stickyLimit = stickyLimit;
-      if (body.quotaWindow !== undefined) pool.quotaWindow = quotaWindow;
-      if (Object.hasOwn(body, "routes")) {
-        if (body.routes === null) delete pool.routes;
-        else if (parsedLegacyRoutes?.ok) pool.routes = parsedLegacyRoutes.routes;
-      }
-      writeAnthropicPoolSettings(target, provider as AnthropicInstanceId, pool);
-      return { changed: true, value: pool };
-    };
-    const saved = persistAnthropicPoolPatch(config, provider as AnthropicInstanceId, legacyPatch);
-    if (saved.status === "failed") return saved.response;
-    return jsonResponse({
-      ok: true,
-      provider,
-      enabled: resolveAnthropicAccountPoolConfig(config, provider)?.enabled === true,
-      autoSwitchThreshold: resolveAnthropicAccountPoolConfig(config, provider)?.autoSwitchThreshold ?? 80,
-      strategy: normalizeAccountPoolStrategy(resolveAnthropicAccountPoolConfig(config, provider)?.strategy),
-      stickyLimit: normalizeAccountPoolStickyLimit(resolveAnthropicAccountPoolConfig(config, provider)?.stickyLimit),
-      quotaWindow: normalizeAccountPoolQuotaWindow(resolveAnthropicAccountPoolConfig(config, provider)?.quotaWindow),
-      routes: resolveAnthropicAccountPoolConfig(config, provider)?.routes ?? null,
-      nativeMessages: !Object.hasOwn(resolveAnthropicAccountPoolConfig(config, provider), "nativeMessages") || resolveAnthropicAccountPoolConfig(config, provider)?.nativeMessages === true,
-      ...(saved.warning ? { warning: saved.warning } : {}),
-      experimental: true,
-    });
-  }
   if (url.pathname === "/api/oauth/accounts/clear-cooldown" && req.method === "POST") {
-    const body = await readManagementJsonBodyOr(req, {}) as { provider?: unknown; accountId?: unknown };
-    const provider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+    const body = await readManagementJsonFields(req) as { provider?: unknown; accountId?: unknown };
+    const rawProvider = typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "";
+    const provider = oauthCredentialSlot(rawProvider);
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
-    if (!isAnthropicOAuthInstance(provider)) return jsonResponse({ error: "clear-cooldown is only supported for anthropic" }, 400);
-    if (provider === "anthropic2" && !configuredAnthropicInstance(config, provider)) return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
     if (!accountId) return jsonResponse({ error: "missing accountId" }, 400);
-    const { anthropicRoutingFor } = await import("../../oauth/anthropic-routing");
-    const cleared = anthropicRoutingFor(provider).clearAnthropicAccountCooldown(accountId);
+    if (isAnthropicOAuthInstance(rawProvider)) {
+      if (rawProvider === "anthropic2" && !configuredAnthropicInstance(config, rawProvider)) {
+        return jsonResponse({ error: "Anthropic pool instance is not configured" }, 409);
+      }
+      const { anthropicRoutingFor } = await import("../../oauth/anthropic-routing");
+      const cleared = anthropicRoutingFor(rawProvider).clearAnthropicAccountCooldown(accountId);
+      return jsonResponse({ ok: true, cleared });
+    }
+    const { clearGenericAccountCooldown, isGenericFailoverProvider } = await import("../../oauth/generic-account-failover");
+    const effective = genericOAuthProviderConfig(rawProvider, config) ?? genericOAuthProviderConfig(provider, config);
+    if (!provider || !isPublicOAuthProvider(provider) || !effective || !isGenericFailoverProvider(provider, effective)) {
+      return jsonResponse({ error: "clear-cooldown is only supported for anthropic and generic OAuth providers" }, 400);
+    }
+    const cleared = clearGenericAccountCooldown(provider, accountId);
     return jsonResponse({ ok: true, cleared });
   }
 
@@ -1182,7 +946,7 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
   }
 
   if (url.pathname === "/api/oauth/accounts/alias" && req.method === "PUT") {
-    const body = await readManagementJsonBodyOr(req, {}) as { provider?: unknown; accountId?: unknown; alias?: unknown };
+    const body = await readManagementJsonFields(req) as { provider?: unknown; accountId?: unknown; alias?: unknown };
     const provider = oauthCredentialSlot(typeof body.provider === "string" ? body.provider.trim().toLowerCase() : "");
     const accountId = typeof body.accountId === "string" ? body.accountId.trim() : "";
     const alias = typeof body.alias === "string" ? body.alias.trim() : "";
@@ -1237,331 +1001,8 @@ export async function handleOauthAccountRoutes(ctx: ManagementContext): Promise<
     return jsonResponse({ ok: true, ...(retryReset === "true" ? { affinityResetConfirmed: true } : {}) });
   }
 
-  // Multi-key pool for API-key providers (same GUI dropdown as OAuth multiauth): list masked
-  // keys, add one (upserts + activates), switch the active key, or remove one. `apiKey` always
-  // mirrors the active entry so routing is untouched.
-  if (url.pathname === "/api/providers/keys" && req.method === "GET") {
-    const name = (url.searchParams.get("name") ?? "").trim();
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    const { listProviderApiKeys } = await import("../../providers/api-keys");
-    const projectKeys = () => {
-      const listed = listProviderApiKeys(config, name);
-      const provider = config.providers[name];
-      const quotaMode = provider ? providerApiKeyQuotaMode(name, provider) : "unsupported";
-      // #8397: say why a balance is unknown; a destination without a reader has no balance source.
-      return { ...listed, keys: listed.keys.map(key => ({ ...key, quotaMode,
-        ...(quotaMode === "unsupported" ? { quotaUnknownReason: "no_balance_source" as const } : {}) })) };
-    };
-    const initial = projectKeys();
-    if (url.searchParams.get("quota") !== "1" || !initial.keys.some(key => key.quotaMode === "probe")) {
-      return jsonResponse(initial);
-    }
-    const rows = await fetchProviderApiKeyQuotas(config, name, url.searchParams.get("refresh") === "1");
-    const byId = new Map(rows.map(row => [row.keyId, row]));
-    const current = projectKeys();
-    return jsonResponse({
-      activeId: current.activeId,
-      keys: current.keys.map(key => {
-        const row = byId.get(key.id);
-        if (key.quotaMode !== "probe") return key;
-        // A key added while the read was in flight was never read.
-        if (!row) return { ...key, quotaUnknownReason: "not_read" };
-        if (!row.isCurrent()) return { ...key, quota: null, quotaUnavailable: true, quotaUnknownReason: "not_read" };
-        const readAt = row.readAt === undefined ? {} : { quotaReadAt: row.readAt };
-        // A successful read with no meterable balance (authoritative empty) still names why it is unknown.
-        const reason = row.unavailable ? (row.readAt === undefined ? "not_read" : "read_failed")
-          : row.quota === null && row.readAt !== undefined ? "not_reported" : undefined;
-        // Internal identity/epoch checks never enter the JSON DTO.
-        return { ...key, quota: row.quota, quotaUnavailable: row.unavailable === true, ...readAt,
-          ...(reason ? { quotaUnknownReason: reason } : {}) };
-      }),
-    });
-  }
-  if (url.pathname === "/api/providers/keys" && req.method === "POST") {
-    const body = await readManagementJsonBodyOr(req, {}) as { name?: string; key?: string; label?: string };
-    const name = (body.name ?? "").trim();
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    if (typeof body.key !== "string" || !body.key.trim()) return jsonResponse({ error: "key is required" }, 400);
-    const { addProviderApiKey } = await import("../../providers/api-keys");
-    const result = addProviderApiKey(config, name, body.key, body.label);
-    if ("error" in result) return jsonResponse({ error: result.error }, 400);
-    const { clearModelCache } = await import("../../codex/model-cache");
-    clearModelCache(name);
-    const { clearProviderQuotaCache } = await import("../../providers/quota");
-    clearProviderQuotaCache();
-    const { clearKeyCooldowns, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
-    clearKeyCooldowns(name); // manual key management resets 429 cooldown state
-    // ...and the rotation cursor with it. A cursor that predates the operator's choice would
-    // hand the next proactive pick straight back to whichever key the pool had reached.
-    forgetApiKeyRotationCursor(name);
-    return jsonResponse({ ok: true, id: result.id }, 201);
-  }
-  // Opt-in OS keychain storage (#1221): move the active key and pool into the OS credential
-  // store (config keeps references), or restore plaintext. Store verifies the keychain before
-  // touching config so an unavailable store refuses instead of half-migrating.
-  if (url.pathname === "/api/providers/keychain" && req.method === "GET") {
-    const name = (url.searchParams.get("name") ?? "").trim();
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    const { probeProviderKeychain, providerKeyStoreKind } = await import("../../providers/key-store");
-    const probe = probeProviderKeychain();
-    return jsonResponse({
-      name,
-      store: providerKeyStoreKind(config.providers[name]),
-      keychainAvailable: probe.available,
-      ...(probe.available ? {} : { keychainUnavailableReason: probe.reason }),
-    });
-  }
-  if (url.pathname === "/api/providers/keychain" && req.method === "POST") {
-    const body = await readManagementJsonBodyOr(req, {}) as { name?: unknown; action?: unknown };
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    if (body.action !== "store" && body.action !== "restore") return jsonResponse({ error: "action must be store or restore" }, 400);
-    const { storeProviderKeyInKeychain, restoreProviderKeyFromKeychain, providerKeyStoreKind } = await import("../../providers/key-store");
-    const result = body.action === "store"
-      ? storeProviderKeyInKeychain(config, name)
-      : restoreProviderKeyFromKeychain(config, name);
-    if (!result.ok) return jsonResponse({ error: result.error }, result.status);
-    (await import("../../providers/passive-key-observation")).clearPassiveKeyLimits(name);
-    const { clearProviderQuotaCache } = await import("../../providers/quota");
-    clearProviderQuotaCache();
-    return jsonResponse({ ...result, name, store: providerKeyStoreKind(config.providers[name]) });
-  }
-  if (url.pathname === "/api/providers/keys/pause" && req.method === "PUT") {
-    const body = await readManagementJsonBodyOr(req, {});
-    if (!isPlainRecord(body)) return jsonResponse({ error: "body must be an object" }, 400);
-    if (typeof body.name !== "string" || typeof body.id !== "string" || typeof body.paused !== "boolean") return jsonResponse({ error: "name, id and paused required" }, 400);
-    if (!isValidProviderName(body.name) || !hasOwnProvider(config.providers, body.name)) return jsonResponse({ error: "unknown provider" }, 404);
-    const { setProviderApiKeyPausedWithResult } = await import("../../providers/api-key-pause");
-    const result = setProviderApiKeyPausedWithResult(config, body.name, body.id, body.paused);
-    return result.ok ? jsonResponse(result) : jsonResponse({ error: "key not found" }, 404);
-  }
-  if (url.pathname === "/api/providers/keys/active" && req.method === "PUT") {
-    const body = await readManagementJsonBodyOr(req, {}) as { name?: string; id?: string };
-    const name = (body.name ?? "").trim();
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    if (!body.id) return jsonResponse({ error: "missing id" }, 400);
-    const { setActiveProviderApiKey } = await import("../../providers/api-keys");
-    if (!setActiveProviderApiKey(config, name, body.id)) return jsonResponse({ error: "key not found" }, 404);
-    const { clearModelCache } = await import("../../codex/model-cache");
-    clearModelCache(name);
-    const { clearProviderQuotaCache } = await import("../../providers/quota");
-    clearProviderQuotaCache();
-    const { clearKeyCooldowns, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
-    clearKeyCooldowns(name); // manual key management resets 429 cooldown state
-    // ...and the rotation cursor with it. A cursor that predates the operator's choice would
-    // hand the next proactive pick straight back to whichever key the pool had reached.
-    forgetApiKeyRotationCursor(name);
-    return jsonResponse({ ok: true, name, activeId: body.id });
-  }
-  if (url.pathname === "/api/providers/keys/alias" && req.method === "PUT") {
-    const body = await readManagementJsonBodyOr(req, {}) as { name?: unknown; id?: unknown; alias?: unknown };
-    const name = typeof body.name === "string" ? body.name.trim() : "";
-    const id = typeof body.id === "string" ? body.id.trim() : "";
-    const alias = typeof body.alias === "string" ? body.alias.trim() : "";
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    if (!id) return jsonResponse({ error: "missing id" }, 400);
-    if (typeof body.alias !== "string" || alias.length > 80 || /[\x00-\x1f\x7f]/.test(alias)) {
-      return jsonResponse({ error: "alias must be at most 80 printable characters" }, 400);
-    }
-    const { setProviderApiKeyLabel } = await import("../../providers/api-keys");
-    if (!setProviderApiKeyLabel(config, name, id, alias || undefined)) return jsonResponse({ error: "key not found" }, 404);
-    return jsonResponse({ ok: true, name, id, alias: alias || null });
-  }
-  if (url.pathname === "/api/providers/keys" && req.method === "DELETE") {
-    const name = (url.searchParams.get("name") ?? "").trim();
-    const id = url.searchParams.get("id") ?? "";
-    if (!name || !isValidProviderName(name) || !hasOwnProvider(config.providers, name)) return jsonResponse({ error: "unknown provider" }, 404);
-    if (!id) return jsonResponse({ error: "missing id" }, 400);
-    const { removeProviderApiKey } = await import("../../providers/api-keys");
-    if (!removeProviderApiKey(config, name, id)) return jsonResponse({ error: "key not found" }, 404);
-    const { clearModelCache } = await import("../../codex/model-cache");
-    clearModelCache(name);
-    const { clearProviderQuotaCache } = await import("../../providers/quota");
-    clearProviderQuotaCache();
-    const { clearKeyCooldowns, forgetApiKeyRotationCursor } = await import("../../providers/key-failover");
-    clearKeyCooldowns(name); // manual key management resets 429 cooldown state
-    // ...and the rotation cursor with it. A cursor that predates the operator's choice would
-    // hand the next proactive pick straight back to whichever key the pool had reached.
-    forgetApiKeyRotationCursor(name);
-    return jsonResponse({ ok: true });
-  }
+  const keyRoute = await handleProviderKeyRoutes(ctx);
+  if (keyRoute) return keyRoute;
 
-  // ---------------------------------------------------------------------------
-  // API Keys management
-  // ---------------------------------------------------------------------------
-  if (url.pathname === "/api/keys" && req.method === "GET") {
-    if (removeExpiredApiKeyRotations(config)) {
-      saveConfigPreservingClaudeCode(config);
-      reconcileLiveStateStores();
-    }
-    const keys = config.apiKeys ?? [];
-    const endpoints = buildApiAccessEndpoints(config, {
-      requestUrl: req.url,
-      requestHost: req.headers.get("host"),
-      requestOrigin: req.headers.get("origin"),
-    });
-    const { readApiKeyUsageRollup } = await import("./api-key-usage");
-    const { rollup, attributionSince, historyTruncated, usageIncomplete, usageIncompleteReason } = await readApiKeyUsageRollup(keys.map(k => k.id), config.managementUsageMaxReadBytes);
-    return jsonResponse({
-      // 8 random hex past the fixed `ocx_data_` literal: enough to tell two keys
-      // apart in a list, with 128 bits of the tail still unrevealed. Masking only
-      // 8 characters showed `ocx_data...` for every key ever generated.
-      keys: keys.map(k => ({
-        id: k.id,
-        name: k.name,
-        prefix: k.key.slice(0, 17) + "...",
-        createdAt: k.createdAt,
-        // Scope is metadata, not secret: an operator has to be able to read
-        // what a key may reach without minting a replacement to find out.
-        ...(k.allowedProviders ? { allowedProviders: [...k.allowedProviders] } : {}),
-        ...(k.allowedModels ? { allowedModels: [...k.allowedModels] } : {}),
-        ...(k.pendingRotation ? { pendingRotation: {
-          id: k.pendingRotation.id,
-          createdAt: k.pendingRotation.createdAt,
-          expiresAt: k.pendingRotation.expiresAt,
-        } } : {}),
-        usage: rollup.get(k.id) ?? { requests7d: 0, totalRequests: 0 },
-      })),
-      // Dataset-level and singular: it describes the usage log, not any one key.
-      ...(attributionSince ? { attributionSince } : {}),
-      ...(historyTruncated ? { historyTruncated: true } : {}),
-      ...(usageIncomplete ? { usageIncomplete: true, usageIncompleteReason } : {}),
-      authMatrix: AUTH_MATRIX,
-      ...endpoints,
-    }, 200, req, config);
-  }
-
-  if (url.pathname === "/api/keys/reveal" && req.method === "POST") {
-    if (principal !== "gui-session") {
-      return jsonResponse({ error: "dashboard session required" }, 403, req, config);
-    }
-    // Local page bootstrap is sufficient for the dashboard, not stored-secret disclosure.
-    const authorized = () => ctx.sessionControl?.canRevealDataKeys?.(req, config) === true;
-    const denied = () => jsonResponse({ error: "operator-authorized dashboard session required" }, 403, req, config);
-    if (!authorized()) return denied();
-    const body = await readJsonBody(req);
-    // Body reception can outlive the session or its revocation; do not trust cached admission.
-    if (!authorized()) return denied();
-    if (!body || Object.keys(body).length !== 1 || typeof body.id !== "string" || !body.id) {
-      return jsonResponse({ error: "invalid body" }, 400, req, config);
-    }
-    const entry = config.apiKeys?.find(key => key.id === body.id);
-    if (!entry) return jsonResponse({ error: "key not found" }, 404, req, config);
-    const response = jsonResponse({ key: entry.key }, 200, req, config);
-    response.headers.set("Cache-Control", "no-store");
-    return response;
-  }
-
-  if (url.pathname === "/api/keys/rotate" && req.method === "POST") {
-    const body = await readJsonBody(req);
-    if (!body || Object.keys(body).length !== 1 || typeof body.id !== "string" || !body.id) {
-      return jsonResponse({ error: "invalid body" }, 400, req, config);
-    }
-    const result = startApiKeyRotation(config, body.id);
-    if ("error" in result) {
-      return jsonResponse({ error: result.error === "not-found" ? "key not found" : "rotation already pending" }, result.error === "not-found" ? 404 : 409, req, config);
-    }
-    saveConfigPreservingClaudeCode(config);
-    reconcileLiveStateStores();
-    return jsonResponse(result, 201, req, config);
-  }
-
-  if (url.pathname === "/api/keys/rotate/commit" && req.method === "POST") {
-    const body = await readJsonBody(req);
-    if (!body || Object.keys(body).length !== 2 || typeof body.id !== "string" || !body.id
-      || typeof body.rotationId !== "string" || !body.rotationId) {
-      return jsonResponse({ error: "invalid body" }, 400, req, config);
-    }
-    const result = commitApiKeyRotation(config, body.id, body.rotationId);
-    if ("error" in result) {
-      if (result.error === "expired") saveConfigPreservingClaudeCode(config);
-      return jsonResponse({ error: result.error === "not-found" ? "key rotation not found" : `rotation ${result.error}` }, result.error === "not-found" ? 404 : 409, req, config);
-    }
-    saveConfigPreservingClaudeCode(config);
-    reconcileLiveStateStores();
-    return jsonResponse({ ok: true }, 200, req, config);
-  }
-
-  if (url.pathname === "/api/keys/rotate" && req.method === "DELETE") {
-    const body = await readJsonBody(req);
-    if (!body || Object.keys(body).length !== 2 || typeof body.id !== "string" || !body.id
-      || typeof body.rotationId !== "string" || !body.rotationId) {
-      return jsonResponse({ error: "invalid body" }, 400, req, config);
-    }
-    if (!abortApiKeyRotation(config, body.id, body.rotationId)) {
-      return jsonResponse({ error: "key rotation not found or mismatched" }, 409, req, config);
-    }
-    saveConfigPreservingClaudeCode(config);
-    reconcileLiveStateStores();
-    return jsonResponse({ ok: true }, 200, req, config);
-  }
-
-  if (url.pathname === "/api/keys" && req.method === "POST") {
-    const body = await readJsonBody(req);
-    if (!body) return jsonResponse({ error: "invalid body" }, 400, req, config);
-    const nameField = validateKeyName(body.name, { required: false });
-    if ("error" in nameField) return jsonResponse({ error: nameField.error }, 400, req, config);
-    const name = nameField.value || "default";
-    const entry = issueApiKeyInProcess(config, name); // shared helper uses randomBytes(20)
-    return jsonResponse({ id: entry.id, name: entry.name, key: entry.key, createdAt: entry.createdAt }, 201, req, config);
-  }
-
-  if (url.pathname === "/api/keys" && req.method === "PATCH") {
-    const body = await readJsonBody(req);
-    if (!body) return jsonResponse({ error: "invalid body" }, 400, req, config);
-    if (typeof body.id !== "string" || !body.id) return jsonResponse({ error: "id required" }, 400, req, config);
-    const existing = (config.apiKeys ?? []).find(k => k.id === body.id);
-    if (!existing) return jsonResponse({ error: "key not found" }, 404, req, config);
-    const entry = { ...existing };
-    // Rename and scope are independent edits. A scope-only PATCH must not have
-    // to restate the name, and a rename must not silently widen a scope, so
-    // each field is applied only when the caller actually sent it.
-    const renaming = body.name !== undefined;
-    const scopingProviders = body.allowedProviders !== undefined;
-    const scopingModels = body.allowedModels !== undefined;
-    if (!renaming && !scopingProviders && !scopingModels) {
-      return jsonResponse({ error: "name, allowedProviders or allowedModels required" }, 400, req, config);
-    }
-    if (renaming) {
-      const nameField = validateKeyName(body.name, { required: true });
-      if ("error" in nameField) return jsonResponse({ error: nameField.error }, 400, req, config);
-      entry.name = nameField.value;
-    }
-    for (const [field, sent] of [["allowedProviders", scopingProviders], ["allowedModels", scopingModels]] as const) {
-      if (!sent) continue;
-      const value = body[field];
-      // `null` and `[]` both clear the list back to unrestricted; anything else
-      // must be a list of non-empty strings, because a silently ignored malformed
-      // scope would read as "allowed everything" to whoever set it.
-      if (value === null) { delete entry[field]; continue; }
-      if (!Array.isArray(value) || value.some(item => typeof item !== "string" || !item.trim() || item.length > 256)) {
-        return jsonResponse({ error: `${field} must be a list of non-empty names` }, 400, req, config);
-      }
-      const normalized = [...new Set((value as string[]).map(item => item.trim()))];
-      if (normalized.length === 0) delete entry[field];
-      else entry[field] = normalized;
-    }
-    // Publish the validated replacement only after every field is accepted.
-    config.apiKeys = config.apiKeys!.map(key => key === existing ? entry : key);
-    saveConfigPreservingClaudeCode(config);
-    reconcileLiveStateStores();
-    // Never echo key material from a rename.
-    return jsonResponse({
-      id: entry.id,
-      name: entry.name,
-      createdAt: entry.createdAt,
-      ...(entry.allowedProviders ? { allowedProviders: [...entry.allowedProviders] } : {}),
-      ...(entry.allowedModels ? { allowedModels: [...entry.allowedModels] } : {}),
-    }, 200, req, config);
-  }
-
-  if (url.pathname === "/api/keys" && req.method === "DELETE") {
-    const body = await readJsonBody(req);
-    if (!body) return jsonResponse({ error: "invalid body" }, 400, req, config);
-    if (typeof body.id !== "string" || !body.id) return jsonResponse({ error: "id required" }, 400, req, config);
-    // A stale id must not read as a successful revocation.
-    if (!revokeApiKeyInProcess(config, body.id)) return jsonResponse({ error: "key not found" }, 404, req, config);
-    return jsonResponse({ success: true }, 200, req, config);
-  }
   return null;
 }

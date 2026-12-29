@@ -6,7 +6,9 @@ import { createScanner, LanguageVariant, SyntaxKind } from "typescript/unstable/
 import { fetchWithHeaderTimeout, providerFetch, sendWithConnectionPolicy, storedPoolReplayDispatchNotifier } from "../../src/server/responses/fetch-helpers";
 import { createResponsesSendBudget } from "../../src/server/responses/request-send-budget";
 import { createSidecarSendBudget } from "../../src/server/responses/sidecar-send-budget";
-import { createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
+import { buildOpenAIChatPassthroughRequest, createOpenAIChatAdapter } from "../../src/adapters/openai-chat";
+import { encodeNativeBunUploadBody } from "../../src/lib/proxy-env";
+import type { OcxParsedRequest, OcxProviderConfig } from "../../src/types";
 import { repoRoot as resolveRepoRoot } from "../helpers/repo-root";
 import { createPhysicalSendReporter, createRequestExecutionBudget } from "../../src/lib/request-execution-budget";
 import { errorDestinationLabel, SendBudgetExhaustedError } from "../../src/lib/upstream-retry";
@@ -56,7 +58,6 @@ describe("native Codex HTTP upload representation", () => {
   }
 
   test("sends large Unicode JSON as identical UTF-8 bytes without changing request metadata", async () => {
-    // Fewer than 1 MiB of JS code units, but over 1 MiB on the wire.
     const body = JSON.stringify({ input: "é🦊".repeat(200_000) });
     const signal = new AbortController().signal;
     const headers = { "content-type": "application/json", "x-request-test": "preserved" };
@@ -113,6 +114,45 @@ describe("native Codex HTTP upload representation", () => {
       await sendWithConnectionPolicy(capture.execute, target, { method: "POST", body });
       expect(capture.calls.at(-1)!.init?.body).toBe(body);
     }
+  });
+
+  test("native Bun upload encodes custom openai-chat native and translated builders as UTF-8 bytes", () => {
+    const provider = {
+      adapter: "openai-chat", baseUrl: "https://edge.example.test/v1", authMode: "key", apiKey: "fixture-key",
+    } as OcxProviderConfig;
+    const content = "é🦊".repeat(60_000);
+    const native = buildOpenAIChatPassthroughRequest(provider, {
+      model: "fixture-model", messages: [{ role: "user", content }], stream: false,
+    }, "fixture-model", false);
+    const translated = createOpenAIChatAdapter(provider).buildRequest({
+      modelId: "fixture-model", stream: false,
+      context: { messages: [{ role: "user", content }], tools: [] }, options: {},
+    } as OcxParsedRequest);
+    for (const built of [native, translated]) {
+      const body = built.body as string;
+      expect(typeof body).toBe("string");
+      expect(built.url).toBe("https://edge.example.test/v1/chat/completions");
+      const init = { method: built.method, headers: built.headers, body };
+      const encoded = encodeNativeBunUploadBody(built.url, init);
+      expect(encoded).not.toBe(init);
+      const sent = encoded?.body;
+      expect(sent instanceof Uint8Array).toBe(true);
+      expect(Buffer.from(sent as Uint8Array).equals(Buffer.from(body, "utf8"))).toBe(true);
+      expect(new Headers(encoded?.headers).get("content-type")).toBe("application/json");
+      expect(init.body).toBe(body);
+    }
+  });
+
+  test("native Bun upload keeps canonical small strings and non-string bodies unchanged", () => {
+    const small = "{}";
+    expect(encodeNativeBunUploadBody(endpoint, { method: "POST", body: small })?.body).toBe(small);
+    const bytes = new TextEncoder().encode("bytes");
+    const byteInit: RequestInit = { method: "POST", body: bytes };
+    expect(encodeNativeBunUploadBody("https://edge.example.test/v1/chat/completions", byteInit)).toBe(byteInit);
+    const large = "x".repeat(1024 * 1024);
+    const encodedLarge = encodeNativeBunUploadBody(endpoint, { method: "POST", body: large })?.body;
+    expect(encodedLarge instanceof Uint8Array).toBe(true);
+    expect(Buffer.from(encodedLarge as Uint8Array).equals(Buffer.from(large, "utf8"))).toBe(true);
   });
 
   test("nested dispatch preserves the encoded buffer and propagates failure without retry", async () => {
@@ -214,7 +254,6 @@ describe("Responses fetch-helper import boundary", () => {
     expect(expectRuntimeImportBoundary(readFileSync(helperPath, "utf8"))).toEqual([
       // Import-free receipt shared with adapter-owned dispatch.
       "../../lib/executor-physical-send-receipt",
-      // Import-free sent-header registry read by the request log (#6911).
       "../../lib/outbound-credential-registry",
       // Import-free proof that the executor preserves destination and credentials.
       "../../lib/passive-key-fetch-proof",
@@ -224,22 +263,34 @@ describe("Responses fetch-helper import boundary", () => {
       "../../lib/proxy-env",
       "../../lib/redact",
       "../../lib/tls-context-proof",
+      // Turn replay gate (import-free) and its receipt recorder (gate + upstream-retry only).
+      "../../lib/turn-replay-gate",
+      "../../lib/turn-replay-receipt",
       "../../lib/upstream-http-version",
+      // Replay verdicts stay in the transport leaf: abort/context-overflow-verdict/error-destination/
+      // redact -> redact-folding; none imports server or adapters.
+      "../../lib/upstream-retry",
       // Import-free plugin rewrite slot (src/plugins/upstream-hooks.ts).
       "../../plugins/upstream-hooks",
       "../../providers/request-pacing",
+      "../../usage/attempt-wire",
       // Turn-state handle redemption at the send (src/server/turn-state-handles.ts); node: built-ins only.
       "../turn-state-handles",
-      // Opt-in request-body codec at the final send (#7247); runtime imports are node: built-ins only.
-      // Opt-in incremental Codex WS upload gate; the flag itself lives in src/config.
+      "./attempt-wire-marks",
       "./codex-ws-incremental",
       // Opt-in outbound Codex history slimming at the final send.
       "./history-slim",
+      "./pre-send",
       "./request-compression",
       // Combo admission checked again at the send (src/server/responses/send-admission.ts); node: built-ins only.
       "./send-admission",
       "./ws-upstream",
     ]);
+  });
+
+  test("the pre-send slot reaches only the Bun test entrypoint guard", () => {
+    expect(expectRuntimeImportBoundary(readFileSync(resolve(repoRoot, "src/server/responses/pre-send.ts"), "utf8")))
+      .toEqual(["../../lib/test-home-guard"]);
   });
 
   test("the physical-send receipt is an import-free runtime leaf", () => {

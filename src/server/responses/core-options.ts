@@ -1,8 +1,9 @@
+import type { RequestTaskRecovery } from "./agent-task-recovery";
 import type { ClientFacingModelLabel } from "../../lib/error-destination";
 import type { HostedAdvisorSelection } from "../../claude/inbound-content-options";
 import type { CodexAccountModelRefusal } from "../../combos/failover";
 import type { NativeResponseControl } from "./native-response-control";
-import type { AdapterEvent, OcxUsage, OcxProviderContinuationState, OcxConfig, OcxProviderConfig, OcxVisionSidecarConfig } from "../../types";
+import type { AdapterEvent, OcxUsage, OcxProviderContinuationState, OcxComboSpeedTier, OcxConfig, OcxProviderConfig, OcxVisionSidecarConfig } from "../../types";
 import type { RouteResult } from "../../router";
 import type { SingleUseDispatchPermit } from "../../lib/request-execution-budget";
 import type { CodexAuthPolicyConfig, CodexAuthContext } from "../../codex/auth-context";
@@ -27,7 +28,7 @@ import type { UpstreamHostAdmissionLease } from "../../codex/upstream-host-healt
 import type { AccountLease } from "../../oauth/kiro-account-load";
 import type { PolicyRequestScope } from "./policy-request-scope";
 import type { SpendAdmissionPolicy } from "../../lib/spend-reservation-ledger";
-import type { OcxParsedRequest } from "../../types";
+import type { OcxParsedRequest, OcxRequestOptions } from "../../types";
 import type { PolicyRequestEvidence } from "../../routing/evaluator";
 import type { ConnectionReplayScope } from "../../responses/state/connection-scope";
 
@@ -51,6 +52,8 @@ export interface ConsumedComboFailure {
   providerModerationRefusal?: boolean;
   /** Complete bounded-envelope provider-413 intake verdict captured before display truncation. */
   providerIntakeRefusal?: boolean;
+  /** Complete bounded-envelope OpenRouter request-budget verdict captured before display truncation. */
+  openRouterWeightExceedsBudget?: boolean;
   /** Structured upstream `error.code` when present in the failure body. */
   upstreamCode?: string;
   /**
@@ -63,6 +66,7 @@ export interface ConsumedComboFailure {
   upstreamRootCode?: string;
   /** Sanitized structured `error.message`; compared only against proxy-owned constants, never emitted. */
   upstreamMessage?: string;
+  upstreamCompleteMessage?: string | null;
   /** Complete structured provider type, retained for conservative recovery classification. */
   upstreamType?: string;
   /** Valid numeric/date value used only for cooldown calculation. */
@@ -85,12 +89,6 @@ export interface ConsumedComboFailure {
 
 
 
-
-/**
- * Direct client encoding for a translated Chat or Messages turn (PF-09). `model` is the model
- * string the client asked for, which every client frame carries; `inputTokenFloor` is the
- * Messages prompt estimate `message_start` reports when no usage arrived first (#4857).
- */
 export interface ClientEncoderOption {
   protocol: "chat" | "messages";
   stream: boolean;
@@ -105,14 +103,6 @@ export interface ClientEncoderOption {
   requestLane?: "bridge" | "direct";
 }
 
-/**
- * The Antigravity direct lane (`protocols.rollout.antigravityDirect`). The ingress sends the core
- * a Responses body that carries only the request settings; the conversation is decoded straight
- * from the client body. Request preparation applies `decode` at the parse seam, reads routing
- * evidence from `evidence`, and calls `restoreBridgeConversation` if the final route is not the
- * one the lane was decided for, so every `_rawBody` reader of another adapter sees the full
- * bridge body.
- */
 export interface DirectRequestOption {
   protocol: "chat" | "messages";
   /** The concrete route the ingress decided the lane for. */
@@ -141,6 +131,8 @@ export interface HandleResponsesOptions {
   policyFallbackCandidate?: { provider: string; model: string };
   /** Internal routed-compaction recovery: one logical request, one emergency target. */
   compactionRecoveryAttempted?: boolean;
+  /** Provider admitted by the recovery parent for its single child. */
+  compactionRecoveryTargetProvider?: string;
   compactionRecoveryPermit?: SingleUseDispatchPermit;
   compactionRecoveryKind?: "compaction-v1" | "compaction-v2";
   onCompactionRecoveryRoute?: (route: RouteResult) => void;
@@ -151,7 +143,6 @@ export interface HandleResponsesOptions {
   accountLoad?: { lease: AccountLease | null; cancelled: boolean };
   /** Internal Claude replay identity; consumed only by the final canonical Go transport. */
   claudeGoAffinity?: { sessionLane?: string };
-  /** Validated Claude metadata identity; projected only into final canonical attempt headers. */
   claudeNativeSessionId?: string;
   /** Private Claude bridge pool identity (validated, principal-scoped when derived); completes session-id/thread-id only on Codex account-selection headers. */
   claudeBridgePoolSession?: string;
@@ -177,6 +168,13 @@ export interface HandleResponsesOptions {
    * holder with no principal preserves keyless replay; never populate it from client data.
    */
   replayPrincipal?: Readonly<{ clientPrincipalId: string | undefined }>;
+  /** Internal namespace minted once for a local Responses socket with an explicit handshake thread. */
+  acpResumeConnection?: Readonly<{
+    id: string; thread: string; lifetime: AbortController;
+    owner: { principal: string; loopbackScope?: never } | { principal?: never; loopbackScope: ConnectionReplayScope };
+  }>;
+  /** Local shadow history scope captured before WS or combo headers change. Grants no replay or data-plane authority. */
+  shadowFollowLocalScope?: string;
   /**
    * Internal connection-owned replay scope minted by the /v1/responses WebSocket upgrade for an
    * unidentified loopback caller (src/responses/state/connection-scope.ts). Memory-only, bound to
@@ -197,7 +195,6 @@ export interface HandleResponsesOptions {
   /** A Remote Link WebSocket turn: told the expanded input and the terminal (src/server/link-turn.ts). */
   linkTurn?: import("../link-turn").LinkTurnObserver;
   abortSignal?: AbortSignal;
-  /** One-shot TTFT callback: first non-empty model output observed (WP4). */
   onFirstOutput?: () => void;
   onCodexAuthContextResolved?: (context: CodexAuthContext | undefined) => void;
   /** Internal deterministic seam for account-gated native fallback tests. */
@@ -219,6 +216,7 @@ export interface HandleResponsesOptions {
    * (system/tools hash), not a per-session id — do not use it for Anthropic pool affinity.
    */
   promptCacheKeyIsSharedCohort?: boolean;
+  promotedPromptCacheSessionId?: string;
   /**
    * Wire protocol the ORIGINAL client spoke. The Chat and Anthropic surfaces translate
    * their body into a Responses shape and replay through this function, so without an
@@ -227,12 +225,15 @@ export interface HandleResponsesOptions {
    * it. Omitted means a genuine Responses inbound.
    */
   inboundWire?: InboundWire;
+  clientUserAgent?: string | null;
+  /** The original Messages body forces a tool the client runs; read by the same rule. */
+  messagesForcesClientTool?: boolean;
   /**
-   * Set by a translating ingress (Chat / Anthropic) when the client sent an explicit empty
-   * tool catalog. Those wires may defer tool delivery, so their translated body carries no
-   * readable catalog boundary; an explicit `[]` is still a deny-all declaration and the
-   * undeclared-tool guard enforces it. Absent catalogs and partial catalogs stay deferred.
+   * A Messages `output_config.format` json_schema the shared translator dropped as
+   * unrepresentable. Process-local; the Claude CLI adapter refuses it before spawn while other
+   * destinations retain the translator's existing drop behavior.
    */
+  droppedMessagesJsonSchemaFormat?: OcxRequestOptions["textFormat"];
   clientDeclaredEmptyToolCatalog?: boolean;
   nativeReasoningReplay?: ReadonlyMap<string, string>;
   nativeReasoningMint?: { owner?: NativeReasoningOwner };
@@ -258,19 +259,9 @@ export interface HandleResponsesOptions {
   inboundTransport?: "websocket";
   /** ACP refusal signal captured from the original HTTP request, before any bridge translation. */
   agyAcpUnattendedHttpTurn?: boolean;
-  /**
-   * Set by the HTTP `/v1/responses` ingress only: a streaming combo turn whose target selection
-   * outlasts `COMBO_SELECTION_KEEPALIVE_THRESHOLD_MS` commits a 200 SSE head and sends keepalive
-   * comments (#8326). `clock` is a test seam; production uses the global timers.
-   */
   comboSelectionKeepalive?: {
     clock?: { setTimeout(callback: () => void, ms: number): unknown; clearTimeout(handle: unknown): void };
   };
-  /**
-   * Claude replay may add native-main auth so OpenAI sidecars remain available.
-   * Strip only that internal credential when the final route is a noncanonical
-   * forward/caller-auth destination; final routing can differ from Claude's preflight route.
-   */
   stripClaudeMainAuthForNoncanonicalForward?: boolean;
   /** In-memory credential proven by Claude's native-main turn claim; never persist or log. */
   trustedClaudeMainAuth?: { authorization: string; chatgptAccountId?: string };
@@ -284,10 +275,12 @@ export interface HandleResponsesOptions {
   callerDirectAuth?: CallerDirectAuth | null;
   /** Internal recursion guard; callers outside this module must not set it. */
   comboAttempt?: boolean;
-  /**
-   * Filled by a Combo bridge child with the route it settled on and that route's identity, so the Combo loop
-   * checks paid consent and a pinned continuation's route against the destination the child sends to.
-   */
+  /** Immutable Codex account binding the Combo selected for this bridged child. */
+  comboExpectedCodexAccount?: { namespace: string; accountId: string };
+  /** Explicit speeds the selected Combo target permits for this concrete attempt. */
+  comboSpeedTiers?: readonly OcxComboSpeedTier[];
+  /** This child belongs to a JEV Combo with `jevQuotaPacing`: choose its speed automatically. */
+  jevQuotaPacing?: boolean;
   comboChildRoute?: { route?: RouteResult; identity?: string };
   /** `union` combo with no member whose window fits: the child keeps the loose direct admission. */
   comboContextDegraded?: boolean;
@@ -301,12 +294,6 @@ export interface HandleResponsesOptions {
    * request is in flight applies to the next request. Credentials still resolve from live config.
    */
   comboVisionSidecar?: { settings: OcxVisionSidecarConfig | undefined };
-  /**
-   * Set by the combo loop for each child. A child logs into its own context, which the combo
-   * copies once when the child commits, and the bridge reports usage after that, at the terminal
-   * frame. The transport calls this when it binds that usage on the child's context, so the combo
-   * can carry the binding to the context that writes the row.
-   */
   onBridgeUsageBound?: () => void;
   /** A web-search deadline has been recorded on the child before its failure is emitted. */
   onWebSearchLocalFailure?: () => void;
@@ -360,7 +347,6 @@ export interface HandleResponsesOptions {
    * policy before its bridge rebuilds headers and carries the fact through this flag.
    */
   advisorInternal?: boolean;
-  /** A local Chat helper authenticated through its registered process capability. */
   internalSidecarCall?: boolean;
   /**
    * Set only by the Chat and Messages ingresses when `protocols.rollout.directEncoders` is on and
@@ -378,7 +364,7 @@ export interface HandleResponsesOptions {
   responsesInstructionImage?: boolean;
   /** File-backed Responses image retained before parsing and replay. */
   responsesFileImage?: boolean;
-  /** Set only by the Chat or Messages ingress on an eligible Antigravity route; see {@link DirectRequestOption}. */
+  requestTaskRecovery?: () => RequestTaskRecovery | undefined;
   directRequest?: DirectRequestOption;
 }
 

@@ -1,5 +1,4 @@
-import {
-  existsSync,
+import { existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
@@ -9,6 +8,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { generationAlreadyReconciled } from "./generation-fence";
 import { randomUUID } from "node:crypto";
 import { Database } from "bun:sqlite";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -23,9 +23,11 @@ import {
   uninstallRunsElevated,
   type RootIdentity,
 } from "./config-ownership-removal";
+import { CONFIG_OWNER_FILE, CONFIG_UNINSTALL_MANIFEST, INITIAL_OWNED_PATHS, createOwnership } from "./config-ownership-create.mjs";
+import { unownedConfigRefusal } from "./config-ownership-refusal";
 
-export const CONFIG_OWNER_FILE = ".opencodex-owner.json";
-export const CONFIG_UNINSTALL_MANIFEST = ".opencodex-uninstall.json";
+export { CONFIG_OWNER_FILE, CONFIG_UNINSTALL_MANIFEST };
+
 /**
  * Cross-process lock for every manifest read-modify-write (#8093). It is the OS-held SQLite write
  * lock that `src/config/mutation-lock.ts` uses: `BEGIN IMMEDIATE` on this file, released when the
@@ -74,61 +76,6 @@ type ConfigUninstallManifest = ConfigOwner & {
 
 const METADATA_MAX_BYTES = 64 * 1024;
 const MANIFEST_MAX_PATHS = 1024;
-const INITIAL_OWNED_PATHS = [
-  ".star-prompted",
-  "artifacts",
-  "auth.json",
-  "auth.store.lock",
-  "admin-api-token",
-  "catalog-backup.json",
-  "claude-env.sh",
-  "codex-accounts.json",
-  "codex-runtime-clamp.json",
-  "codex-runtime.json",
-  "codex-shim.autorestore.lock",
-  "codex-shim.json",
-  "config.json",
-  "config-mutation.sqlite",
-  "config-mutation.sqlite-journal",
-  "config-mutation.sqlite-shm",
-  "config-mutation.sqlite-wal",
-  "codex-affinity.sqlite",
-  "codex-affinity.sqlite-journal",
-  "codex-affinity.sqlite-shm",
-  "codex-affinity.sqlite-wal",
-  "local-credentials.json",
-  "local-credential-observers",
-  "local-credential-publication.sqlite",
-  "local-credential-publication.sqlite-journal",
-  "crash.log",
-  "kimi-device-id",
-  "mimo-client-id",
-  "ocx.pid",
-  "opencodex-service-launcher.vbs",
-  "opencodex-service-task.xml",
-  "opencodex-service.cmd",
-  "opencodex-tray-offline.ico",
-  "opencodex-tray-offline-update.ico",
-  "opencodex-tray-online.ico",
-  "opencodex-tray-online-update.ico",
-  "opencodex-tray-warning.ico",
-  "opencodex-tray-warning-update.ico",
-  "opencodex-tray.ps1",
-  "responses-state.json",
-  "runtime-port.json",
-  "service-api-token",
-  "service-state.json",
-  "service.log",
-  "system-env-port",
-  "thought-signature-replay.json",
-  "tray-heartbeat.json",
-  "tray-state.json",
-  "update-job.json",
-  "usage-debug.jsonl",
-  "usage.jsonl",
-  "version.json",
-  "winsw",
-] as const;
 /**
  * Room an uninstall rerun may use past the usual caps, under its tombstone, to record the opencodex
  * files its own cleanup recreates (the config mutation database, for one). Only initially owned
@@ -142,11 +89,6 @@ const ownershipCache = new Map<string, {
   manifest: ConfigUninstallManifest;
 } | null>();
 let lastReconciledGeneration = 0;
-/**
- * Manifest identity (dev:ino:size:mtime) this process last observed under the ownership lock.
- * A cached path returns without locking only while the manifest is still that file, so a
- * tombstone written by another process sends even an already-recorded path to the locked check.
- */
 const lockedManifestIdentity = new Map<string, string>();
 const warnedFullManifest = new Set<string>();
 /**
@@ -156,26 +98,14 @@ const warnedFullManifest = new Set<string>();
  * must not pay the bounded wait again; either file changing re-arms a single wait.
  */
 const expiredCreationWait = new Map<string, string>();
-/**
- * Open while this process runs `ocx uninstall` itself. Its own registrations then skip the
- * tombstone check: the same process runs removeOwnedConfigState afterwards, whose locked snapshot
- * includes whatever they add, so nothing it records is orphaned. Without this, a rerun after an
- * interrupted uninstall would refuse its own teardown steps (the config mutation lock records
- * its database) before it reached the remover that finishes the job. Other processes still refuse.
- */
 let teardownDepth = 0;
 
 type UninstallStep = "snapshot-removed" | "owner-deleted" | "lock-retired";
 let uninstallStepHookForTests: ((step: UninstallStep) => void) | undefined;
-/**
- * Test seam, called inside uninstall's single lock hold: after it removed its snapshot, and after it
- * deleted the owner marker. A hook that throws stops the run there, as a crash would.
- */
 export function setUninstallStepHookForTests(hook: ((step: UninstallStep) => void) | undefined): void {
   uninstallStepHookForTests = hook;
 }
 
-/** Mark this process as the uninstaller until the returned release runs. */
 export function beginConfigOwnershipTeardown(): () => void {
   teardownDepth += 1;
   let released = false;
@@ -197,13 +127,6 @@ function manifestIdentity(configDir: string): string | undefined {
   }
 }
 
-/**
- * Which file each ownership metadata name refers to while a manifest exists, in the same
- * dev:ino:size:mtime terms {@link manifestIdentity} uses, or null when no manifest exists: without
- * one the publication wait ends in a single pass, so there is no spent wait to remember. The
- * manifest is replaced atomically and the owner marker written once, so either file changing
- * produces a new identity and re-arms a single wait.
- */
 function creationWaitIdentity(configDir: string): string | null {
   const describe = (name: string): string | null => {
     try {
@@ -231,7 +154,7 @@ export function listLiveConfigOwnershipRoots(currentConfigDir: string): Readonly
 }
 
 export function reconcileConfigOwnershipRoots(context: GenerationContext): number {
-  if (context.generation <= lastReconciledGeneration) return 0;
+  if (generationAlreadyReconciled(context.generation, lastReconciledGeneration)) return 0;
   let removed = 0;
   for (const [root, ownership] of ownershipCache) {
     if (context.configRoots.has(root)) continue;
@@ -342,46 +265,9 @@ function loadOwnership(configDir: string): { owner: ConfigOwner; manifest: Confi
   }
 }
 
-function createOwnership(configDir: string): { owner: ConfigOwner; manifest: ConfigUninstallManifest } | null {
-  const rootStat = lstatSync(configDir);
-  if (!rootStat.isDirectory() || rootStat.isSymbolicLink() || readdirSync(configDir).length !== 0) return null;
-  const owner: ConfigOwner = {
-    version: 1,
-    ownerId: randomUUID(),
-    root: canonicalRoot(configDir),
-  };
-  const manifest: ConfigUninstallManifest = { ...owner, paths: [...INITIAL_OWNED_PATHS] };
-  // Manifest first, owner marker second; uninstall deletes them in the reverse order (owner marker,
-  // then manifest). Both leave a manifest without an owner marker in between, told apart by the
-  // tombstone: creation's manifest never carries one, so a home still being created is never
-  // mistaken for a stopped uninstall.
-  writeFileSync(join(configDir, CONFIG_UNINSTALL_MANIFEST), `${JSON.stringify(manifest, null, 2)}\n`, {
-    encoding: "utf8",
-    flag: "wx",
-    mode: 0o600,
-  });
-  try {
-    writeFileSync(join(configDir, CONFIG_OWNER_FILE), `${JSON.stringify(owner, null, 2)}\n`, {
-      encoding: "utf8",
-      flag: "wx",
-      mode: 0o600,
-    });
-  } catch (error) {
-    try { unlinkSync(join(configDir, CONFIG_UNINSTALL_MANIFEST)); } catch { /* incomplete metadata fails closed */ }
-    throw error;
-  }
-  return { owner, manifest };
-}
-
 /** Temporary names `writeManifest` uses; one left behind means a write stopped before its rename. */
 const MANIFEST_TEMP_PATTERN = new RegExp(`^${CONFIG_UNINSTALL_MANIFEST.replace(/\./g, "\\.")}\\.\\d+\\.[0-9a-f-]{36}\\.tmp$`);
 
-/**
- * Under the lock no manifest write is in progress, so such a temporary file is abandoned. It is
- * removed only when its content shows `writeManifest` wrote it for this home: a manifest carrying
- * this home's random owner id and root. Any other file with a matching name, a truncated write
- * included, is kept, and uninstall reports it as a residual path.
- */
 function removeAbandonedMetadataTemps(configDir: string, owner: ConfigOwner): void {
   for (const name of readdirSync(configDir)) {
     if (!MANIFEST_TEMP_PATTERN.test(name)) continue;
@@ -496,14 +382,6 @@ function lockFileChanged(path: string, before: string): boolean {
   }
 }
 
-/**
- * `BEGIN IMMEDIATE` with SQLite's own busy wait off, retried only briefly. A registration's section
- * under the lock is a few file operations, so a cooperating holder usually releases within
- * milliseconds. The retry is synchronous: while another process holds the lock (a paused holder, or
- * an uninstall removing files) it blocks the calling thread for at most
- * {@link OWNERSHIP_LOCK_WAIT_MS}, then throws, and the caller reports the registration or uninstall
- * as busy.
- */
 function acquireImmediate(database: Database): void {
   database.exec("PRAGMA busy_timeout = 0");
   const deadline = Date.now() + OWNERSHIP_LOCK_WAIT_MS;
@@ -519,10 +397,6 @@ function acquireImmediate(database: Database): void {
   }
 }
 
-/**
- * Unlink the lock file `before` identifies; a file another installation put at the path is left
- * alone. True once the path no longer names that file.
- */
 function unlinkLockFile(path: string, before: string): boolean {
   try {
     if (lockFileChanged(path, before)) return true;
@@ -559,11 +433,6 @@ export function initializeConfigOwnership(configDir: string): boolean {
   }
   let ownership = ownershipCache.get(cacheKey);
   if (ownership === undefined || ownership === null) {
-    // A previously unowned home can enter creation later; use the same bounded publication wait,
-    // but spend it at most once per unchanged metadata pair. A manifest left without a valid
-    // owner marker — a stopped creation, or a corrupt marker — is not a creation still in
-    // progress, and registrations run on the request path: charging each of them the full wait
-    // stalls every request to that home. Either file changing re-arms a single wait.
     const observed = creationWaitIdentity(configDir);
     if (observed !== null && expiredCreationWait.get(cacheKey) === observed) {
       // A spent wait suppresses only the wait itself, never the reload: the identity it keeps
@@ -574,9 +443,6 @@ export function initializeConfigOwnership(configDir: string): boolean {
     } else {
       ownership = loadOrCreateOwnership(configDir);
       const current = creationWaitIdentity(configDir);
-      // Record only the identity the wait actually ran out on: unchanged across it, so its last
-      // failed read describes the same state. A pair that changed during the wait, including one
-      // that completed just after that read, spends its own wait on the next registration.
       if (ownership === null && current !== null && current === observed) expiredCreationWait.set(cacheKey, current);
       else expiredCreationWait.delete(cacheKey);
     }
@@ -651,17 +517,20 @@ export function recordOwnedConfigPath(configDir: string, candidatePath: string):
   return registerOwnedConfigPath(configDir, candidatePath) === "recorded";
 }
 
-/**
- * Read-only: whether the manifest lists `candidatePath` or one of its ancestors ("listed"), lists
- * neither ("unlisted"), or the home has no ownership metadata ("unowned"). Writes nothing; throws
- * {@link ConfigUninstallInProgressError} under an uninstall tombstone, as a registration would.
- */
 export function configPathOwnership(configDir: string, candidatePath: string): "listed" | "unlisted" | "unowned" {
   const current = loadOwnership(configDir) ?? tombstonedManifestWithoutOwner(configDir);
   if (!current) return "unowned";
   if (current.manifest.uninstallStartedAt !== undefined && teardownDepth === 0) throw new ConfigUninstallInProgressError();
   const parts = manifestRelativePath(configDir, candidatePath)?.split("/") ?? [];
   return parts.some((_, index) => current.manifest.paths.includes(parts.slice(0, index + 1).join("/"))) ? "listed" : "unlisted";
+}
+
+export function listOwnedConfigPaths(configDir: string): string[] {
+  try {
+    return (loadOwnership(configDir)?.manifest.paths ?? []).map(rel => join(configDir, ...rel.split("/")))
+      .filter(path => manifestRelativePath(configDir, path) !== null);
+  }
+  catch { return []; }
 }
 
 function entryExists(path: string): boolean {
@@ -811,6 +680,10 @@ function removeIdleLockFiles(configDir: string): "removed" | "busy" {
   return "removed";
 }
 
+function ownershipMetadataPresence(configDir: string): "missing" | "invalid" {
+  return entryExists(join(configDir, CONFIG_OWNER_FILE)) || entryExists(join(configDir, CONFIG_UNINSTALL_MANIFEST)) ? "invalid" : "missing";
+}
+
 /** The elevated-run check; null when the run is not elevated. */
 function privilegeCheck(configDir: string): { refusal: string | null } | null {
   if (!uninstallRunsElevated()) return null;
@@ -898,17 +771,11 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
     }
     return {
       status: "refused",
-      reason: "config ownership metadata is missing or invalid",
+      reason: unownedConfigRefusal(configDir, ownershipMetadataPresence(configDir)),
       residualPaths: [configDir],
     };
   }
 
-  // One lock hold covers the whole run: validate, tombstone, snapshot, remove the snapshot, delete
-  // the owner marker and then the manifest. While it is held no other process can record a path (a
-  // listed path read without the lock sees the tombstone and refuses, a new path needs the lock),
-  // and a second uninstall is refused as busy, so nothing can be recorded or recreated behind this
-  // run. A run interrupted at any point leaves the tombstoned manifest, which carries the owner id,
-  // the root and the exact snapshot, so a rerun finishes from it.
   let outcome: ConfigRemovalResult;
   try {
     const locked = withOwnershipLock(configDir, (): ConfigRemovalResult => {
@@ -921,8 +788,6 @@ function removeCanonicalOwnedConfigState(configDir: string, identity: RootIdenti
           return { status: "refused", reason: "config ownership manifest contains an unsafe path", residualPaths: [configDir] };
         }
       }
-      // Checked again under the lock and before the tombstone: the manifest, ownership, modes and the
-      // tree may all have changed since the unlocked check.
       const lockedRefusal = privilege ? elevatedRemovalRefusal(configDir) : null;
       if (lockedRefusal) return { status: "refused", reason: lockedRefusal, residualPaths: [configDir] };
       if (!canonicalRootUnchanged(configDir, identity)) return rootChanged;

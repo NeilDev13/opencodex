@@ -46,9 +46,10 @@ const USAGE = `Usage:
   ocx models preset apply <provider> [--all] [--json]
   ocx models new-policy [on|off|admit] [--provider <name>] [--json]
   ocx models new-arrivals [--json]
+  ocx models acknowledge (<provider/model>... | --provider <name>) [--json]
   ocx models discover <provider> [--json]
 ${MODELS_CONTEXT_USAGE}
-  ocx models shadow <status|set> [model|-] [--enabled <on|off>] [--json]
+  ocx models shadow <status|set> [model|-] [--enabled <on|off>] [--follow-conversation <provider=model,...|off>] [--json]
   ocx models auto-review <status|set> [model|-] [--enabled <on|off>] [--json]
 
 Prices are USD per 1M tokens. Omitted cache rates default to 0.
@@ -137,9 +138,19 @@ async function priceRequest(write: boolean, argv: string[], deps: RuntimeApiDeps
     }
     // The API map owns manual overrides; bundled defaults remain derived rather
     // than being persisted as overrides that would mask later catalog updates.
+    const rawRefs = priceRecord(result.modelPriceReferences) ? result.modelPriceReferences : undefined;
+    const refEntry = rawRefs && Object.hasOwn(rawRefs, modelId) ? rawRefs[modelId] : undefined;
+    const userRefMap = refEntry && typeof refEntry === "object" && !Array.isArray(refEntry)
+      && typeof (refEntry as Record<string, unknown>).provider === "string"
+      && typeof (refEntry as Record<string, unknown>).modelId === "string"
+      ? new Map([[provider, new Map([[modelId, {
+        provider: ((refEntry as Record<string, unknown>).provider as string).trim(),
+        modelId: ((refEntry as Record<string, unknown>).modelId as string).trim(),
+      }]])]])
+      : undefined;
     const effectiveCost = cost
       ? { input: cost.input, output: cost.output, cacheRead: cost.cacheRead, cacheWrite: cost.cacheWrite }
-      : resolveMatchedPrice(provider, modelId, undefined, [])?.cost4 ?? null;
+      : resolveMatchedPrice(provider, modelId, undefined, [], undefined, userRefMap)?.cost4 ?? null;
     printData({ provider, modelId, cost, effectiveCost }, wantsJson, [
       effectiveCost === null ? `${selector}: automatic pricing (unknown)`
         : `${selector}: ${JSON.stringify(effectiveCost)} USD per 1M tokens${cost === null ? " (automatic estimate)" : ""}`,
@@ -616,13 +627,32 @@ async function shadow(argv: string[], deps: RuntimeApiDeps): Promise<void> {
   if (action !== "set") throw new CliUsageError(`unknown shadow action ${action}`, USAGE);
   const modelRaw = args[0] && !args[0].startsWith("--") ? args.shift() : undefined;
   const enabled = takeBooleanOption(args, "--enabled");
+  const followRaw = takeOption(args, "--follow-conversation");
   rejectArgs(args, USAGE);
   const body: Record<string, unknown> = {};
   if (modelRaw !== undefined) body.model = modelRaw === "-" ? "" : modelRaw;
   if (enabled !== undefined) body.enabled = enabled;
-  if (Object.keys(body).length === 0) throw new CliUsageError("model and/or --enabled is required", USAGE);
+  if (followRaw !== undefined) body.followConversation = parseFollowConversation(followRaw);
+  if (Object.keys(body).length === 0) throw new CliUsageError("model, --enabled or --follow-conversation is required", USAGE);
   const result = await runtimeRequest("/api/shadow-call-settings", { method: "PUT", body: JSON.stringify(body) }, deps);
   printData(result, wantsJson, ["Shadow-call settings updated."]);
+}
+
+/** `anthropic=anthropic/claude-haiku-5-5,openai=gpt-6-luna`, or `off` to clear the map (#9096). */
+function parseFollowConversation(raw: string): Record<string, string> | null {
+  if (raw.trim().toLowerCase() === "off") return null;
+  // A null prototype keeps a key such as `__proto__` as data, so the server validates it.
+  const targets: Record<string, string> = Object.create(null);
+  for (const pair of raw.split(",")) {
+    const separator = pair.indexOf("=");
+    const providerName = pair.slice(0, separator).trim();
+    const model = pair.slice(separator + 1).trim();
+    if (separator <= 0 || !providerName || !model) {
+      throw new CliUsageError(`--follow-conversation expects provider=model pairs or off, got "${pair}"`, USAGE);
+    }
+    targets[providerName] = model;
+  }
+  return targets;
 }
 
 async function autoReview(argv: string[], deps: RuntimeApiDeps): Promise<number | void> {
@@ -663,6 +693,7 @@ export async function handleModelsRuntimeCommand(sub: string, argv: string[], de
     const { handleModelsOrderCommand, handleModelsDisplayNameCommand } = await import("./models-order");
     return sub === "order" ? handleModelsOrderCommand(argv, deps) : handleModelsDisplayNameCommand(argv, deps);
   }
+  if (sub === "acknowledge") return (await import("./models-acknowledge")).handleModelsAcknowledgeCommand(argv, deps);
   // The dispatch below and MODELS_RUNTIME_SUBCOMMANDS must name the same set;
   // tests/cli/cli-models-runtime-dispatch.test.ts fails if they drift (#3094).
   if (!isModelsRuntimeSubcommand(sub)) return null;

@@ -6,24 +6,34 @@ import { inheritTlsContextProof, markTlsContextTransparentExecutor } from "../li
 import { configuredOutboundFetch } from "../lib/proxy-env";
 import { resolveGithubCopilotTransport } from "./github-copilot-transport";
 import { resolveMistralTransport } from "./mistral-transport";
+import { resolveProviderHeaders } from "./provider-header-resolve";
 
 export const XAI_GROK_CLI_BASE_URL = "https://cli-chat-proxy.grok.com/v1";
 
 /** Exact xAI Responses hosts: global and US public APIs, and the Grok CLI proxy. */
 const XAI_RESPONSES_HOSTS = new Set(["api.x.ai", "us.api.x.ai", "cli-chat-proxy.grok.com"]);
 
-/**
- * True when this provider's Responses traffic terminates at xAI itself.
- *
- * The global API and CLI proxy were probed 2026-08-22; the US regional API documents
- * the same request parameters. Matching is exact-host over
- * https, which keeps lookalikes (`api.x.ai.evil.test`) and nonstandard ports out.
- */
+/** True when this provider's Responses traffic terminates at xAI itself. */
 export function isXaiResponsesDestination(provider: Pick<OcxProviderConfig, "baseUrl">): boolean {
   try {
     const url = new URL(provider.baseUrl);
     return url.protocol === "https:"
       && XAI_RESPONSES_HOSTS.has(url.hostname.toLowerCase())
+      && (url.port === "" || url.port === "443");
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * True only for xAI's Grok CLI OAuth proxy (`https://cli-chat-proxy.grok.com`), whose Responses
+ * stream can repeat or send cumulative `output_text.delta` snapshots.
+ */
+export function isXaiGrokCliResponsesDestination(provider: Pick<OcxProviderConfig, "baseUrl">): boolean {
+  try {
+    const url = new URL(provider.baseUrl);
+    return url.protocol === "https:"
+      && url.hostname.toLowerCase() === "cli-chat-proxy.grok.com"
       && (url.port === "" || url.port === "443");
   } catch {
     return false;
@@ -107,14 +117,7 @@ export function deriveXaiConvId(promptCacheKey: string): string {
   return createHash("sha256").update(promptCacheKey).digest("hex").slice(0, 32);
 }
 
-/**
- * Resolve xAI's runtime transport without mutating persisted config. Conversation/session
- * affinity is stable for this resolved transport; request identity is pinned per resolved
- * transport (= per logical request until key rotation), so same-target replays and transient
- * retries carry the same id while a rotated key gets a fresh one.
- * Agent, deployment, model-override, turn, mode, and user identity headers are intentionally
- * omitted because opencodex has no truthful values for the official fields.
- */
+/** Resolve xAI's runtime transport without mutating persisted config. */
 export function resolveProviderTransport(
   providerName: string,
   provider: OcxProviderTransport,
@@ -124,9 +127,10 @@ export function resolveProviderTransport(
   if (providerName === "github-copilot") {
     return resolveGithubCopilotTransport(provider, apiBaseUrl);
   }
-  if (providerName !== "xai") return resolveMistralTransport(provider);
+  if (providerName !== "xai" && providerName !== "grok-legacy-oauth") return resolveMistralTransport(provider);
 
   const cacheKey = promptCacheKey?.trim();
+  const providerHeaders = resolveProviderHeaders(provider.headers);
   const affinity = cacheKey ? deriveXaiConvId(cacheKey) : undefined;
   const stableDefaults: Record<string, string> = {
     [XAI_GROK_COMPATIBILITY.headers.userAgent]: XAI_GROK_COMPATIBILITY.userAgent,
@@ -142,6 +146,12 @@ export function resolveProviderTransport(
     ...withoutUserOverridden(stableDefaults, provider.headers),
     ...(provider.headers ?? {}),
   };
+  // The returned provider keeps configured references so the adapter resolves them once. The
+  // fetch wrapper below adds headers straight to the outbound init, so it gets resolved values.
+  const sentStableHeaders = {
+    ...withoutUserOverridden(stableDefaults, provider.headers),
+    ...providerHeaders,
+  };
   // Keep API-key provider metadata compatible with key-pool rotation; session/UA defaults
   // remain transport-scoped and are applied by the wrapper immediately below.
   const headers = provider.authMode === "oauth"
@@ -153,18 +163,15 @@ export function resolveProviderTransport(
         ...(provider.headers ?? {}),
       };
   const configuredRequestId = findHeaderCaseInsensitive(
-    provider.headers,
+    providerHeaders,
     XAI_GROK_COMPATIBILITY.headers.requestId,
   );
-  // Pin the request id per resolved transport (= per logical request until key rotation):
-  // same-target 429 replays must carry the SAME x-grok-req-id as the original dispatch, and
-  // transient retries reuse one id so the upstream can dedupe them. A rotated key resolves a
-  // fresh transport, which gets its own id.
+  // Pin the request id per resolved transport (= per logical request until key rotation): same-target 429
+  // replays must carry the SAME x-grok-req-id as the original dispatch, and transient retries reuse one
+  // id so the upstream can dedupe them.
   const requestId = configuredRequestId ?? randomUUID();
-  // Without a configured executor the default routes through `configuredOutboundFetch` rather
-  // than the bare global fetch, so a per-provider SOCKS5 route reaches the SOCKS transport.
-  // Bare Bun fetch ignores a socks5 value, which would have sent the request unproxied while
-  // the configuration named a proxy.
+  // Without a configured executor the default routes through `configuredOutboundFetch` rather than the
+  // bare global fetch, so a per-provider SOCKS5 route reaches the SOCKS transport.
   const baseFetch = provider.fetch
     ?? markEgressTransparentExecutor(((input, init) => configuredOutboundFetch(input, init)) as typeof globalThis.fetch);
   if (!provider.fetch) {
@@ -172,7 +179,7 @@ export function resolveProviderTransport(
     markTlsContextTransparentExecutor(baseFetch);
   }
   const attemptFetch = ((input, init) =>
-    baseFetch(input, withGeneratedRequestId(init, requestId, stableHeaders))) as typeof globalThis.fetch;
+    baseFetch(input, withGeneratedRequestId(init, requestId, sentStableHeaders))) as typeof globalThis.fetch;
   // This wrapper only adds a header and forwards the init, so it carries a request-scoped proxy
   // option through to whatever it wraps — but only if what it wraps carries it too. A
   // configured executor owns its own routing and is not assumed to.

@@ -27,11 +27,38 @@ and rejection safeguards. Keyless callers share a principal namespace and thread
 route changes still compare physical identity and rejection memos remain bound to the durable
 physical identity. Google's durable signature bindings retain their own identity and validation rules.
 
+When a route rejects an individual reasoning item, replay filtering copies that item before removing
+its ciphertext and ID. The stored response and later expansions keep the original fields. The
+request continues sharing unchanged items with the resident entry.
+
 `src/server/responses/request-prepare.ts` snapshots the resolved policy into trusted parsed state. `src/server/responses/core-replay.ts` applies it to the selected concrete route, including each fresh Combo candidate. Retention is eligible only on the canonical ChatGPT Responses forward destination, with an unchanged provider, adapter and durable endpoint. A known model change requires `modelSwitch`; a known credential change requires `accountSwitch`; simultaneous changes require both. It does not widen the serving identity used for reasoning caches or strict plaintext Combo eligibility. Unknown or expired serving provenance retains the existing destination-only behavior rather than inventing a compatibility match.
 
 Account retention is experimental forwarding permission, not evidence that the backend accepts or reuses another caller's reasoning. `src/server/responses/account-change-state.ts` continues removing account-bound continuation references and foreign reasoning item ids; uploaded-file refusal stays independent. Opaque-blob rejection recovery and its rejection memo override retention. When retention actually kept ciphertext across a change, `src/server/responses/passthrough-dispatch.ts` also inspects the zero-output stream prelude, so a refusal ChatGPT sends inside a 200 stream (a Codex WebSocket `error` frame or `response.failed`) takes the same single sanitized rebuild as an HTTP 4xx refusal. Previously stripped ciphertext is never restored in a later recovery leg. Claude-native per-blob replay tags remain authoritative: retention never permits a blob whose durable endpoint or generation-bearing credential fails its tag check.
 
 Only reasoning `encrypted_content` is covered. On ordinary Responses turns, the separate native compaction flag replaces opaque compaction items with a note on any known serving identity change, including a model-only change. With matching or unresolved provenance, and no other request-wide cleanup (a remembered opaque-blob rejection, its recovery retry, an account-change cleanup that removes continuation state, or a compaction or hard-lock fallback outside the credential domain), the destination capability governs whether opaque compaction items are forwarded. Direct native `/v1/responses/compact` follows its own compaction rules. API-key providers, arbitrary forward aliases and translated destinations receive no new reasoning retention permission. The configuration and management surface is described above.
+
+## Empty reasoning runs on translated Messages
+
+`src/claude/outbound.ts` turns each opaque Responses reasoning item without a summary into one empty
+`thinking` block whose signature returns the item on the next request. Those blocks are valid and are
+delivered and replayed unchanged. `src/claude/empty-reasoning-guard.ts` limits one uninterrupted run
+to 256 blocks, counting `redacted_thinking` blocks too. Visible text or reasoning text with a
+non-whitespace character, a function call and any finished item other than a reasoning or message item
+start a new run. Items that produce no block are not counted.
+
+The block after the limit is dropped, unless it is only closed because the turn is already ending, which
+keeps that turn's own terminal frame. The turn then ends with one `api_error` that carries
+`empty_reasoning_loop_detected` and `retryable: false`. A collected non-streaming request gets HTTP 502
+with `x-should-retry: false`. The translator cancels its source without waiting. The passthrough relays
+keep their existing drain of at most 15 seconds or 32 MiB before they abort the provider request, so the
+final row can be delayed by that time. `src/server/client-delivery.ts` writes that row as a failed 502
+with the same code, because the core only sees a cancelled body. The guard does not apply to native
+Messages passthrough, the Responses and Chat endpoints, or a provider answer that arrives as one JSON
+body, which is already finished when it is translated. The direct Messages encoder has no such limit:
+`directEncodersApply` in `src/server/inference/client-encoder-delivery.ts` never selects it for a
+Responses upstream, where these opaque items come from. The guard never edits replayed history.
+`tests/claude-integration/claude-empty-reasoning-loop.test.ts` covers both sides of the limit, and
+`tests/claude-integration/claude-native-reasoning-flood.test.ts` covers replay of longer histories.
 
 ## Combo tool-loop continuation
 
@@ -47,7 +74,8 @@ When the pinned target is unavailable or fails, normal selection and failover ru
 `src/server/responses/core-opaque-recovery.ts` selects bounded zero-output stream preflight from
 opaque state in the actual outbound body, even without a process-local serving record after restart.
 The flat SSE error projector preserves a caller-validated 400 rejection identity, including its
-dedicated code or exact verification wording. A successful native replay remains untouched.
+dedicated code or exact verification wording (and single bounded relay-suffixed verification
+rejections; see [Responses failover](responses-failover.md)). A successful native replay remains untouched.
 Only the existing explicit rejection identities can
 trigger the existing one-shot sanitized rebuild; generic 502s do not. An identified reasoning-only
 502 follows that contract too. The encrypted-function-output-specific message still requires actual

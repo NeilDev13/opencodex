@@ -1,3 +1,6 @@
+import { replayRefusalVerdict } from "./upstream-retry";
+import { recognizedUpstreamError } from "./recognized-upstream-error";
+export { recognizedUpstreamError } from "./recognized-upstream-error";
 import { formatRetryAfterAdvice, parseRetryAfterFromMessage } from "./retry-delay";
 import { isMetaMusePlanFailure, META_MUSE_PLAN_REFUSAL_MESSAGE } from "../providers/meta-muse-plan-refusal";
 
@@ -98,11 +101,6 @@ export function verifiedPlanRefusalMessage(response: Response, bodyText: string)
   } catch { return undefined; }
 }
 
-/**
- * Whether a code names the plan refusal in any spelling combo failover folds into it (case,
- * surrounding space, hyphens). The trust gate has to match the same set, or an unmarked
- * `MODEL_NOT_IN_PLAN` would pass the gate and still be read as the hop code downstream.
- */
 export function namesModelNotInPlanCode(code: string | null | undefined): boolean {
   return typeof code === "string" && code.trim().toLowerCase().replaceAll("-", "_") === MODEL_NOT_IN_PLAN_CODE;
 }
@@ -110,7 +108,10 @@ export function namesModelNotInPlanCode(code: string | null | undefined): boolea
 type CompletionError = { type?: string; code?: string; message?: string };
 
 /** Meaningful error evidence on either carrier overrides an SSE completion. */
-export function responsesCompletionError(payload: unknown): CompletionError | undefined {
+export function responsesCompletionError(
+  payload: unknown,
+  terminalType: "response.completed" | "response.incomplete" = "response.completed",
+): CompletionError | undefined {
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) return undefined;
   const event = payload as {
     type?: unknown;
@@ -118,21 +119,24 @@ export function responsesCompletionError(payload: unknown): CompletionError | un
     last_error?: unknown;
     response?: { error?: unknown; last_error?: unknown };
   };
-  if (event.type !== "response.completed") return undefined;
+  if (event.type !== terminalType) return undefined;
+  const { refusalCode } = replayRefusalVerdict(event);
+  if (refusalCode !== undefined) return { code: refusalCode };
   const nonblank = (value: unknown): string | undefined =>
     typeof value === "string" && value.trim() ? value : undefined;
+  let firstError: CompletionError | undefined;
   for (const candidate of [event.error, event.last_error, event.response?.error, event.response?.last_error]) {
     if (typeof candidate === "string") {
-      if (nonblank(candidate)) return { message: candidate };
+      if (nonblank(candidate)) firstError ??= { message: candidate };
     } else if (candidate && typeof candidate === "object" && !Array.isArray(candidate)) {
       const record = candidate as Record<string, unknown>;
       const type = nonblank(record.type);
       const code = nonblank(record.code);
       const message = nonblank(record.message);
-      if (type || code || message) return { type, code, message };
+      if (type || code || message) firstError ??= { type, code, message };
     }
   }
-  return undefined;
+  return firstError;
 }
 
 /** First nonblank string across the canonical upstream error paths, in priority order. */
@@ -160,7 +164,6 @@ export function upstreamErrorMessageFromPayload(payload: unknown): string | unde
   return messages.find((message): message is string => typeof message === "string" && message.trim().length > 0);
 }
 
-/** OpenAI / Codex hard block for high-risk cybersecurity activity (HTTP 400 or mid-stream). */
 export const CYBER_POLICY_ERROR_CODE = "cyber_policy";
 export const CYBER_POLICY_FALLBACK_MESSAGE = "Request blocked by the upstream cybersecurity policy.";
 
@@ -174,15 +177,8 @@ export function cyberPolicyErrorType(type: string | null | undefined): string {
   return trimmed || CYBER_POLICY_ERROR_CODE;
 }
 
-/**
- * Detect OpenAI cyber-policy refusals from message text when structured `code` was stripped.
- * Matches Codex fallback copy and Cursor/API agent wording (session evidence 2026-07-24).
- * Does not treat a bare `cyber_policy` token as conclusive — model ids / routing errors can
- * include that substring without being a policy refusal.
- */
 export function isCyberPolicyMessage(text: string): boolean {
   const lower = text.toLowerCase();
-  // Serialized error-code signatures only (not bare model-id collisions).
   if (/"code"\s*:\s*"cyber_policy"/.test(lower)) return true;
   if (/\bcode\s*[:=]\s*["']?cyber_policy\b/.test(lower)) return true;
   if (lower.includes("high-risk cybersecurity")) return true;
@@ -193,23 +189,7 @@ export function isCyberPolicyMessage(text: string): boolean {
   return false;
 }
 
-/**
- * Refusal codes Codex ends a turn on.
- *
- * Its Responses parser classifies a `response.failed` terminal by `error.code`
- * alone (codex-rs/codex-api/src/sse/responses.rs:423-462). These four become a
- * fatal `ApiError` the client reports instead of reconnecting. A code outside
- * this set is never read as a refusal: `server_is_overloaded` and `slow_down`
- * take the overload arm, `rate_limit_exceeded` takes the rate-limit arm, and
- * everything else falls through to `ApiError::Retryable` and is reconnected up
- * to `stream_max_retries`.
- *
- * Deliberately scoped to content refusals. `insufficient_quota` and
- * `context_length_exceeded` are terminal for Codex too, but they are separate
- * failure families this proxy already classifies through its own quota and
- * context paths, and pulling them in here would change their retry behavior
- * with no evidence asking for it.
- */
+/** Refusal codes Codex ends a turn on. */
 const TERMINAL_REFUSAL_CODES = new Set<string>([
   CYBER_POLICY_ERROR_CODE,
   "misalignment_policy_violation",
@@ -232,26 +212,8 @@ export function terminalRefusalFallbackMessage(code: string): string {
     : TERMINAL_REFUSAL_FALLBACK_MESSAGE;
 }
 
-/**
- * Name the refusal code behind upstream safety copy when the structured code
- * was not carried on the wire.
- *
- * Same discipline as {@link isCyberPolicyMessage}: whole distinctive phrases
- * only. A loose match here is the mirror-image defect — it would end a turn
- * that a genuine transient failure would have retried successfully — so a
- * message that merely mentions safety or blocking does not qualify. Callers
- * must consult this only when the upstream carried no structured code at all,
- * so that a transport failure quoting a refusal in its diagnostic text cannot
- * be promoted past the verdict the upstream actually gave.
- *
- * Copy provenance: "limited access to this content for safety reasons" is the
- * prefix Codex itself matches (tui/src/chatwidget/turn_runtime.rs:8-15) and
- * pairs with `invalid_prompt` in its parser fixture (sse/responses.rs:1358-1366),
- * which also pairs "flagged for possible biological risk" with `bio_policy`.
- * "blocked by our safety systems" is the copy reported in #5176; pairing it
- * with `invalid_prompt` is an inference from the two verified pairings above,
- * not something the upstream source states.
- */
+// Name the refusal code behind upstream safety copy when the structured code was not carried on the
+// wire.
 export function safetyRefusalCodeFromMessage(text: string): string | undefined {
   const lower = String(text ?? "").toLowerCase();
   if (lower.includes("flagged for possible biological risk")) return "bio_policy";
@@ -296,11 +258,6 @@ function hasModelAccessCue(text: string): boolean {
   );
 }
 
-/**
- * xAI plan and credit 403 wording. Checked only by the refusal matcher below: adding these to
- * the global subscription classifier would also change status and error-code inference for
- * every message-only error that happens to mention credits.
- */
 function hasEntitlementCue(text: string): boolean {
   return (
     isSubscriptionGateMessage(text)
@@ -319,11 +276,6 @@ function normalizePolicyRefusalSentence(text: string): string {
     .trim();
 }
 
-/**
- * True only when the extracted error sentence is exactly a known model-refusal
- * phrase. JSON / "Provider error 403:" wrappers are unwrapped first. Extra
- * plan, credit, entitlement, or model-access wording keeps the error path.
- */
 export function isUpstreamPolicyRefusalMessage(text: string): boolean {
   const extracted = extractPolicyRefusalText(text);
   const originalLower = text.toLowerCase();
@@ -443,14 +395,7 @@ export function isLocationUnsupportedMessage(text: string): boolean {
   return LOCATION_UNSUPPORTED_PATTERNS.some(needle => lower.includes(needle));
 }
 
-/**
- * Client cancelled / closed the turn. Matches ONLY abort phrases this codebase
- * produces — "client closed request during web-search" (src/web-search/loop.ts),
- * "Client cancelled request" (src/server/responses.ts) — plus the explicit
- * "request cancel(l)ed by client" forms. Deliberately narrow: bare "client closed"
- * would also swallow legitimate upstream failures like "upstream HTTP client
- * closed idle connection" and turn a real 502 into a 499.
- */
+/** Client cancelled / closed the turn. */
 export function isClientClosedMessage(text: string): boolean {
   const lower = text.toLowerCase();
   return (
@@ -658,10 +603,6 @@ export function classifyError(status: number, type: string, message: string): Oc
   return { message, type, code: type || null };
 }
 
-/**
- * True when a provider failure should participate in rate-limit / quota health blocking.
- * Reuses {@link classifyError} so generic 429 wording and quota phrases stay aligned.
- */
 export function isRateLimitOrQuotaFailureMessage(message: string): boolean {
   const normalized = String(message ?? "").trim();
   if (!normalized) return false;
@@ -744,7 +685,6 @@ export function inferHttpStatusFromAdapterMessage(message: string): number {
   return 502;
 }
 
-/** Map an adapter terminal error message to HTTP status + classified Codex error payload. */
 export function adapterFailureFromMessage(message: string): { httpStatus: number; error: OcxErrorPayload } {
   const httpStatus = inferHttpStatusFromAdapterMessage(message);
   let finalMessage = message;
@@ -773,37 +713,6 @@ export function adapterFailureFromMessage(message: string): { httpStatus: number
   return { httpStatus, error };
 }
 
-/** A declared client refusal: retrying the identical request cannot change the verdict. */
-const CLIENT_ERROR_STATUS: Record<string, 400 | 401 | 403 | 404> = {
-  invalid_request_error: 400,
-  authentication_error: 401,
-  permission_error: 403,
-  not_found_error: 404,
-};
-
-/** Narrow structured classes carried through a synthesized bare-error terminal. */
-export function recognizedUpstreamError(error: { type?: unknown; code?: unknown }):
-  { type: string; code: string; httpStatus: 400 | 401 | 403 | 404 | 429 | 503 } | undefined {
-  const code = typeof error.code === "string" ? error.code : undefined;
-  const clientClass = code ?? (typeof error.type === "string" ? error.type : undefined);
-  if (clientClass !== undefined && Object.hasOwn(CLIENT_ERROR_STATUS, clientClass)) {
-    return { type: clientClass, code: clientClass, httpStatus: CLIENT_ERROR_STATUS[clientClass] };
-  }
-  // An explicit unknown code must not gain a recognized class from its type or copy.
-  if (code !== undefined && !["rate_limit_exceeded", "rate_limit_error", "server_is_overloaded", "overloaded_error"].includes(code)) return undefined;
-  if (code === "rate_limit_exceeded" || code === "rate_limit_error"
-    || (code === undefined && error.type === "rate_limit_error")) {
-    return { type: "rate_limit_error", code: code ?? "rate_limit_exceeded", httpStatus: 429 };
-  }
-  if (code === "server_is_overloaded" || code === "overloaded_error"
-    || (code === undefined && error.type === "overloaded_error")) {
-    return { type: error.type === "overloaded_error" ? "overloaded_error" : "server_error",
-      code: code ?? "server_is_overloaded", httpStatus: 503 };
-  }
-  return undefined;
-}
-
-/** Map a terminal Responses error object to the HTTP status we record in /api/logs. */
 export function httpStatusFromTerminalError(error: {
   type?: string;
   code?: string | null;
@@ -812,6 +721,8 @@ export function httpStatusFromTerminalError(error: {
   if (!error) return 502;
   if (error.code === SPEND_LEDGER_STORAGE_UNAVAILABLE_CODE) return 503;
   if (error.code === "client_closed_request" || error.code === "client_cancelled") return 499;
+  // These fixed replay refusals retain their client HTTP policy across terminal-event decoding.
+  if (error.code === "upstream_response_refused" || error.code === "upstream_reset_replay_refused") return 429;
   if (isCyberPolicyCode(error.code) || (error.message ? isCyberPolicyMessage(error.message) : false)) {
     return 400;
   }
@@ -823,6 +734,11 @@ export function httpStatusFromTerminalError(error: {
     return recognized.httpStatus;
   }
   if (error.type === "rate_limit_error" || error.code === "rate_limit_exceeded") return 429;
+  if (
+    error.code === "usage_limit_reached"
+    || error.code === "usage_limit_exceeded"
+    || (error.code == null && (error.type === "usage_limit_reached" || error.type === "usage_limit_exceeded"))
+  ) return 429;
   if (error.type === "authentication_error" || error.code === "invalid_api_key") return 401;
   if (
     error.type === "permission_error" ||
@@ -838,19 +754,6 @@ export function httpStatusFromTerminalError(error: {
   if (error.type === "proxy_error") return 500;
   if (error.code === "upstream_stall_timeout") return 504;
   // A structured server class must not be downgraded to a CLIENT error by message wording.
-  // classifyError assigns `server_error` + `upstream_server_error` to every 5xx it sees, so
-  // the class is authoritative about blame: the upstream failed, the caller did not send a
-  // bad request. What it is NOT authoritative about is which server status fits — a stall is
-  // genuinely 504 and an overload genuinely 503, and flattening those to 502 discards
-  // information both the log surface and the retry policy read. So message inference still
-  // chooses the specific status, and only a client-error verdict is overridden.
-  //
-  // The override is deliberately narrowed to 400 alone. 429, 499, 401 and 403 are all
-  // actionable signals the caller routes on — retry-after, client cancellation, re-auth,
-  // entitlement — and overriding them would trade one kind of misreport for another. 400 is
-  // the single verdict that both blames the caller and stops the retry, which is the failure
-  // being fixed: an upstream 500 whose text happens to contain "malformed" or "invalid
-  // request" used to return 400, so Claude Code stopped retrying a retryable failure.
   const structuredServerClass = error.type === "server_error" || error.code === "upstream_server_error";
   if (message) {
     const inferred = inferHttpStatusFromAdapterMessage(message);

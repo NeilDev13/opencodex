@@ -9,6 +9,15 @@ const PROVIDER_KEY = "zq7Vb2LmN4pX9tR1sK8wD3fH6jY0cA5e";
 const NUMERIC_KEY = "73915028461739205817";
 
 describe("response metadata headers are allowlisted by name and rebuilt by contract", () => {
+  test("native limit and websocket metadata accepts only bounded contract values", () => {
+    expect(normalizeSafeResponseHeader("x-codex-active-limit", "codex_bengalfox")).toBe("codex_bengalfox");
+    expect(normalizeSafeResponseHeader("x-codex-active-limit", PROVIDER_KEY)).toBeUndefined();
+    expect(normalizeSafeResponseHeader("x-codex-rate-limit-reached-type", "workspace_owner_credits_depleted")).toBe("workspace_owner_credits_depleted");
+    expect(normalizeSafeResponseHeader("x-codex-rate-limit-reached-type", "Not valid!")).toBeUndefined();
+    expect(normalizeSafeResponseHeader("x-codex-websocket-max-message-bytes", "008388608")).toBe("8388608");
+    expect(normalizeSafeResponseHeader("x-codex-websocket-max-message-bytes", "1.5")).toBeUndefined();
+    expect(isSafeResponseHeader("x-models-etag")).toBe(false);
+  });
   test("unlisted names never pass, whatever their prefix", () => {
     const out = safeResponseHeaders(new Headers({
       "x-ratelimit-secret": PROVIDER_KEY, "x-ratelimit-fixture-1": "1", "x-codex-private-token": PROVIDER_KEY,
@@ -98,7 +107,6 @@ describe("response metadata headers are allowlisted by name and rebuilt by contr
   });
 
   test("a model header is kept only as a model id the proxy already knows", () => {
-    // A catalog model, and a requested model the send names, pass as the proxy's own copy.
     expect(normalizeSafeResponseHeader("openai-model", "gpt-5.6-sol")).toBe("gpt-5.6-sol");
     expect(normalizeSafeResponseHeader("openai-model", "custom-model-1", { knownModels: ["custom-model-1"] })).toBe("custom-model-1");
     // A prefixless key fits the identifier grammar but names no known model, so it is dropped.
@@ -174,7 +182,6 @@ describe("response metadata headers are allowlisted by name and rebuilt by contr
       },
       credits: { has_credits: true, unlimited: false },
     });
-    // The balance reaches clients only as the proxy-formatted header.
     expect(owner.snapshot().get("x-codex-credits-balance")).toBe("12.5");
     expect(owner.snapshot().get("x-codex-bengalfox-secondary-used-percent")).toBe("100");
     for (const output of [text, JSON.stringify([...owner.snapshot()])]) {

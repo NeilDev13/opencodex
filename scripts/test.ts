@@ -1,8 +1,9 @@
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync } from "node:fs";
-import { homedir, tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { availableParallelism, homedir, tmpdir, totalmem } from "node:os";
 import { basename, join } from "node:path";
 import { SUPERVISOR_MARKER_ENVS } from "../src/lib/supervisor-markers";
+import { DURATIONS_TABLE, parseTable, WINDOWS_DURATIONS_TABLE } from "./ci/test-durations";
 import { gitRepositoryEnvNames, withoutGitRepositoryEnv } from "./git-repository-env";
 import { getTestRunnerBun } from "./lib/test-runner-bun";
 import {
@@ -148,7 +149,18 @@ function hasCliFlag(requested: string[], name: string): boolean {
   return wrapperArgs.some(arg => arg === name || arg.startsWith(`${name}=`));
 }
 
-const DEFAULT_TEST_PARALLELISM = 4;
+/**
+ * Locally use half the logical CPUs, bounded to 12 and to one worker per 4 GiB of memory above the historical four-worker floor.
+ * CI keeps the historical four-worker default.
+ */
+export function defaultTestParallelism(logicalCpus: number = availableParallelism(), memoryBytes: number = totalmem(), ci: boolean = process.env.CI === "true"): number {
+  if (ci) return 4;
+  return Math.max(1, Math.min(12, Math.max(4, Math.floor(logicalCpus / 2)), Math.max(4, Math.floor(memoryBytes / (4 * 1024 ** 3)))));
+}
+const DEFAULT_TEST_PARALLELISM = defaultTestParallelism();
+// Bun's own per-test default is 5 s. Every CI lane passes 60 s, so a local run under load
+// reports the same verdicts as CI instead of failing slow-but-correct tests early.
+const DEFAULT_TEST_TIMEOUT_MS = 60_000;
 
 // Bun 1.4.0 builds `bun test` options from its test, runtime, transpiler, and base tables.
 // Only required values consume the next argument. Optional values such as `--parallel=2`
@@ -374,8 +386,9 @@ function isFullSuiteRun(requested: string[]): boolean {
  * the module graph once per file on a single core, so past ~900 files the run stops looking slow
  * and starts looking hung — measured here at 1 h 29 m with zero output, ~57 % CPU and 8.5 MB RSS,
  * against a few minutes for the identical suite with four workers. Leaving Bun to select all ten
- * workers made deadline-sensitive tests fail under load, so the repository default is deterministic.
- * A caller-supplied `--parallel` or `--parallel=N` is left alone.
+ * workers made deadline-sensitive tests fail under load, so the default is bounded by
+ * `defaultTestParallelism`, and the per-test timeout matches CI. A caller-supplied
+ * `--parallel`, `--parallel=N` or `--timeout` is left alone.
  */
 export function resolveBunTestArgs(
   requested: string[],
@@ -394,13 +407,37 @@ export function resolveBunTestArgs(
   if (!hasCliFlag(effectiveRequested, "--parallel")) {
     args.push(`--parallel=${DEFAULT_TEST_PARALLELISM}`);
   }
+  if (process.env.CI !== "true" && !hasCliFlag(effectiveRequested, "--timeout")) {
+    args.push(`--timeout=${DEFAULT_TEST_TIMEOUT_MS}`);
+  }
   args.push(...effectiveRequested);
   if (isFullSuiteRun(effectiveRequested)) args.push("./tests/");
   return args;
 }
 
-// Paths relative to tests/. An entry moves with its file (scripts/test-layout/move.ts rewrites
-// it); the lane label, the ignore glob, and the timeout table all key on the basename.
+/**
+ * Write the committed CI durations for this platform as a Bun `--timings` file in `directory`.
+ * With it, `--parallel` starts the slowest files first and `--shard` balances by time. Files
+ * `testFiles` without a row weigh the table's median, as in `scripts/ci/run-bun-test-batches.sh`,
+ * instead of starting last. Read and write failures abort the run.
+ */
+export function writeDefaultTestTimings(
+  directory: string,
+  platform: string = process.platform,
+  testFiles: Iterable<string> = new Bun.Glob("tests/**/*.test.{ts,tsx}").scanSync({ cwd: join(import.meta.dir, "..") }),
+): string {
+    const recorded = parseTable(readFileSync(platform === "win32" ? WINDOWS_DURATIONS_TABLE : DURATIONS_TABLE, "utf8"));
+    const sorted = [...recorded.values()].sort((left, right) => left - right);
+    const median = sorted.length > 0 ? sorted[Math.floor((sorted.length - 1) / 2)]! : 1000;
+    const files = Object.fromEntries(recorded);
+    for (const file of testFiles) files[file.replaceAll("\\", "/")] ??= median;
+    const file = join(directory, "bun-test-timings.json");
+    writeFileSync(file, JSON.stringify({ version: 1, files }));
+    return file;
+}
+
+// Paths relative to tests/. Update an entry when its file moves; the lane label, the ignore glob,
+// and the timeout table all key on the basename.
 export const SERIAL_FULL_SUITE_FILES = [
   "codex-integration/codex-shim.test.ts",
   "providers/cursor/cursor-native-exec-shell.test.ts",
@@ -434,6 +471,9 @@ export const SERIAL_FULL_SUITE_FILES = [
   // changing. Quarantining it here is what keeps it a test of the relay instead of a test of
   // its neighbours.
   "server/server-live.test.ts",
+  // Its delayed-response cases measure a 2.5 s delivery against a deadline. One failed once in a Linux
+  // batch with four workers and passed in every run alone, so neighbours must not share its time.
+  "server/replay-refusal-parity.test.ts",
   // These exercise the default-home service authority, shared by parallel Bun workers.
   // A fresh process/home prevents another file's authority from becoming this fixture's input.
   "service/service-ownership-state.test.ts",
@@ -450,6 +490,12 @@ export const SERIAL_FULL_SUITE_FILES = [
   "clients/client-link-stop.test.ts",
   "clients/client-link-stop-recovery.test.ts",
   "clients/client-link-stop-sibling.test.ts",
+  // Real processes that wait 25 to 60 s for locks of an older version. Together they outlast one batch.
+  "oauth/credential-protocol-kill.test.ts",
+  "oauth/credential-protocol-kill-older.test.ts",
+  "oauth/credential-protocol-kill-relogin.test.ts",
+  "oauth/credential-protocol-kill-native.test.ts",
+  "oauth/credential-protocol-kill-rollback.test.ts",
   // Each compiles native/ocx-child (without, then with the link-ws-test-gate feature) and runs one Cargo
   // test set; a cold build can take a minute, so each runs alone rather than inside a 12-file batch.
   "clients/link-ocx-child-ws-gate.test.ts",
@@ -824,13 +870,21 @@ if (import.meta.main) {
       onAcquiredAfterWait: elapsedMs => console.warn(`[test] acquired the user lock after ${Math.round(elapsedMs / 1000)}s.`),
     });
     const startedAt = Date.now();
+    let timingsDirectory: string | null = null;
     try {
+      // A caller's own --timings wins; otherwise the committed CI durations order the run.
+      let laneRequests = requestedTests;
+      if (process.env.CI !== "true" && !hasCliFlag(requestedTests, "--timings")) {
+        timingsDirectory = mkdtempSync(join(tmpdir(), "opencodex-test-timings-"));
+        const timings = writeDefaultTestTimings(timingsDirectory);
+        laneRequests = [`--timings=${timings}`, ...requestedTests];
+      }
       const inheritedLock = process.platform === "win32" && lockPath && lock.owner
         ? { lockPath, ownerToken: lock.owner.token }
         : undefined;
       let exitCode = 0;
       let captured = "";
-      for (const lane of resolveBunTestPlan(requestedTests, changedRun?.comparisonCommit)) {
+      for (const lane of resolveBunTestPlan(laneRequests, changedRun?.comparisonCommit)) {
         const result = await runTestLane(lane, runId, inheritedLock, Boolean(changedRun), undefined, testRunner);
         captured += result.output;
         if (result.exitCode !== 0 && exitCode === 0) exitCode = result.exitCode;
@@ -852,7 +906,11 @@ if (import.meta.main) {
       }
       process.exitCode = exitCode;
     } finally {
-      lock.release();
+      try {
+        lock.release();
+      } finally {
+        if (timingsDirectory) rmSync(timingsDirectory, { recursive: true, force: true });
+      }
     }
   }
 }

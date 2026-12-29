@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useT, type TKey } from "../../i18n/shared";
 import { Notice } from "../../ui";
 import IntegrationPlanDetails, { type LabeledIntegrationPlan } from "./IntegrationPlanDetails";
@@ -30,6 +30,7 @@ function planHasRollback(plan: IntegrationMutationPlan): boolean {
 
 export default function ConsequenceDialog({
   copy,
+  children,
   plan = null,
   plans,
   hasUnboundAction = false,
@@ -39,32 +40,35 @@ export default function ConsequenceDialog({
   previewRecovery = null,
   onPreviewRecovery,
   missingStorePath,
+  fallbackFocus,
   onConfirm,
   onClose,
 }: {
   copy: ConsequenceCopy;
+  children?: ReactNode;
   plan?: IntegrationMutationPlan | null;
   plans?: readonly LabeledIntegrationPlan[];
   hasUnboundAction?: boolean;
   planStale?: boolean;
   planLoading?: boolean;
   planFailure?: string | null;
-  /**
-   * A preview that could not be made for a reason the user can clear by reading
-   * the page's data again (no retained model roster). The dialog then shows the
-   * reason and one explicit button instead of a failure the user can only stare at.
-   */
   previewRecovery?: PreviewRecovery | null;
   onPreviewRecovery?: () => Promise<void> | void;
   /** Passed through to the plan details; see IntegrationPlanDetails. */
   missingStorePath?: string;
+  /** Used on close when the original trigger button was removed while the dialog was open. */
+  fallbackFocus?: () => HTMLElement | null;
   onConfirm: (plan?: IntegrationMutationPlan) => Promise<void> | void;
   onClose: () => void;
 }) {
   const t = useT();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
+  const fallbackFocusRef = useRef(fallbackFocus);
   const closeRef = useRef<HTMLButtonElement>(null);
+  useLayoutEffect(() => {
+    fallbackFocusRef.current = fallbackFocus;
+  }, [fallbackFocus]);
   const [pending, setPending] = useState(false);
   const [failure, setFailure] = useState<string | null>(null);
   const [recovering, setRecovering] = useState(false);
@@ -97,7 +101,12 @@ export default function ConsequenceDialog({
     closeRef.current?.focus();
     return () => {
       if (dialog?.open) dialog.close();
-      if (triggerRef.current?.isConnected) triggerRef.current.focus?.();
+      if (triggerRef.current?.isConnected) {
+        triggerRef.current.focus?.();
+      } else {
+        const fallback = fallbackFocusRef.current?.();
+        if (fallback?.isConnected) fallback.focus?.();
+      }
     };
   }, []);
 
@@ -171,6 +180,7 @@ export default function ConsequenceDialog({
           </button>
         </div>
         <div className="integration-consequence-body">{slots}</div>
+        {children}
         <div role="status" aria-live="polite" aria-atomic="true">
           {planLoading && <p>{t("integrations.preview.loading")}</p>}
           {pending && <p>{t("integrations.mutation.pending")}</p>}

@@ -109,7 +109,6 @@ describe("container deployment contract", () => {
     expect(manifestStage).toContain("bun /tmp/generate-compatibility-version.ts /build-context");
     expect(manifestStage).toContain("bun /tmp/verify-compatibility.ts /build-context");
     expect(manifestStage).toContain("exit 1");
-    // Git is installed for the inventory read and confined to the build-only stage.
     expect(manifestStage).toContain("apt-get install -qq --no-install-recommends git");
     expect(dockerfile.split(" AS build")[1]).not.toContain("apt-get install");
     expect(runtime).not.toContain("apt-get install");
@@ -131,7 +130,8 @@ describe("container deployment contract", () => {
 
 const snapshotDirs: string[] = [];
 const manifestPath = "src/generated/compatibility-version.json";
-const snapshotPaths = ["package.json", "bun.lock", "scripts/model-metadata.source.json", "src/main.ts"];
+const snapshotPaths = ["package.json", "bun.lock", "scripts/model-metadata.source.json",
+  "data/providers/registry.v1.json", "data/providers/registry.schema.json", "data/providers/capability-map.json", "src/main.ts"];
 // Independent SHA-256 test vector for the bytes "abc", not computed by the verifier.
 const abcDigest = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
 
@@ -190,7 +190,6 @@ describe("container catalog home selection", () => {
     expect(JSON.parse(serialized.body!)).toEqual(catalog);
     expect(serialized.bytes).toBe(Buffer.byteLength(JSON.stringify(catalog), "utf8"));
     expect(serialized.etag).toMatch(/^"[0-9a-f]{64}"$/);
-    // This proves a disk reread, not Docker volume initialization or container recreation.
     expect(fixture.read()).toEqual(serialized);
   }, 60000);
 

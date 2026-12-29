@@ -2,16 +2,16 @@ import { observeSignedInCodexIdentity } from "./signed-in-identity";
 import { observeMainCodexCollisionIdentity } from "./collision-identity";
 import { existsSync, readFileSync } from "node:fs";
 import {
-  deleteConfigTopLevelKey,
   getConfigPath,
   saveConfigPreservingClaudeCode,
   withConfigMutationLockSync,
 } from "../config";
-import { captureConfigTopLevelRollback } from "../config/rebase-provenance";
+import { captureConfigTopLevelRollback, deleteConfigObjectChildKey } from "../config/rebase-provenance";
 import { removeCodexAccountCredential } from "./account-store";
 import { clearAccountNeedsReauth } from "./account-runtime-state";
 import { readMainAuth } from "./auth-collision";
-import { MAIN_CODEX_ACCOUNT_ID, setMainAccountPlan } from "./main-account";
+import { MAIN_CODEX_ACCOUNT_ID } from "./account-id";
+import { setMainAccountPlan } from "./main-account-plan";
 import { clearAccountQuota, discardMismatchedMainQuota } from "./quota";
 import { forgetManualPreference } from "./routing/active-account";
 import { deleteAllHealthForAccount } from "./routing/health-store";
@@ -19,9 +19,11 @@ import { forgetCodexFailureWindow } from "./routing/failure-window";
 import { clearThreadAccountMapForAccount } from "./routing/thread-affinity";
 
 import { clearCodexPoolRefreshFailure } from "./pool-refresh-backoff";
+import { forgetObservedCodexModelDenialsForAccount } from "./observed-model-denials";
 import { invalidateCodexWebSocketsForAccount } from "./websocket-registry";
 import { clearMainAccountCredentialPresence, clearMainAccountInfoCache, observeMainQuotaCredential, observeMainQuotaIdentity, type MainQuotaWriter } from "./main-account-cache";
-import { extractAccountId, extractAccountIdClaims } from "../oauth/chatgpt";
+import { resolveNativeWorkspace } from "./native-workspace";
+import { extractAccountIdClaims } from "../oauth/chatgpt";
 import { forgetCodexAccountPause } from "./account-pause";
 import { forgetCodexAccountCreditUse } from "./account-credit-use";
 import { setCodexAccountUseRemainingQuota } from "./account-use-remaining";
@@ -51,12 +53,9 @@ export function purgeCodexAccountRuntimeState(accountId: string): void {
   clearAccountNeedsReauth(accountId);
   clearAccountQuota(accountId);
   clearThreadAccountMapForAccount(accountId);
-  // Deliberately not via `./routing`: the account-delete path only needs the health rows
-  // and their sibling routing state gone, and importing the router barrel here closed a
-  // cycle through routing/health-store and routing/active-account. The leaf imports below
-  // carry every per-account forget that barrel helper used to perform — including the
-  // failure window, whose degrade and pin-warning state must not leak into a replacement
-  // account or a new physical login behind __main__.
+  // Deliberately not via `./routing`: the account-delete path only needs the health rows and their
+  // sibling routing state gone, and importing the router barrel here closed a cycle through
+  // routing/health-store and routing/active-account.
   deleteAllHealthForAccount(accountId);
   forgetManualPreference(accountId);
   forgetCodexFailureWindow(accountId);
@@ -68,12 +67,12 @@ export function purgeCodexAccountRuntimeState(accountId: string): void {
 }
 
 function purgeMainCodexAccountRuntimeState(): void {
+  forgetObservedCodexModelDenialsForAccount(MAIN_CODEX_ACCOUNT_ID);
   purgeCodexAccountRuntimeState(MAIN_CODEX_ACCOUNT_ID);
   setMainAccountPlan(null);
   invalidateCodexWebSocketsForAccount(MAIN_CODEX_ACCOUNT_ID);
 }
 
-/** One owned complete identity observation; retire the prior account before publishing the new generation. */
 export function observeMainCodexAccountIdentity(accountId: string): boolean {
   if (!accountId) return false;
   const previousAccountId = observedMainChatgptAccountId;
@@ -106,13 +105,17 @@ export function observeCodexOwnedMainAccountCredential(accessToken: string): Mai
 export function reconcileMainCodexAccountRuntimeState(): boolean {
   const read = readMainAuth();
   if (read.status === "missing" || read.status === "api-key-only") observeMainCodexCollisionIdentity();
-  const currentAccountId = read.status === "ok"
-    ? extractAccountId(read.tokens.id_token, read.tokens.access_token) ?? (read.tokens.account_id || null)
-    : null;
+  const workspace = read.status === "ok" ? resolveNativeWorkspace(read.tokens) : undefined;
+  // An inconsistent token set names no confirmed account: never adopt its ID-first fallback as a switch.
+  const currentAccountId = workspace?.consistent ? workspace.accountId ?? null : null;
   if (read.status === "ok") observeSignedInCodexIdentity(read.tokens);
   // A missing/malformed auth.json is an unknown identity, not a confirmed account switch. Keep the
   // prior observation and its safety state until a real account id can be read again.
-  if (currentAccountId === null) return false;
+  if (currentAccountId === null) {
+    // Keeps the duplicate block but drops the per-user binding the current file no longer proves.
+    if (read.status === "ok") observeMainCodexCollisionIdentity(read.tokens);
+    return false;
+  }
   const changed = observeMainCodexAccountIdentity(currentAccountId);
   if (read.status === "ok") observeMainCodexCollisionIdentity(read.tokens);
   return changed;
@@ -134,16 +137,8 @@ export function initializeMainAccountPolicyBinding(authPath: string): boolean {
   if (typeof tokens.access_token !== "string" || !tokens.access_token
     || typeof tokens.account_id !== "string" || !tokens.account_id) return false;
   if (tokens.id_token != null && typeof tokens.id_token !== "string") return false;
-  const accountId = tokens.account_id;
-  // An owned file may contain an opaque bearer, but every decoded identity must agree —
-  // including the two account-id encodings within a single token.
-  const idTokenClaims = extractAccountIdClaims(tokens.id_token);
-  const accessTokenClaims = extractAccountIdClaims(tokens.access_token);
-  if (idTokenClaims.conflict || accessTokenClaims.conflict) return false;
-  const idTokenAccountId = idTokenClaims.accountId;
-  const accessTokenAccountId = accessTokenClaims.accountId;
-  if ((idTokenAccountId !== undefined && idTokenAccountId !== accountId)
-    || (accessTokenAccountId !== undefined && accessTokenAccountId !== accountId)) return false;
+  const { accountId, consistent } = resolveNativeWorkspace(tokens);
+  if (!consistent || !accountId || accountId !== tokens.account_id) return false;
   const previousAccountId = observedMainChatgptAccountId;
   observedMainChatgptAccountId = accountId;
   if (previousAccountId !== undefined && previousAccountId !== accountId) purgeMainCodexAccountRuntimeState();
@@ -195,17 +190,7 @@ function assertPersistedConfigUnchanged(configPath: string, previousBytes: Buffe
   }
 }
 
-/**
- * Delete a stored account while retaining its selector binding.
- *
- * When the runtime config is backed by an existing config.json, commit the config deletion before
- * credentials or runtime state are destroyed. Transient callers intentionally skip durable config
- * persistence because they have no durable account row to protect. The whole sequence shares the
- * config mutation coordinator so a cooperating writer cannot re-add a persisted account between
- * the durable config commit and credential cleanup.
- *
- * Returns true when a picker-visible row disappeared and the catalog must converge.
- */
+/** Delete a stored account while retaining its selector binding. */
 export function deleteCodexAccount(runtimeConfig: OcxConfig, accountId: string): boolean {
   let cleanupFailed = false;
   const pickerVisibilityChanged = withConfigMutationLockSync(() => {
@@ -228,12 +213,9 @@ export function deleteCodexAccount(runtimeConfig: OcxConfig, accountId: string):
     forgetCodexAccountPriority(runtimeConfig, accountId);
     forgetCodexAccountAutoSwitchThreshold(runtimeConfig, accountId);
     setCodexAccountUseRemainingQuota(runtimeConfig, accountId, false);
-    if (runtimeConfig.codexQuotaAutoRefresh?.[accountId]) {
-      const retained = { ...runtimeConfig.codexQuotaAutoRefresh };
-      delete retained[accountId];
-      if (Object.keys(retained).length > 0) runtimeConfig.codexQuotaAutoRefresh = retained;
-      else deleteConfigTopLevelKey(runtimeConfig, "codexQuotaAutoRefresh");
-    }
+    // A worker can add a hold on disk after this snapshot, for either this account or a sibling.
+    deleteConfigObjectChildKey(runtimeConfig, "codexQuotaAutoRefresh", accountId);
+    deleteConfigObjectChildKey(runtimeConfig, "codexQuotaActivationHolds", accountId);
     clearCodexAccountPin(runtimeConfig, accountId);
     if (runtimeConfig.activeCodexAccountId === accountId) runtimeConfig.activeCodexAccountId = undefined;
 

@@ -27,7 +27,7 @@ import { decodeWindowsTextBytes } from "../lib/windows-text";
 import { parseScQcBinaryPathName, scBinaryPathNamesExecutable } from "../service-manager-probe";
 import { parseListenPidsFromNetstat, type ListenPidScan } from "../server/port-reclaim";
 import { dropWindowsTcpRowsForLocalPort } from "../server/windows-tcp-drop";
-import { TASK, windowsLauncherVbsPath, windowsServiceScriptPath } from "./state";
+import { TASK, windowsLauncherPaths, windowsServiceScriptPath } from "./state";
 import { ancestorWrapperPids } from "./windows-guarded-manager";
 import type { WindowsCheckedStopDeps, WindowsTaskEndResult, WindowsWinswScmState, WindowsWinswStopResult } from "./windows-checked-stop";
 import {
@@ -41,21 +41,33 @@ import { windowsProcessNative, type WindowsProcessNativeApi, type WindowsTermina
 import type { WindowsListenerIdentity, WindowsPortSample, WindowsStopConfirmDeps } from "./windows-stop-confirm";
 import { windowsSchedulerCsvIncludesTask } from "./windows-scheduler";
 import { windowsTaskInstanceStopScript, verifyWindowsTaskEngineProof, verifyWindowsTaskStopProof } from "./windows-task-instance-stop";
+import { classifyWindowsTaskXmlOwnership } from "./windows-taskxml";
+import { windowsWscript } from "./windows-wscript";
 
-// Only a missing task after connecting to the local root folder establishes absence.
+// Only a missing task from GetTask after connecting to the local root folder establishes absence.
+// When a task exists, emit its Unicode XML as base64 UTF-8 so ownership is verified losslessly.
 const TASK_REGISTRATION_SCRIPT = String.raw`
 $ErrorActionPreference = 'Stop'
+$ProgressPreference = 'SilentlyContinue'
+$PSModuleAutoLoadingPreference = 'None'
 try {
   $service = [Activator]::CreateInstance([type]::GetTypeFromProgID('Schedule.Service', $true))
   $service.Connect()
   $folder = $service.GetFolder('\')
-} catch { 'unknown'; return }
+} catch { [Console]::WriteLine('unknown'); return }
 try {
   $task = $folder.GetTask('${TASK}')
-  if ($null -ne $task) { 'present' } else { 'unknown' }
 } catch {
-  if ($_.Exception.GetBaseException().HResult -eq -2147024894) { 'absent' } else { 'unknown' }
-}`;
+  if ($_.Exception.GetBaseException().HResult -eq -2147024894) { [Console]::WriteLine('absent') } else { [Console]::WriteLine('unknown') }
+  return
+}
+try {
+  if ($null -eq $task) { [Console]::WriteLine('unknown'); return }
+  $xml = [string]$task.Xml
+  if ([string]::IsNullOrWhiteSpace($xml)) { [Console]::WriteLine('unknown'); return }
+  $utf8 = [Text.UTF8Encoding]::new($false, $true)
+  [Console]::WriteLine('present ' + [Convert]::ToBase64String($utf8.GetBytes($xml)))
+} catch { [Console]::WriteLine('unknown') }`;
 
 export interface WindowsStopCommandResult {
   status: number | null;
@@ -74,7 +86,6 @@ export interface WindowsStopCommandControl {
   onMutation?: () => void;
 }
 
-/** One spawned helper; tests inject it, production runs execFile with a hard timeout. */
 export type WindowsStopCommandRunner = (
   program: "schtasks" | "sc" | "powershell",
   args: string[],
@@ -179,13 +190,13 @@ export const liveWindowsStopCommandRunner: WindowsStopCommandRunner = (program, 
  * resources, and the PowerShell fallback cannot start inside Part A's 1 s manager-state cap on a
  * cold machine (#8863), so the words observed from shipped resources are read here: zh-CN, zh-TW,
  * ja-JP and ko-KR from their System32 locale directories, ko-KR running/ready also from two machines,
- * zh-TW running/ready/disabled also from one.
+ * zh-TW running/ready/disabled also from one. #9728 reports the same timeout on es-ES.
  * Any other word stays unknown here and falls back to the numeric TASK_STATE read through the
  * Schedule.Service COM object, which is locale-independent and imports no module.
  */
 // A queued instance can launch after Part A. Only ready and disabled prove inactivity.
-const TASK_CSV_ACTIVE = new Set(["running", "queued", "正在运行", "已排队", "執行中", "已排入佇列", "실행 중", "대기", "実行中", "キューに登録済み"]);
-const TASK_CSV_NOT_RUNNING = new Set(["ready", "disabled", "就绪", "已禁用", "就緒", "已停用", "준비", "사용 안 함", "準備完了", "無効"]);
+const TASK_CSV_ACTIVE = new Set(["running", "queued", "en ejecución", "en ejecucion", "en cola", "正在运行", "已排队", "執行中", "已排入佇列", "실행 중", "대기", "実行中", "キューに登録済み"]);
+const TASK_CSV_NOT_RUNNING = new Set(["ready", "disabled", "listo", "deshabilitado", "就绪", "已禁用", "就緒", "已停用", "준비", "사용 안 함", "準備完了", "無効"]);
 
 export function parseTaskCsvState(csv: string): "running" | "not-running" | "unknown" {
   for (const line of csv.split(/\r?\n/)) {
@@ -231,7 +242,7 @@ export function winswStatusFromScState(state: WindowsWinswScmState): WinswStatus
 }
 
 export function windowsStopCanonicalPaths(): string[] {
-  return [windowsLauncherVbsPath(), windowsServiceScriptPath()];
+  return [...windowsLauncherPaths(), windowsServiceScriptPath()];
 }
 
 /**
@@ -256,7 +267,7 @@ export function wholeTimeoutMs(timeoutMs: number): number | null {
 /** The evidence snapshot with a floored timeout; 0 ms reads nothing (null, unreadable). */
 export function windowsStopSnapshot(timeoutMs: number): Promise<WindowsStopProcessEntry[] | null> {
   const whole = wholeTimeoutMs(timeoutMs);
-  return whole === null ? Promise.resolve(null) : windowsProcessSnapshot({ timeoutMs: whole });
+  return whole === null ? Promise.resolve(null) : windowsProcessSnapshot({ timeoutMs: whole, reportFailure: true });
 }
 
 /**
@@ -331,24 +342,55 @@ export function windowsCheckedStopLiveDeps(options: WindowsCheckedStopLiveOption
     async probeScheduler(timeoutMs) {
       const deadline = performance.now() + timeoutMs;
       const unknown = { status: "unknown", detail: "the Task Scheduler query did not answer" } as const;
-      const direct = await run("schtasks", ["/query", "/tn", `\\${TASK}`, "/fo", "CSV", "/nh", "/hresult"], timeoutMs);
-      if (direct.timedOut || performance.now() >= deadline) return unknown;
+      const control = options.remainingMs || options.signal
+        ? { remainingMs: options.remainingMs, signal: options.signal }
+        : undefined;
+      const budget = () => options.signal?.aborted
+        ? null
+        : wholeTimeoutMs(Math.min(deadline - performance.now(), options.remainingMs?.() ?? Infinity));
+      const initial = budget();
+      if (initial === null) return unknown;
+      const direct = await run("schtasks", ["/query", "/tn", `\\${TASK}`, "/fo", "CSV", "/nh", "/hresult"], initial, undefined, control);
+      if (direct.timedOut || performance.now() >= deadline || options.signal?.aborted) return unknown;
+      const classify = (xml: string, allowLossyPaths: boolean) => {
+        const ownership = classifyWindowsTaskXmlOwnership(xml, windowsLauncherPaths(), windowsWscript(), { allowLossyPaths });
+        if (ownership === "ours") return { status: "present" } as const;
+        if (ownership === "foreign") return { status: "absent" } as const;
+        return ownership === "lossy-other" ? null : unknown;
+      };
       if (direct.status === 0 && (direct.windowsExitCode ?? 0) === 0
-        && direct.stdout.trimStart().toLowerCase().startsWith(`"\\${TASK}",`)) return { status: "present" };
-      if (direct.windowsExitCode !== undefined) {
+        && direct.stdout.trimStart().toLowerCase().startsWith(`"\\${TASK}",`)) {
+        const xmlTimeout = budget();
+        if (xmlTimeout === null) return unknown;
+        const xmlResult = await run("schtasks", ["/query", "/tn", `\\${TASK}`, "/xml"], xmlTimeout, undefined, control);
+        if (xmlResult.timedOut || xmlResult.status !== 0 || performance.now() >= deadline || options.signal?.aborted) return unknown;
+        const classified = classify(xmlResult.stdout, true);
+        if (classified !== null) return classified;
+        // Lossy console code page (#3064) mangled a non-matching path: fall through to bounded COM XML read.
+      } else if (direct.windowsExitCode !== undefined) {
         const missing = 0x80070002; // HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND)
         const statusAgrees = direct.status === 2 || (direct.status !== null && (direct.status >>> 0) === missing);
         return direct.windowsExitCode === missing && statusAgrees ? { status: "absent" } : unknown;
       }
-      const remaining = wholeTimeoutMs(deadline - performance.now());
+      const remaining = budget();
       if (remaining === null) return unknown;
-      const probe = await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", TASK_REGISTRATION_SCRIPT], remaining);
-      if (probe.timedOut || probe.status !== 0 || performance.now() >= deadline) return unknown;
+      const probe = await run("powershell", ["-NoProfile", "-NonInteractive", "-Command", TASK_REGISTRATION_SCRIPT], remaining, undefined, control);
+      if (probe.timedOut || probe.status !== 0 || performance.now() >= deadline || options.signal?.aborted) return unknown;
       const status = probe.stdout.trim();
-      return status === "present" || status === "absent" ? { status } : unknown;
+      if (status === "absent") return { status: "absent" };
+      if (status.startsWith("present ")) {
+        const encoded = status.slice("present ".length);
+        const bytes = Buffer.from(encoded, "base64");
+        if (!encoded || bytes.toString("base64") !== encoded) return unknown;
+        try {
+          return classify(new TextDecoder("utf-8", { fatal: true }).decode(bytes), false) ?? unknown;
+        } catch {
+          return unknown;
+        }
+      }
+      return unknown;
     },
     async probeWinsw(timeoutMs) {
-      // One cap covers both reads: the ownership query gets only what the state query left.
       const started = Date.now();
       const state = await scQuery(timeoutMs);
       const status = winswStatusFromScState(state);
@@ -373,7 +415,7 @@ export function windowsCheckedStopLiveDeps(options: WindowsCheckedStopLiveOption
       if (!gate() || !(timeoutMs >= 1) || options.signal?.aborted) return finish("failed", false);
       const deadline = performance.now() + Math.floor(timeoutMs);
       const withinDeadline = () => performance.now() < deadline && gate();
-      const launcher = windowsLauncherVbsPath();
+      const launcher = windowsLauncherPaths();
       const identity = options.taskEngineIdentity ?? (run === liveWindowsStopCommandRunner ? windowsProcessNative()?.sameUserIdentity : undefined);
       const script = Buffer.from(windowsTaskInstanceStopScript(identity !== undefined), "utf16le").toString("base64");
       let approved = false, dispatched = false, observedMutation = false;
@@ -402,9 +444,10 @@ export function windowsCheckedStopLiveDeps(options: WindowsCheckedStopLiveOption
       if (refusal) throw refusal.cause;
       const lines = ended.stdout.trim().split(/\r?\n/);
       const attempted = observedMutation || lines.includes("stop-attempted");
-      if (ended.timedOut || ended.status !== 0) return finish("failed", attempted || dispatched);
+      if (ended.timedOut) return finish("timed-out", attempted || dispatched);
+      if (ended.status !== 0) return finish("failed", attempted || dispatched);
       const verdict = lines.at(-1);
-      if (verdict === "unverified-registration" || verdict === "denied") return finish(verdict, attempted);
+      if (verdict === "unverified-registration" || verdict === "denied" || verdict === "timed-out") return finish(verdict, attempted);
       if (approved && (verdict === "ended" || verdict === "not-running") && (!identity || verdict === expectedVerdict)) {
         return finish(verdict, attempted || verdict === "ended");
       }
@@ -441,19 +484,11 @@ export function windowsCheckedStopLiveDeps(options: WindowsCheckedStopLiveOption
   };
 }
 
-/** One listener scan, bounded by the caller's timeout; a scan that misses it is unreadable. */
 export type WindowsStopPortScan = (port: number, timeoutMs: number) => ListenPidScan | Promise<ListenPidScan>;
 
 const WINDOWS_STOP_SCAN_MAX_BUFFER = 4 * 1024 * 1024;
 
-/**
- * The production listener scan: netstat -ano through execFile with the caller's timeout.
- *
- * `netstat -ano` is asked directly rather than through `cmd /c chcp 437`: the locale-safe
- * wildcard-foreign rule in parseListenEntriesFromNetstat already recognizes a listen row, and
- * running the program itself means the timeout terminates the only helper spawned. The table
- * is read from the trusted System32 path — SystemRoot is caller-controlled.
- */
+/** The production listener scan: netstat -ano through execFile with the caller's timeout. */
 export function scanWindowsStopListenPids(port: number, timeoutMs: number): Promise<ListenPidScan> {
   const whole = wholeTimeoutMs(timeoutMs);
   if (whole === null) return Promise.resolve({ ok: false, error: "no positive timeout to sample with" });
@@ -482,15 +517,9 @@ export function scanWindowsStopListenPids(port: number, timeoutMs: number): Prom
   });
 }
 
-/**
- * One port sample, capped by `timeoutMs`. A listener whose owner has exited is cleared like
- * reclaimListenPort does.
- *
- * A scan that does not answer within the budget is "unknown": Part B's closing sample is
- * bounded (030 "Time budget"), and a synchronous scan both ignored that cap and could stall
- * the stop for the helper's own 5 s. The timeout is floored and a value below 1 ms samples
- * nothing, because execFile reads 0 as unlimited — the same rule as the command runner.
- */
+// A scan that does not answer within the budget is "unknown": Part B's closing sample is bounded
+// (030 "Time budget"), and a synchronous scan both ignored that cap and could stall the stop for the
+// helper's own 5 s.
 export async function sampleWindowsStopPort(
   port: number,
   timeoutMs: number,
@@ -511,8 +540,6 @@ export async function sampleWindowsStopPort(
   const alive = io.alive ?? isProcessAlive;
   const live = pids.filter(pid => alive(pid));
   if (live.length === 0) {
-    // Clear only the ghost rows the exited PID(s) left: a program that took the port after
-    // the scan owns its rows, and resetting them would break a connection this stop does not own.
     try {
       (io.drop ?? ((target: number, owners: readonly number[]) => dropWindowsTcpRowsForLocalPort(target, undefined, owners)))(port, pids);
     } catch { /* the next sample decides */ }

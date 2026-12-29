@@ -8,7 +8,7 @@
 Use these declarations to choose a task, then check its flags and authority before execution.
 Non-mutating probes may still contact providers, consume quota or refresh caches.
 
-Declared capabilities: 55.
+Declared capabilities: 57.
 
 ### `ocx link probe`
 
@@ -90,15 +90,62 @@ State-changing: yes. JSON mode: `payload`.
 | Method | Route |
 |---|---|
 | POST | `/api/link/issue` |
+| POST | `/api/link/ephemeral` |
 
 | Flag | Value | Meaning |
 |---|---|---|
-| `--clients` | string | Initial device selection: listed clients start on for this device, and Codex and Claude Code start off unless listed; other clients inherit Home defaults. Omitted, the device inherits every Home default, including an off Codex or Claude Code. |
-| `--alias` | string | SSH host alias for the linked machine. |
-| `--tunnel-port` | number | Remote loopback port for the reverse tunnel. |
+| `--clients` | string | Initial device selection: listed clients start on for this device, and Codex and Claude Code start off unless listed; other clients inherit Home defaults. Omitted, the device inherits every Home default, including an off Codex or Claude Code. Not with --ephemeral. |
+| `--alias` | string | SSH host alias for the linked machine; required without --ephemeral, refused with it. |
+| `--tunnel-port` | number | Remote loopback port for the reverse tunnel, or the port the instance reaches this Home's link listener on with --ephemeral. |
+| `--ephemeral` | boolean | Issue an SSH-free leased link for one generation of an instance (contract link.ephemeral/1). |
+| `--instance-id` | string | With --ephemeral: the instance the link belongs to; also its alias. |
+| `--generation` | number | With --ephemeral: the instance's generation; a newer one replaces the previous link and shuts its key out at once. |
+| `--lease-ttl` | number | With --ephemeral: lease length in seconds (30-2592000); the link is refused and removed when it ends. |
+| `--authless` | boolean | With --ephemeral: the new generation's ocx-child runs Codex without a ChatGPT login (per-link Codex routing, contract link.codex-routing/1); a replacement never inherits the previous generation's override. |
 | `--json` | boolean | Emit the issue result as JSON. |
 
 - Human-only handoff: issues a credential and prints its plaintext once. Never capture it in an agent transcript. Requires loopback admin authority; tunnel port must be 1024-65535.
+- With --ephemeral no SSH runs: the Home stores only the key's fingerprint, admits the key on its link listener alone, refuses an older or repeated generation of the instance, and removes the link when its lease ends. The instance must reach the Home's loopback link listener through its own bridge.
+
+### `ocx link renew`
+
+Extend the lease of an ephemeral link's current generation.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| POST | `/api/link/ephemeral/renew` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--instance-id` | string | The instance whose lease to extend. |
+| `--generation` | number | The instance's current generation; another generation is refused. |
+| `--lease-ttl` | number | New lease length in seconds from now (30-2592000). |
+| `--json` | boolean | Emit the renewal as JSON. |
+
+- Requires loopback admin authority. An expired lease cannot be renewed: issue a newer generation. Prints {linkId, lease}; no key.
+
+### `ocx link override`
+
+Usage: `ocx link override --link-id <id> --codex-desktop-authless <on|off> [--json]`
+
+Set or clear one ocx-child link's per-link Codex routing on this Home.
+
+State-changing: yes. JSON mode: `payload`.
+
+| Method | Route |
+|---|---|
+| PUT | `/api/link/{id}/overrides` |
+
+| Flag | Value | Meaning |
+|---|---|---|
+| `--link-id` | string | The ocx-child link to change. |
+| `--codex-desktop-authless` | string | on: that Child's Codex uses model_provider opencodex with requires_openai_auth = false (no ChatGPT login); off: today's routing. |
+| `--json` | boolean | Emit {linkId, overrides, codexRouting} as JSON. |
+
+- Contract link.codex-routing/1. Changes this Home's links.json only: the Home's own Codex settings, config and login are untouched. The Child applies it at its next sync, and a running Codex picks it up when it restarts.
+- Only an ocx-child link takes it (409 override_unsupported for a full Child, which keeps its own codexDesktopAuthless). Refused while a Child operation or a revoke holds the link (409) or after its lease expired (409 lease_expired).
 
 ### `ocx link status`
 
@@ -116,7 +163,8 @@ State-changing: no. JSON mode: `payload`.
 |---|---|---|
 | `--json` | boolean | Emit the K16 status payload as JSON. |
 
-- Reads live listener/tunnel metadata; when no proxy is found, falls back to the local link store. Always emits JSON.
+- Reads live listener/tunnel metadata; when no proxy is found, falls back to the local link store. Always emits JSON on stdout.
+- An ocx-child row carries child.acpQuota, the Antigravity quota that Child last advertised, with receivedAt, ageMs and fresh from this Home's clock. It is shown only and never used for account selection or routing. In a terminal without --json the same quota also prints as readable lines on stderr.
 - Home-initiated links report recent authenticated HTTP delivery in relayHealth, with inference readiness reported as unknown.
 
 ### `ocx link diagnostics`
@@ -367,9 +415,9 @@ State-changing: no. JSON mode: `payload`.
 
 ### `ocx api policy`
 
-Usage: `ocx api policy [--messages <on|off>] [--unrepresentable <legacy|reject>] [--rollout <switch>=<on|off>]... [--json]`
+Usage: `ocx api policy [--messages <on|off>] [--gemini <on|off>] [--unrepresentable <legacy|reject>] [--forced-tool-choice <default|refuse|auto>] [--rollout <switch>=<on|off>]... [--json]`
 
-Read the protocol policy, or change the Messages surface, unrepresentable policy and rollout switches.
+Read the protocol policy, or change the Messages and Gemini surfaces, unrepresentable policy, forced tool choice policy and rollout switches.
 
 State-changing: yes. JSON mode: `payload`.
 
@@ -381,7 +429,9 @@ State-changing: yes. JSON mode: `payload`.
 | Flag | Value | Meaning |
 |---|---|---|
 | `--messages` | string | Open or close the Messages API: on or off. Off also turns the Claude integration off. |
+| `--gemini` | string | Open or close the Gemini API: on or off. |
 | `--unrepresentable` | string | legacy keeps today's behavior; reject refuses a request its path cannot carry. |
+| `--forced-tool-choice` | string | For Claude models that reject a forced tool_choice: refuse answers 400, auto sends auto instead, default refuses except for OpenCode 1.x. |
 | `--rollout` | string | One switch as name=on or name=off; repeatable. Every switch defaults off except antigravityDirect. |
 | `--json` | boolean | Emit the resulting GET /api/protocols body. |
 
@@ -569,9 +619,9 @@ State-changing: no. JSON mode: `payload`.
 
 ### `ocx access key set`
 
-Usage: `ocx access key set <id-or-name> [--allow-provider <name>]... [--allow-model <id>]... [--clear] [--json]`
+Usage: `ocx access key set <id-or-name> [--allow-provider <name>]... [--allow-model <id>]... [--clear] [--disable|--enable] [--expires <instant|never>] [--budget <metric>:<limit>/<period>[@<target>]]... [--clear-budgets] [--accept-missing-usage] [--json]`
 
-Replace selected provider/model scope dimensions.
+Replace selected scope dimensions, lifecycle and budgets of a key.
 
 State-changing: yes. JSON mode: `payload`.
 
@@ -585,9 +635,15 @@ State-changing: yes. JSON mode: `payload`.
 | `--allow-provider` | string | Provider scope; repeatable, replaces that dimension. |
 | `--allow-model` | string | Model scope; repeatable, replaces that dimension. |
 | `--clear` | boolean | Clear both dimensions; submitted allow options then override their dimension. |
+| `--disable` | boolean | Suspend the key; it is refused like an unknown key. |
+| `--enable` | boolean | Re-admit a disabled key. |
+| `--expires` | string | ISO 8601 expiry instant with Z or an offset, such as 2027-01-31T00:00:00Z, or never to clear it; a bare date is refused. |
+| `--budget` | string | <usd\|tokens\|requests>:<limit>/<day\|week\|month\|total>[@<model>\|@provider=<name>]; repeatable, replaces the budget list. |
+| `--clear-budgets` | boolean | Remove every budget of the key. |
+| `--accept-missing-usage` | boolean | Accept that usage lost in a restart is not counted, and reopen the budgets it closed. |
 | `--json` | boolean | Emit the result as JSON. |
 
-- At least one scope option is required. Unspecified dimensions are preserved; this command does not rename keys.
+- At least one scope, lifecycle or budget option is required. Unspecified fields are preserved; this command does not rename keys.
 
 ### `ocx access key rotate commit`
 
@@ -892,7 +948,7 @@ State-changing: yes. JSON mode: `payload`.
 - The same sync --expect-link the ocx sync fan-out runs, gated at 2.93.0. Restart flags are refused on Windows and ignored by ocx-child; the item reports restart unsupported.
 - A restart needs one --link-id (--all is refused) and --restart-codex needs --yes. The sync runs first; the restart then goes out as a second pinned sync and is withheld (restart skipped, reason restart-skipped:link-active) while a relayed model request for that Child is in flight. A restarting call whose result is unknown ends uncertain (restart-result-unknown).
 - --ignore-activity restarts past that check and past held link WebSocket activity (ocx link status, child.holds); the job records ignoreActivity: true and the Home logs the link id and its in-flight count. Platform and Child-kind refusals still apply, and no automatic path sets it.
-- Exit codes as for ocx link update; a withheld or unconfirmed restart exits 6 or 1.
+- Exit codes as for ocx link update; a withheld or unconfirmed restart exits 6 or 1. A sync whose optional clients (any client except Codex) reported route warnings succeeds with reason optional-client-warnings and exits 6.
 
 ### `ocx link restart-codex`
 

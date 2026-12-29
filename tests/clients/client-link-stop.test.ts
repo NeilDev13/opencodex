@@ -19,6 +19,15 @@ test("Link signal drains Home-created Pi and OpenCode routes before listener rel
   expect(report.protectedUnchanged).toBe(true);
 }, 20_000);
 
+test("a Link client whose config a later build replaced still restores its routes and exits", async () => {
+  const native = await runStop({ mode: "runtime", signal: "SIGTERM", newerFile: true });
+  expect(native.result).toEqual({ atListenerStop: true });
+  expect(native.after).toBe('model = "native"\n');
+  const files = await runStop({ mode: "runtime", fileClients: ["pi"], fileOnly: true, newerFile: true });
+  expect(files.result).toEqual({ atListenerStop: true });
+  expect(files.fileAfter.pi).not.toContain("127.0.0.1");
+}, 40_000);
+
 test("a fenced stop with proved file absence needs no file token mutation", async () => {
   const report = await runStop({ mode: "runtime", fileOnly: true, removeToken: true });
   expect(report.result).toEqual({ atListenerStop: true });
@@ -223,7 +232,7 @@ test("owned Link full restore is idempotent and retains connection credentials",
   expect(report.grokAfter).toBe('theme = "fixture"\n');
 });
 
-for (const mutation of ["connection", "selection", "journal", "process-journal", "unverified", "rotation", "hub"]) {
+for (const mutation of ["connection", "selection", "journal", "process-journal", "unverified", "rotation", "hub", "corrupt-journal"]) {
   test(`Link restore refuses ${mutation} evidence without touching its files`, async () => {
     const report = await runStop({ mode: "helper", mutation });
     expect(report.result).toMatchObject({ success: false, restored: false });
@@ -235,6 +244,13 @@ for (const mutation of ["connection", "selection", "journal", "process-journal",
     expect(report.grokAfter).toBe(report.grokBefore);
   });
 }
+
+test("a zero-filled journal left by an unclean shutdown does not block a native Link stop (#9425)", async () => {
+  const report = await runStop({ mode: "helper", mutation: "zeroed-journal" });
+  expect(report.result).toMatchObject({ success: true });
+  expect(report.after).toBe('model = "native"\n');
+  expect(report.protectedUnchanged).toBe(true);
+});
 
 for (const mutation of ["config", "profile"]) {
   test(`Link full restore preserves user edits in ${mutation} while removing owned routing`, async () => {
@@ -378,7 +394,7 @@ for (const { releaseFirst, hold } of [{ releaseFirst: false, hold: "catalog" }, 
         expect(await held.exited).toBe(0);
         expect(read("held-sync-result.json")).toMatchObject({ ok: true, catalogWritten: true, injected: true });
         expect(durable().config).toContain("openai_base_url");
-        expect(durable().catalog.models).toEqual([{ slug: "fixture/late-sync" }]);
+        expect(durable().catalog.models).toEqual([{ slug: "fixture/late-sync", supported_reasoning_levels: [] }]);
       }
       release("signal-now");
       if (hold === "lock") {

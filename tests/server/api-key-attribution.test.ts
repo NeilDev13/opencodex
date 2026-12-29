@@ -1,3 +1,5 @@
+import { runPassiveRead } from "../../src/lib/passive-read";
+import * as usageFilterIndexModule from "../../src/usage/filter-index";
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -278,8 +280,6 @@ describe("attribution reaches usage.jsonl", () => {
       const attributed = usageRows().filter(r => r.apiKeyId === "key-one");
       expect(attributed.length).toBeGreaterThanOrEqual(2);
       expect(attributed.every(r => r.admissionKind === "configured")).toBe(true);
-      // Images carry no protocol from the closed set, and inventing one would
-      // repeat the mistake `surface` already made.
       expect(attributed.some(r => r.inboundProtocol === undefined)).toBe(true);
     } finally {
       await server.stop(true);
@@ -398,8 +398,6 @@ describe("attribution reaches usage.jsonl", () => {
       const before = await keysGet(server);
       expect(((before.keys as Array<Record<string, unknown>>)[0]!.usage as Record<string, number>).totalRequests).toBeGreaterThan(0);
 
-      // Deleting a key changes the configured-id set. A cache keyed only on the
-      // usage-log revision would hand back the previous shape.
       const created = (before.keys as Array<Record<string, unknown>>)[1]!;
       await fetch(new URL("/api/keys", server.url), {
         method: "DELETE",
@@ -627,7 +625,6 @@ describe("rollupApiKeyUsage", () => {
       row({ timestamp: now - 1000, admissionKind: "configured", apiKeyId: "k" }),
     ], ["k"], now);
     const usage = rollup.get("k") as { requests7d: number; totalRequests: number; lastUsedAt: string };
-    // The request still happened; only its time-based fields are unusable.
     expect(usage.totalRequests).toBe(2);
     expect(usage.requests7d).toBe(1);
     expect(usage.lastUsedAt).toBe(new Date(now - 1000).toISOString());
@@ -665,7 +662,23 @@ describe("rollupApiKeyUsage", () => {
     expect(attributionSince).toBeUndefined();
   });
 
-  test("concurrent cache misses singleflight only within the same configured-id key", async () => {
+  test("active cache misses singleflight by configured-id set", async () => {
+    const persisted = row({ admissionKind: "configured", apiKeyId: "key-one" });
+    writeFileSync(usageLogPath(), `${JSON.stringify(persisted)}\n`);
+    const spy = spyOn(usageFilterIndexModule, "readUsageApiKeyRollupGroups");
+    try {
+      const same = await Promise.all([readApiKeyUsageRollup(["key-one"], 256), readApiKeyUsageRollup(["key-one"], 256)]);
+      expect(spy).toHaveBeenCalledTimes(1);
+      for (const result of same) expect(result).toEqual(rollupApiKeyUsage([persisted], ["key-one"]));
+      clearApiKeyUsageCacheForTests(); spy.mockClear();
+      const distinct = await Promise.all([readApiKeyUsageRollup(["key-one"], 256), readApiKeyUsageRollup(["key-two"], 256)]);
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(distinct[0]).toEqual(rollupApiKeyUsage([persisted], ["key-one"]));
+      expect(distinct[1]).toEqual(rollupApiKeyUsage([persisted], ["key-two"]));
+    } finally { spy.mockRestore(); }
+  });
+
+  test("passive concurrent cache misses singleflight only within the same configured-id key", async () => runPassiveRead(async () => {
     const persisted = row({ admissionKind: "configured", apiKeyId: "key-one" });
     writeFileSync(usageLogPath(), `${JSON.stringify(persisted)}\n`);
     const originalScan = usageLedgerScannerModule.scanUsageLedgerCooperatively;
@@ -691,7 +704,7 @@ describe("rollupApiKeyUsage", () => {
     } finally {
       scanSpy.mockRestore();
     }
-  });
+  }));
 });
 
 describe("durable compatibility", () => {
@@ -740,7 +753,8 @@ describe("AUTH_MATRIX is true of the running server", () => {
           // from routing and the assertions below would be testing the method guard rather
           // than admission. /v1/catalog joined this set in #809.
           const isGet = row.endpoint === "/v1/models" || row.endpoint === "/v1/catalog"
-            || row.endpoint === "/v1/hub-state" || row.endpoint === "/v1/usage" || row.endpoint === "/v1/usage/windows";
+            || row.endpoint === "/v1/hub-state" || row.endpoint === "/v1/usage" || row.endpoint === "/v1/usage/windows"
+            || row.endpoint === "/v1/key/info" || row.endpoint === "/v1/upstream-account";
           const live = row.endpoint === "/v1/live" || row.endpoint === "/v1/realtime/calls";
           const audio = row.endpoint === "/v1/audio/transcriptions" || live ? new FormData() : null;
           if (audio) {
@@ -784,6 +798,7 @@ describe("AUTH_MATRIX is true of the running server", () => {
             // admission proof. Pin its distinguishing code too.
             if (row.endpoint === "/v1/hub-state") expect(body.error?.code).toBe("hub_state_not_a_hub");
             if (row.endpoint === "/v1/usage") expect(body.error?.code).toBe("hub_usage_not_a_hub");
+            if (row.endpoint === "/v1/upstream-account") expect(body.error?.code).toBe("upstream_account_not_a_hub");
             if (row.endpoint === "/v1/usage/windows") expect(body.error?.code).toBe("usage_windows_not_a_hub");
           }
           const admitted = res.status !== 401;

@@ -46,7 +46,7 @@ bun run prepare:package           # refresh package launchers/assets
 `typecheck` usa el comprobador nativo de Bun con el `tsconfig.json` raíz, conservando su alcance en `src/` y las opciones estrictas del compilador sin emitir archivos. `--no-script` mantiene la ejecución en el comprobador de tipos aunque más adelante se añada un script de paquete llamado `check`. La dependencia Bun instalada proporciona el comprobador; `typecheck:tsc` conserva el compilador de TypeScript para comparaciones y como alternativa. CI y las comprobaciones previas a una versión siguen invocando `tsc` directamente, y la GUI mantiene su propia comprobación de tipos durante la compilación.
 El hook `prepublishOnly` también usa `typecheck:tsc`, entre la auditoría y la compilación de la GUI; un fallo de auditoría o del compilador detiene los pasos restantes.
 
-La suite usa Bun 1.4.4, declarado en `testRunnerBun` de `package.json`; el entorno de ejecución distribuido es 1.4.4. `scripts/test.ts` busca Bun 1.4.4 en PATH o `~/.bun/bin`, o utiliza `OCX_TEST_RUNNER_BUN`. Si falta esa versión, instálala localmente: el selector no la descarga.
+La suite usa Bun 1.5.0, declarado en `testRunnerBun` de `package.json`; el entorno de ejecución distribuido es 1.5.0. `scripts/test.ts` busca Bun 1.5.0 en PATH o `~/.bun/bin`, o utiliza `OCX_TEST_RUNNER_BUN`. Si falta esa versión, instálala localmente: el selector no la descarga.
 
 El ejecutor de pruebas y el entorno de ejecución distribuido se comprueban por separado aunque usen la misma versión de Bun. Una promoción requiere una ejecución multiplataforma completa con `lane=all`, exitosa para el commit candidato exacto.
 
@@ -56,7 +56,7 @@ Ejecuta `bun run test` por defecto. Si la suite completa resulta desproporcionad
 
 Si se agota el plazo de una ejecución de pruebas, el runner muestra stdout y stderr ya capturados y termina con código 124. Tras finalizar un proceso, permite un segundo para vaciar sus tuberías, evitando que un descendiente las mantenga abiertas indefinidamente. La captura incompleta se informa y no cuenta como éxito, aunque el hijo directo haya terminado con código 0.
 
-Las pruebas de Bun se organizan por dominios que reflejan `src/`: `tests/server/`, `tests/providers/`, `tests/adapters/openai/`, `tests/cli/`, etc. El mapa es `scripts/test-layout/layout.json` y lo comprueba `tests/test-layout.test.ts`. Cada prueba nueva debe ir en su dominio y registrarse en el mapa; la prueba de herramientas indica qué entrada falta. `tests/helpers/` contiene fixtures compartidos y `tests/helpers/repo-root.ts` permite acceder a archivos del repositorio. `tests/e2e-style/` reúne escenarios más amplios de paridad nativa. Añade las regresiones junto a las pruebas del subsistema modificado; `bun test tests/<domain>` ejecuta un subsistema.
+Las pruebas de Bun se organizan por dominios que reflejan `src/`: `tests/server/`, `tests/providers/`, `tests/adapters/openai/`, `tests/cli/`, etc. `tests/test-layout.test.ts` contiene la lista de directorios de dominio. Cada prueba nueva solo tiene que ir en su dominio, con un nombre de archivo que ningún otro dominio use. `tests/helpers/` contiene fixtures compartidos y `tests/helpers/repo-root.ts` permite acceder a archivos del repositorio. `tests/e2e-style/` reúne escenarios más amplios de paridad nativa. Añade las regresiones junto a las pruebas del subsistema modificado; `bun test tests/<domain>` ejecuta un subsistema.
 
 Este sitio vive en `docs-site/` y usa Astro + Starlight:
 
@@ -82,7 +82,8 @@ bun run build
 
 GitHub Actions mantiene comprobaciones acotadas:
 
-- **Cross-platform CI** (`.github/workflows/ci.yml`): comprobaciones Linux del alcance del PR. La matriz completa Linux/macOS/Windows se despacha manualmente sobre `dev` con `lane=all`, una vez por lote de integraciones, no por PR. Un PR verde no es evidencia multiplataforma para una versión.
+- **Cross-platform CI** (`.github/workflows/ci.yml`): en cada PR, comprobaciones estáticas y las pruebas más cercanas al cambio. El resumen del trabajo indica cuántas pruebas más lejanas se aplazaron. Un mantenedor puede añadir `ci:full`, `ci:windows` o `ci:macos` para ejecutar en el PR la suite completa de Linux, las pruebas de Windows exigidas para una versión o la suite de macOS. Tras un lote de integraciones, los mantenedores ejecutan `lane=all` manualmente sobre `dev`. Solo esa ejecución sirve como evidencia para una versión.
+- **Complete Windows suite** (`.github/workflows/windows-full.yml`): ejecuta todas las pruebas en Windows, manualmente y sobre `dev`. Las versiones no esperan su resultado.
 - **Release** (`.github/workflows/release.yml`): flujo manual de `dev` que elige una fuente exacta con evidencia de la matriz completa, fija la versión en los checkouts de compilación y consulta npm/GitHub antes de publicar. La publicación sigue desactivada hasta terminar las verificaciones de migración. Una ejecución interrumpida se recupera con reanudación atestiguada por el operador, sin volver a publicar una versión npm. Consulta [`MAINTAINERS.md`](https://github.com/lidge-jun/opencodex/blob/dev/MAINTAINERS.md).
 - **Stale needs-info** (`.github/workflows/stale-needs-info.yml`): cada día, avisa tras 14 días sin actividad en issues `needs-info`; siete días después las cierra. Cualquier actualización quita el aviso. Quita `needs-info` para trabajo de largo plazo, por ejemplo `roadmap`.
 - **Issue quality** (`.github/workflows/enforce-issue-quality.yml`): valida plantillas y etiquetas de tipo `bug`, `enhancement`, `provider-compatibility`, `documentation`, y áreas independientes `provider`, `account-pool`, `catalog`, `gui`, `cli`, `proxy`, `platform`, `streaming`, `tools`, `install`, `service`. El desplegable Area prevalece sobre crear etiquetas por proveedor. Documentation no duplica área. Los mantenedores pueden aplicar `backfill_open_areas` por workflow_dispatch cuando el flujo llegue a la rama predeterminada.
@@ -132,20 +133,39 @@ Los PR de contribuyentes normalmente necesitan aprobación de un mantenedor. Un 
 
 ## Añadir un proveedor al catálogo
 
-Los selectores y valores iniciales de proveedores se derivan del registro canónico (`src/providers/registry/entries-extended.ts`):
+Añade el perfil al final de `providers` en `data/providers/registry.v1.json`. Si varias entradas comparten destino, prevalece la primera coincidencia. Para cada campo, incluye en `requires` la capacidad indicada en `data/providers/capability-map.json`. Registra las fuentes primarias en `evidence`. Ejecuta `bun test tests/providers/provider-registry-data.test.ts` y revisa los cambios de orden y contenido antes de actualizar los hashes esperados.
 
-```ts
+```json
 {
-  id: "my-provider",
-  label: "My Provider",
-  baseUrl: "https://api.example.com/v1",
-  adapter: "openai-chat",
-  authKind: "key",
-  dashboardUrl: "https://example.com/keys",
-  models: ["model-a", "model-b"],
-  defaultModel: "model-a",
-  noVisionModels: ["model-a"],   // text-only models → vision sidecar describes images
-},
+  "id": "my-provider",
+  "label": "My Provider",
+  "baseUrl": "https://api.example.com/v1",
+  "adapter": "openai-chat",
+  "authKind": "key",
+  "dashboardUrl": "https://example.com/keys",
+  "models": [
+    "model-a",
+    "model-b"
+  ],
+  "defaultModel": "model-a",
+  "noVisionModels": [
+    "model-a"
+  ],
+  "requires": [
+    "provider.id",
+    "provider.label",
+    "provider.baseUrl",
+    "provider.adapter",
+    "provider.authKind",
+    "provider.dashboardUrl",
+    "provider.models",
+    "provider.defaultModel",
+    "provider.noVisionModels"
+  ],
+  "evidence": [
+    "https://example.com/docs/chat"
+  ]
+}
 ```
 
 `src/providers/derive.ts` utiliza esa entrada en `ocx init`, `ocx provider`, los preajustes del dashboard, el inicio con clave API y la configuración inicial OAuth. `enrichProviderFromCatalog()` copia metadatos y clasificaciones de capacidades a la configuración guardada. La implementación del protocolo OAuth sigue en `src/oauth/`: los metadatos del registro por sí solos no implementan un flujo OAuth.
@@ -160,11 +180,11 @@ El registro determina a qué destino se envía la clave API del usuario. Un prea
 - **Términos de servicio y entidad legal operadora**: una página legal vacía no identifica quién opera el endpoint ni cómo trata el tráfico del usuario.
 - **Autorización de reventa o enrutamiento para agregadores**: una pasarela que vende acceso a Claude, GPT, Gemini u otros modelos debe demostrar su autorización. Un preajuste integrado se presenta como una ruta mantenida.
 - **Responsable de mantenimiento identificado**: quién actualiza el preajuste ante cambios de URL, autenticación o catálogo, y cómo se informan las incidencias.
-- **Fecha de verificación citable**: registra la fuente primaria y la fecha comprobada, como hace `lastVerified` en `src/providers/free-directory.ts`. No atribuyas una verificación que no se realizó.
+- **Fecha de verificación citable**: registra la fuente primaria y la fecha comprobada. No atribuyas una verificación que no se realizó.
 
 Puedes proponer tu propio servicio; varios preajustes surgieron así. Declara la afiliación en la descripción para que los revisores la valoren. La afiliación no justifica un rechazo ni reduce la evidencia exigida.
 
-Si la evidencia está incompleta, añade una referencia en `src/providers/free-directory.ts`, en lugar de promoverla al registro canónico. Las filas indican su grado de `verification` (`official`, `primary`, `unverified`) y son referencias inertes: el usuario puede configurar el servicio mediante el flujo personalizado compatible con OpenAI, sin que opencodex lo presente como proveedor mantenido o recomendado. Promueve la fila solo cuando exista toda la evidencia anterior.
+Si la evidencia está incompleta, mantén el proveedor fuera del registro canónico hasta contar con toda la evidencia anterior: el usuario puede configurar el servicio mediante el flujo personalizado compatible con OpenAI, sin que opencodex lo presente como proveedor mantenido o recomendado.
 
 <a id="adding-an-adapter"></a>
 

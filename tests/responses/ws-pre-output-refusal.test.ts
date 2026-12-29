@@ -9,6 +9,7 @@ import {
   codexWsPreOutputRefusalStatus,
   codexWsSocketDeathStage,
   isEmptyCodexWsLifecycleEvent,
+  isCodexWsMetadataNotice,
   isCodexWsPreOutputRefusal,
   isCodexWsUpstreamResponse,
   readCodexWsStage,
@@ -17,12 +18,6 @@ import {
 import { isNonReplayableResponse } from "../../src/lib/upstream-retry";
 import { BOUNDED_WS_RUNTIME, streamingInit } from "../helpers/ws-upstream-fixtures";
 
-/**
- * #6969: the Codex WebSocket used to commit a 200 at `response.created`, so an upstream that then
- * refused the turn with a structured 5xx and no output reached no retry layer at all. With the
- * opt-in hold, such a refusal settles as a replayable gateway status and can be restored to the
- * original stream; every other outcome must stay exactly what it was.
- */
 
 const CODEX_URL = "https://chatgpt.com/backend-api/codex/responses";
 const HOLD_MS = 10_000;
@@ -106,12 +101,17 @@ function exchange(
 const CREATED = { type: "response.created", response: { id: "resp_1", status: "in_progress", output: [] } };
 const IN_PROGRESS = { type: "response.in_progress", response: { id: "resp_1", status: "in_progress", output: [] } };
 const HEARTBEAT = { type: "response.heartbeat" };
+const METADATA_NOTICE = {
+  type: "response.metadata",
+  sequence_number: 2,
+  response_id: "resp_1",
+  metadata: { type: "openai_chatgpt_moderation_metadata", provider_owned: true },
+};
 const OVERLOADED = {
   type: "error",
   status: 503,
   error: { type: "server_error", code: "server_is_overloaded", message: "Our servers are currently overloaded. Please try again later." },
 };
-/** The same refusal without a numeric wrapper: the code inside the error object is the only identity. */
 const OVERLOADED_BARE = {
   type: "error",
   error: { code: "server_is_overloaded", message: "Our servers are currently overloaded. Please try again later." },
@@ -157,14 +157,12 @@ describe("an authoritative refusal before any output becomes a replayable gatewa
     expect(restored.status).toBe(200);
     expect(restored.headers.get("content-type")).toContain("text/event-stream");
     expect(isCodexWsUpstreamResponse(restored)).toBe(true);
-    // The same record object: the attempt that adopted it keeps one stage.
     expect(readCodexWsStage(restored)).toBe(stage);
     const body = await restored.text();
     const order = ["event: response.created", "event: response.in_progress", "event: error"].map(marker => body.indexOf(marker));
     expect(order.every(index => index >= 0)).toBe(true);
     expect([...order].sort((a, b) => a - b)).toEqual(order);
     expect(body).toContain("server_is_overloaded");
-    // Single use.
     expect(restoreCodexWsPreOutputRefusal(projection)).toBe(projection);
   });
 
@@ -194,6 +192,35 @@ describe("an authoritative refusal before any output becomes a replayable gatewa
     });
   });
 
+  test.each([OVERLOADED, OVERLOADED_BARE, FAILED_OVERLOADED])(
+    "a matching stream lane on an empty prelude and overload is replayable",
+    async refusal => {
+      const lane = (frame: object) => ({ ...frame, stream_id: "stream-1" });
+      const response = await exchange(opened(lane(CREATED), lane(HEARTBEAT), lane(IN_PROGRESS), lane(refusal)));
+      expect(response.status).toBe(503);
+      expect(isCodexWsPreOutputRefusal(response)).toBe(true);
+      expect(isNonReplayableResponse(response)).toBe(false);
+      expect(await restoreCodexWsPreOutputRefusal(response).text()).toContain("stream-1");
+    },
+  );
+
+  test("flat Responses capacity error is projected without losing its code", async () => {
+    const flat = { type: "error", code: "server_is_overloaded", message: "overloaded", sequence_number: 4 };
+    const response = await exchange(opened(CREATED, HEARTBEAT, IN_PROGRESS, flat));
+    expect(response.status).toBe(503);
+    expect(isCodexWsPreOutputRefusal(response)).toBe(true);
+    expect(await response.clone().json()).toMatchObject({ error: { code: "server_is_overloaded" } });
+    expect(await restoreCodexWsPreOutputRefusal(response).text()).toContain("server_is_overloaded");
+  });
+
+  test("flat capacity code cannot override a nested error or output", async () => {
+    const flat = { type: "error", code: "server_is_overloaded", message: "overloaded" };
+    expect(codexWsPreOutputRefusalStatus({ ...flat, error: { code: "usage_limit_reached" } })).toBeUndefined();
+    expect(codexWsPreOutputRefusalStatus({ ...flat, delta: "visible" })).toBeUndefined();
+    expect(codexWsPreOutputRefusalStatus({ ...flat, status: 429 })).toBeUndefined();
+    expect(codexWsPreOutputRefusalStatus({ ...flat, replayUnsafe: true })).toBeUndefined();
+  });
+
   test("as an empty response.failed carrying the overload class", async () => {
     const projection = await exchange(opened(CREATED, FAILED_OVERLOADED));
     expect(projection.status).toBe(503);
@@ -206,6 +233,25 @@ describe("an authoritative refusal before any output becomes a replayable gatewa
     const restored = restoreCodexWsPreOutputRefusal(projection);
     expect(restored.headers.get("x-codex-primary-used-percent")).toBe("10");
   });
+
+  test("the field shape: a moderation metadata notice before the refusal stays replayable", async () => {
+    const lane = (frame: object) => ({ ...frame, stream_id: "stream-1" });
+    const projection = await exchange(opened(
+      lane(CREATED), lane(IN_PROGRESS), lane(METADATA_NOTICE), lane(OVERLOADED_BARE),
+    ));
+    expect(projection.status).toBe(503);
+    expect(isCodexWsPreOutputRefusal(projection)).toBe(true);
+    expect(isNonReplayableResponse(projection)).toBe(false);
+    expect(readCodexWsStage(projection)).toMatchObject({
+      relayedEvents: 4, terminalEvent: "error", terminalErrorStatus: null,
+    });
+    const body = await restoreCodexWsPreOutputRefusal(projection).text();
+    const order = ["event: response.created", "event: response.in_progress", "event: response.metadata", "event: error"]
+      .map(marker => body.indexOf(marker));
+    expect(order.every(index => index >= 0)).toBe(true);
+    expect([...order].sort((a, b) => a - b)).toEqual(order);
+    expect(body).toContain("openai_chatgpt_moderation_metadata");
+  });
 });
 
 describe("everything else keeps today's settle", () => {
@@ -214,6 +260,29 @@ describe("everything else keeps today's settle", () => {
     expect(isCodexWsPreOutputRefusal(response)).toBe(false);
     return response.text();
   }
+
+  const lane = (frame: object, stream_id: unknown = "stream-1") => ({ ...frame, stream_id });
+  test.each([
+    ["no lane established", [lane(OVERLOADED)]],
+    ["unanchored heartbeat", [lane(HEARTBEAT), lane(OVERLOADED)]],
+    ["missing created identity", [lane({ ...CREATED, response: { status: "in_progress", output: [] } }), lane(OVERLOADED)]],
+    ["wrong lane", [lane(CREATED), lane(IN_PROGRESS, "stream-2"), lane(OVERLOADED)]],
+    ["wrong terminal lane", [lane(CREATED), lane(OVERLOADED, "stream-2")]],
+    ["missing lane mid-turn", [lane(CREATED), HEARTBEAT, lane(OVERLOADED)]],
+    ["missing terminal lane", [lane(CREATED), OVERLOADED]],
+    ["non-string lane", [lane(CREATED, 7), lane(OVERLOADED, 7)]],
+    ["empty lane", [lane(CREATED, ""), lane(OVERLOADED, "")]],
+    ["control character lane", [lane(CREATED, "x\n"), lane(OVERLOADED, "x\n")]],
+    ["oversize lane", [lane(CREATED, "x".repeat(513)), lane(OVERLOADED, "x".repeat(513))]],
+    ["nested lane conflict", [lane({ ...CREATED, response: { ...CREATED.response, stream_id: "stream-2" } }), lane(OVERLOADED)]],
+    ["response conflict", [lane(CREATED), lane({ ...FAILED_OVERLOADED, response_id: "resp_other" })]],
+    ["output item", [lane(CREATED), lane(OUTPUT_ITEM), lane(OVERLOADED)]],
+    ["replay unsafe", [lane(CREATED), lane({ ...IN_PROGRESS, replayUnsafe: true }), lane(OVERLOADED)]],
+    ["arbitrary 502", [lane(CREATED), lane(SERVER_ERROR)]],
+    ["rate limit", [lane(CREATED), lane({ type: "error", status: 429, error: { code: "rate_limit_exceeded" } })]],
+  ] as const)("lane protection: %s never authorizes replay", async (_name, frames) => {
+    await committed(await exchange(opened(...frames)));
+  });
 
   test("without the opt-in the refusal is relayed in a committed 200", async () => {
     const body = await committed(await exchange(opened(CREATED, IN_PROGRESS, OVERLOADED), 0));
@@ -237,6 +306,46 @@ describe("everything else keeps today's settle", () => {
   ] as const)("%s commits the stream without projecting the refusal", async (_name, frames) => {
     const body = await committed(await exchange(opened(...frames)));
     expect(body).toContain("server_is_overloaded");
+  });
+
+  test("a safety_buffering metadata notice before the refusal stays replayable", async () => {
+    const notice = { ...METADATA_NOTICE, metadata: { type: "safety_buffering", provider_owned: true } };
+    const projection = await exchange(opened(CREATED, IN_PROGRESS, notice, OVERLOADED));
+    expect(projection.status).toBe(503);
+    expect(isCodexWsPreOutputRefusal(projection)).toBe(true);
+    expect(readCodexWsStage(projection)).toMatchObject({ relayedEvents: 4, terminalEvent: "error" });
+  });
+
+  test("a metadata notice naming another response commits the held preamble", async () => {
+    const body = await committed(await exchange(opened(CREATED, IN_PROGRESS, { ...METADATA_NOTICE, response_id: "resp_other" }, OVERLOADED)));
+    expect(body).toContain("response.metadata");
+    expect(body).toContain("server_is_overloaded");
+  });
+
+  test.each([
+    { ...METADATA_NOTICE, response: { id: "resp_1", output: [] } },
+    { ...METADATA_NOTICE, metadata: { type: "safety_buffering", delta: "visible" } },
+    { ...METADATA_NOTICE, metadata: { type: "safety_buffering", output: [{ type: "function_call", id: "call_1" }] } },
+    { ...METADATA_NOTICE, metadata: { type: "safety_buffering", replayUnsafe: true } },
+    { ...METADATA_NOTICE, metadata: { type: "safety_buffering" }, text: "visible" },
+    { ...METADATA_NOTICE, replayUnsafe: true },
+    { ...METADATA_NOTICE, sequence_number: -1 },
+  ])("a metadata notice with a snapshot, output or side-effect mark commits: %j", async notice => {
+    expect(isCodexWsMetadataNotice(notice)).toBe(false);
+    const body = await committed(await exchange(opened(CREATED, IN_PROGRESS, notice, OVERLOADED)));
+    expect(body).toContain("server_is_overloaded");
+  });
+
+  test("only the metadata notice shape is holdable", () => {
+    expect(isCodexWsMetadataNotice(METADATA_NOTICE)).toBe(true);
+    expect(isCodexWsMetadataNotice({ ...METADATA_NOTICE, response_id: "resp_1", sequence_number: 3 })).toBe(true);
+    expect(isCodexWsMetadataNotice({ ...METADATA_NOTICE, stream_id: "stream-1" })).toBe(true);
+    expect(isCodexWsMetadataNotice({ ...METADATA_NOTICE, response_id: 7 })).toBe(false);
+    expect(isCodexWsMetadataNotice({ ...METADATA_NOTICE, metadata: { type: "safety_buffering" } })).toBe(true);
+    expect(isCodexWsMetadataNotice({ ...METADATA_NOTICE, metadata: { type: "safety_buffering", provider_owned: true } })).toBe(true);
+    expect(isCodexWsMetadataNotice({ ...METADATA_NOTICE, metadata: "moderation" })).toBe(false);
+    expect(isCodexWsMetadataNotice({ type: "response.output_item.added", response_id: "resp_1", metadata: {} })).toBe(false);
+    expect(isEmptyCodexWsLifecycleEvent(METADATA_NOTICE)).toBe(false);
   });
 
   test("output after a heartbeat still commits the held preamble", async () => {
@@ -264,15 +373,14 @@ describe("everything else keeps today's settle", () => {
     expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, replayUnsafe: true })).toBe(false);
     expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, replayUnsafe: false })).toBe(true);
     for (const malformed of ["true", 1, null]) {
-      // An uncertain mark cannot prove the frame had no side effect.
       expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, replayUnsafe: malformed })).toBe(false);
     }
     expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, sequence_number: "2" })).toBe(false);
     for (const marker of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
       expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, sequence_number: marker })).toBe(false);
     }
-    expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, stream_id: "other" })).toBe(false);
-    // An unknown field may describe output or an effect this version does not know; fail closed.
+    expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, stream_id: "stream-1" })).toBe(true);
+    expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, stream_id: 7 })).toBe(false);
     expect(isEmptyCodexWsLifecycleEvent({ ...HEARTBEAT, delta: "visible" })).toBe(false);
   });
 
@@ -323,7 +431,6 @@ describe("everything else keeps today's settle", () => {
     ["an unrecognized code without a wrapper status", { type: "error", error: { code: "mystery", message: "x" } }],
   ])("after the preamble, %s is relayed in the body", async (_name, frame) => {
     const body = await committed(await exchange(opened(CREATED, frame)));
-    // The name claims this frame reaches the client: prove that frame, not only a 200.
     expect(body).toContain(`event: ${frame.type}`);
     expect(body).toContain(frame.error.message);
   });

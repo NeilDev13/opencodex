@@ -1,3 +1,4 @@
+import { providerCapabilityRefusal } from "./provider-capability-refusal";
 import { CodexInstallationIdUnavailableError } from "../codex/installation-id";
 import { formatErrorResponse } from "../bridge";
 import {
@@ -17,6 +18,7 @@ import { NativeProfileError } from "../codex/native-profile-types";
 import { formatCodexProviderForLog } from "../codex/routing";
 import type { AdmissionLease } from "../lib/admission";
 import { captureExplicitOpenAiCallerAuth, resolveFirstUsableOpenAiSidecar, selectOpenAiImagesProvider } from "../providers/openai-sidecar";
+import { resolveProviderHeaders } from "../providers/provider-header-resolve";
 import type { OcxConfig } from "../types";
 import { admissionScopeDenial } from "./admission-model-scope";
 import {
@@ -94,11 +96,8 @@ export async function resolveAudioUpstream(
   log: RequestLogContext,
   options: AudioUpstreamOptions,
 ): Promise<AudioUpstream | Response> {
-  const candidates = selectOpenAiImagesProvider(config);
-  if (options.providerName) {
-    candidates.forwardCandidates = candidates.forwardCandidates.filter(candidate => candidate.providerName === options.providerName);
-    if (candidates.keyed?.providerName !== options.providerName) delete candidates.keyed;
-  }
+  const candidates = selectOpenAiImagesProvider(config, false, options.providerName);
+  if (candidates.unsupported && !candidates.forwardCandidates.length) return providerCapabilityRefusal(candidates.unsupported);
   const headers = new Headers(incoming);
   const bearer = authorizationCredential(headers);
   if (bearer && isProxyAdmissionSecret(bearer, config)) {
@@ -176,7 +175,7 @@ export async function resolveAudioUpstream(
     }
     if (candidates.keyed && options.exactAccountId === undefined) {
       const { providerName, provider, apiKey } = candidates.keyed;
-      const selected = new Headers(provider.headers);
+      const selected = new Headers(resolveProviderHeaders(provider.headers));
       selected.set("authorization", `Bearer ${apiKey}`);
       validateForwardAdmissionCredential(selected, config);
       const keyedDenial = admissionScopeDenial(config, options.admission, options.model, {

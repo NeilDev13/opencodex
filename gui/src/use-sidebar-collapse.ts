@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 
 const COLLAPSED_KEY = "ocx-sidebar-collapsed";
 
-export function readSidebarCollapsed(
+function readSidebarCollapsed(
   storage: Pick<Storage, "getItem"> | undefined = typeof localStorage === "undefined" ? undefined : localStorage,
 ): boolean {
   try {
@@ -27,12 +27,6 @@ function isEditableTarget(target: EventTarget | null): boolean {
   );
 }
 
-/**
- * Codex-style collapse: the sidebar leaves the layout and only its top strip — traffic
- * lights and the toggle — stays. The remembered answer survives restarts. Cmd/Ctrl+B
- * toggles too, the shortcut every sibling app trained into the same hands — but only in
- * the desktop shell, because in a plain browser it would steal the bookmark-bar shortcut.
- */
 export function useSidebarCollapse(
   { shortcut = false }: { shortcut?: boolean } = {},
 ): { collapsed: boolean; toggle: () => void } {

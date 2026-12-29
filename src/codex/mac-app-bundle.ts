@@ -2,12 +2,6 @@ import { realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix } from "node:path";
 
-/**
- * Codex desktop-app locations shared by runtime discovery and the exec
- * boundary. Kept in one small module so runtime.ts (selection) and
- * exec-boundary.ts (trust gate) classify the same canonical paths without a
- * module cycle.
- */
 export interface MacCodexAppDeps {
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
@@ -19,7 +13,7 @@ export interface MacCodexAppDeps {
 export function macCodexAppBundles(deps: MacCodexAppDeps): string[] {
   const env = deps.env ?? process.env;
   const home = env.HOME?.trim() || env.USERPROFILE?.trim() || homedir();
-  return ["/Applications/ChatGPT.app", posix.join(home, "Applications/ChatGPT.app")];
+  return ["/Applications/ChatGPT.app", "/Applications/Codex.app", posix.join(home, "Applications/ChatGPT.app"), posix.join(home, "Applications/Codex.app")];
 }
 
 export function macCodexAppCommands(deps: MacCodexAppDeps): string[] {

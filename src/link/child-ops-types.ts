@@ -3,6 +3,7 @@ import type { SshRunner } from "./ssh-runner";
 import type { LinkWireState } from "./status-projection";
 import type { ChildObservation, ChildOp } from "./child-observations";
 import type { ObserveOutcome } from "./child-observe";
+import type { DesktopEvidence } from "./child-desktop-update";
 
 /**
  * The ocx.link.child-job/1 vocabulary (030 2.1). ChildOp is declared once, in child-observations.ts; the GUI keeps its
@@ -21,10 +22,12 @@ export type ChildItemState = typeof CHILD_ITEM_STATES[number];
 /**
  * requested: the restart went out (its effect is not confirmed). unsupported: Windows, ocx-child or an ephemeral Child.
  * not-run: the sync before it did not reach synced, or the restarting call was refused before an ocx was selected.
- * skipped: withheld because a relayed model request was in flight (A2, reason restart-skipped:link-active).
+ * skipped: withheld because a relayed model request was in flight (A2, reason restart-skipped:link-active), or because
+ * the Child found its SSH Codex app-server not idle and sent no signal (reason restart-skipped:child-busy).
  */
 export type ChildRestartOutcome = "requested" | "unsupported" | "not-run" | "skipped";
 export const RESTART_SKIPPED = "restart-skipped:link-active";
+export const RESTART_SKIPPED_CHILD_BUSY = "restart-skipped:child-busy";
 
 export interface ChildJobItem {
   linkId: string;
@@ -38,6 +41,11 @@ export interface ChildJobItem {
   /** executable: set only when 010's selected-kind marker reported ocx-child (Revision 4). */
   sync?: { state: "synced" | "skipped" | "failed" | "timed-out"; reason: string | null; executable?: "ocx-child" };
   restart?: { requested: "app-server" | "codex"; outcome: ChildRestartOutcome };
+  /**
+   * #9395, a Desktop Child's update: the headless outcome, the SHA-256 of the payload the Child verified against its
+   * signature and the published checksum (null when it got no further), and the version its restarted runtime answered.
+   */
+  desktop?: DesktopEvidence;
   startedAt: string | null;
   finishedAt: string | null;
 }
@@ -76,13 +84,18 @@ export interface ChildOpsEnv {
   /**
    * updateChildObservations(file => patchChildObservation(file, linkId, patch, new Date(now()))). Never throws: the
    * file is a cache and the job document already carries the result, so a failed write is logged by error name and
-   * dropped. Every runner relies on this contract.
+   * dropped. Every runner relies on this contract. False says the write was dropped, for the one that must not call that
+   * a success (observeAndStore). at is when the facts were true, if that was not now.
    */
-  writeObservation(linkId: string, patch: Partial<ChildObservation>): void;
+  writeObservation(linkId: string, patch: Partial<ChildObservation>, at?: Date): boolean | void;
   /** Revision 4: the Home catalog etag now (020 monitor); a synced item records it as catalogSyncedEtag. */
   catalogEtag(): string | null;
   /** Revision 4: 050's host sets it for automatic jobs; a sync item re-asks it when the item starts. Absent ⇒ allowed. */
   autoSyncAllowed?(linkId: string): boolean;
+  /** The verified ocx-child build for a target (replant); absent ⇒ the reader, then one on-demand fetch. */
+  resolveChildBuild?(triple: import("./child-binary-source").ChildTargetTriple): Promise<import("./child-binary-source").ChildBinaryResolution>;
+  /** Clears a Child's recorded version and throws when that is not on disk; absent ⇒ the observations file. */
+  forgetChildBuild?(linkId: string): void;
 }
 
 export type ItemRunner = (record: LinkRecord, job: Readonly<Pick<ChildJob, "op" | "trigger" | "restart" | "ignoreActivity">>,

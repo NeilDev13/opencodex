@@ -3,7 +3,7 @@ import { OPENAI_PROVIDER_TIER_VERSION } from "../types";
 import { openaiResponsesUrl } from "../adapters/openai-responses-url";
 import { COST4_RATE_KEYS, validCost4 } from "../usage/user-cost-validation";
 import { OPENAI_CODEX_PROVIDER_ID, LEGACY_OPENAI_MULTI_PROVIDER_ID, LEGACY_CHATGPT_PROVIDER_ID, CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider } from "./openai-tiers-destination";
-export { OPENAI_CODEX_PROVIDER_ID, LEGACY_OPENAI_MULTI_PROVIDER_ID, OPENAI_API_PROVIDER_ID, LEGACY_CHATGPT_PROVIDER_ID, CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger, isOpenAiOperatedResponsesDestination, destinationDecodesNativeCompactionBlob } from "./openai-tiers-destination";
+export { OPENAI_CODEX_PROVIDER_ID, LEGACY_OPENAI_MULTI_PROVIDER_ID, OPENAI_API_PROVIDER_ID, LEGACY_CHATGPT_PROVIDER_ID, CODEX_FORWARD_BASE_URL, isCanonicalOpenAiForwardProvider, supportsNativeResponsesCompactEndpoint, supportsNativeResponsesCompactionTrigger, isOpenAiOperatedResponsesDestination, supportsPlaintextV2AgentMessages, destinationDecodesNativeCompactionBlob } from "./openai-tiers-destination";
 
 const LEGACY_OPENAI_MULTI_PREFIX = `${LEGACY_OPENAI_MULTI_PROVIDER_ID}/`;
 
@@ -74,11 +74,8 @@ function rewriteLegacyOpenAiModelList(values: string[] | undefined): string[] | 
   return [...new Set(values.map(rewriteLegacyOpenAiSelectedId))];
 }
 
-/**
- * Rewrite legacy `openai-multi/<model>` keys in a modelCosts overlay so the
- * prices still match after the migration resolves logs as provider `openai`
- * with the bare model id. Keys without the legacy prefix pass through.
- */
+// Rewrite legacy `openai-multi/<model>` keys in a modelCosts overlay so the prices still match after the
+// migration resolves logs as provider `openai` with the bare model id.
 function rewriteLegacyOpenAiCostKeys(costs: Record<string, ProviderCostOverlay> | undefined): Record<string, ProviderCostOverlay> {
   // Null-prototype map so prototype-named model ids (e.g. "__proto__") are
   // stored as own properties instead of invoking the inherited setter.
@@ -105,10 +102,8 @@ function mergeLegacyOpenAiProviderRows(
     ...(openai?.selectedModels ?? []),
     ...(legacyMulti?.selectedModels ?? []),
   ]);
-  // Both rows can carry disjoint overlays; merge them (canonical openai wins on
-  // key conflicts) so legacy Multi prices are not silently dropped. Keys are
-  // rewritten first so `openai-multi/<model>` entries still resolve after the
-  // provider is canonicalized to `openai`.
+  // Both rows can carry disjoint overlays; merge them (canonical openai wins on key conflicts) so legacy
+  // Multi prices are not silently dropped.
   const modelCosts = {
     ...rewriteLegacyOpenAiCostKeys(legacyMulti?.modelCosts),
     ...rewriteLegacyOpenAiCostKeys(openai?.modelCosts),

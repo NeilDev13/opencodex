@@ -3,6 +3,7 @@ import { INTERNAL_DEADLINE_MS, STORE_BUDGET_MS } from "../helpers/test-budget";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import * as fs from "node:fs";
 import * as atomicWrite from "../../src/config/atomic-write";
 import * as oauthStore from "../../src/oauth/store";
 import * as configOwnership from "../../src/lib/config-ownership";
@@ -94,6 +95,24 @@ describe("multi-account auth store", () => {
     const second = await oauthStore.saveCredentialWithReceipt("kiro", cred({ access: "second", refresh: "second" }));
     expect(second!.accountId).toBe(first!.accountId);
     expect(getAccountSet("kiro")!.accounts[0]!.loginId).not.toBe(account.loginId);
+  });
+
+  test("a store that cannot be read is not replaced by a mutation", async () => {
+    await saveCredential("kiro", cred());
+    const path = join(TEST_DIR, "auth.json");
+    const before = readFileSync(path, "utf8");
+    const realRead = fs.readFileSync;
+    const read = spyOn(fs, "readFileSync").mockImplementation(((...args: Parameters<typeof fs.readFileSync>) => {
+      if (args[0] === path) throw Object.assign(new Error("EBUSY: resource busy or locked"), { code: "EBUSY" });
+      return realRead(...args);
+    }) as typeof fs.readFileSync);
+    try {
+      await expect(saveCredential("xai", cred())).rejects.toThrow("EBUSY");
+      await expect(mutateStore(() => {})).rejects.toThrow("EBUSY");
+    } finally {
+      read.mockRestore();
+    }
+    expect(readFileSync(path, "utf8")).toBe(before);
   });
 
   test("normalizeAuthStore keeps a valid loginId and drops an invalid one", async () => {
@@ -241,7 +260,6 @@ describe("multi-account auth store", () => {
         expect(getCredential("xai")?.access).toBe("new-access");
         expect(warning.mock.calls).toEqual([["[oauth] Recovery backup skipped: the uninstall ownership manifest is full."]]);
       } else {
-        // The migration is deferred: no unlisted copy, and the legacy store is left for a retry.
         await expect(saved).rejects.toThrow("OAuth store migration deferred");
         expect(existsSync(backup)).toBe(false);
         expect(readFileSync(path, "utf8")).toBe(original);
@@ -477,7 +495,6 @@ describe("multi-account auth store", () => {
     }));
     const set = getAccountSet("cursor");
     expect(set).not.toBeNull();
-    // Separate load (fresh normalization) must resolve the SAME account id.
     expect(getAccountCredential("cursor", set!.activeAccountId)?.access).toBe("legacy-access");
     expect(getAccountSet("cursor")!.activeAccountId).toBe(set!.activeAccountId);
     // A rotated refresh persisted against that id must land (not silently no-op).
@@ -826,7 +843,6 @@ describe("multi-account auth store", () => {
 
   test("selection revision preserves credential-only refresh and unrelated account metadata", async () => {
     const { idA, idB } = await selectionAccounts();
-    // Seed a persisted revision independently to catch normalization dropping it.
     const authPath = join(TEST_DIR, "auth.json");
     const raw = JSON.parse(readFileSync(authPath, "utf8"));
     const revision = "f4abbddc-5c7c-4e87-bd8a-b5775a182860";

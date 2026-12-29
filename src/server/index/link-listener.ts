@@ -1,5 +1,6 @@
 import { createLinkRelaySessions, type LinkCatalogServed } from "./link-relay-sessions";
 import { createLinkPeerObservations, type LinkPeerEntry } from "../../link/peer-report";
+import { createChildAcpQuotaBook, type ChildAcpQuotaStatus } from "../../link/child-quota-advert";
 import { createLinkActivity, type LinkActivitySnapshot } from "../../link/child-activity";
 import type { Server, WebSocketHandler } from "bun";
 import type { RequestPolicyView } from "../auth-cors";
@@ -15,6 +16,7 @@ import { dirname } from "node:path";
 import { createLinkTrafficBook, type LinkTrafficCounters } from "../../link/traffic";
 import { buildPeerFeatures } from "../../remote/features";
 import { decodeRequestBody } from "../request-decompress";
+import { exceedsJsonContainerLimit } from "../../lib/json-container-count";
 import {
   emptyLinkStore,
   readLinkStore,
@@ -22,6 +24,7 @@ import {
   writeLinkStore,
 } from "../../link/store";
 import { linkStorePath } from "../../link/paths";
+import { admissibleLinkStore, leaseAdmissionKeys, type LeaseAdmissionKey } from "../../link/ephemeral-lease";
 import { linkRouteAllowed } from "../../link/routes";
 import { withConfigMutationLockSync } from "../../config/mutation-lock";
 import { registerFallbackLinkResolver } from "../../routing/fallback-policy";
@@ -67,6 +70,8 @@ export interface LinkListenerDeps {
   captureRetryDelayMs?: (attempt: number) => number;
   /** Test seams for the link WebSocket gate: limits, timers, socket reservation, drain state. */
   websocket?: Pick<LinkWebsocketGateDeps, "limits" | "timers" | "reserveSocket" | "draining">;
+  /** The clock lease expiry is judged by (link.ephemeral/1); tests move it. */
+  now?: () => number;
 }
 
 export type LinkListenerStatus = {
@@ -84,11 +89,20 @@ export interface LinkListenerLifecycle<T> {
   start(ctx: LinkListenerStartContext<T>): void;
   ensureStarted(): Promise<void>;
   linkAdmissionKeyIds(): ReadonlySet<string>;
+  /** The fingerprints of the admissible ephemeral leases' keys, which are not config keys (link.ephemeral/1). */
+  linkLeaseKeys(): readonly LeaseAdmissionKey[];
   /** A key-admitted catalog request; routeProofId is a multi-route readiness proof it carried (src/link/route-proof.ts). */
   onAuthenticatedCatalog(listener: (apiKeyId: string, routeProofId?: string) => void): () => void;
   notifyAuthenticatedCatalog(apiKeyId: string, routeProofId?: string): void;
   /** What this Home last learned of a Child over the link; empty until it relays a request. */
   peerObservation(linkId: string): LinkPeerEntry;
+  /** The ACP quota an ocx-child last advertised, aged by this Home's clock; display only. */
+  childAcpQuota(linkId: string, now: number): ChildAcpQuotaStatus | null;
+  /**
+   * Drop the advertised quota of every link links.json no longer holds. For a removal that skips closeLinkSockets: a failed
+   * enrollment, or a store write that threw after its rename. An unreadable store changes nothing.
+   */
+  pruneChildAcpQuotas(): void;
   /** Relayed model traffic for one link (D5); legacy key admissions count against every link. */
   linkActivity(linkId: string, now: number): LinkActivitySnapshot;
   /** The Home's own revoke path closes this link's WebSockets (4401) in the same task. */
@@ -99,7 +113,6 @@ export interface LinkListenerLifecycle<T> {
   linkHolds(linkId: string): LinkHoldsSummary | null;
   /** The operator's clear of one link's activity holds (D8); never called automatically. */
   clearLinkHolds(linkId: string): ClearHoldsResult;
-  /** Resolves once relayed requests already seen have been checked against activity holds. */
   activityHoldsSettled(): Promise<void>;
   /** Body bytes each link carried since this lifecycle started (#3023); zeros before any traffic. */
   linkTraffic(linkId: string): LinkTrafficCounters;
@@ -132,6 +145,7 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
   const catalogServedListeners = new Set<(served: LinkCatalogServed) => void>();
   let lifecycleStatus: LinkListenerStatus = { state: "off", port: null, reason: null };
   const peers = createLinkPeerObservations();
+  const acpQuotas = createChildAcpQuotaBook(() => (deps.now ?? Date.now)());
   // Lifecycle-owned so a rebind keeps the book.
   // Durable link WebSocket holds (design T4 section 5) live beside links.json. Nothing is read or
   // written unless a crash fence exists or a link upgrade arms one.
@@ -156,13 +170,19 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
     warn(`⚠ hub-link listener ${operation} failed: ${error instanceof Error ? error.message : String(error)}`);
   };
 
+  const now = deps.now ?? Date.now;
+  // An expired ephemeral lease is gone from every admission read the instant it expires (link.ephemeral/1); the
+  // supervisor's sweep only removes the record afterwards.
   const readStoreForAdmission = (): LinkStore => {
-    try { return readStore(storePath); } catch { return emptyLinkStore(); }
+    try { return admissibleLinkStore(readStore(storePath), now()); } catch { return emptyLinkStore(); }
   };
   // The one fingerprint predicate: relay-auth verification, session consumption, and the link
   // WebSocket's per-frame authorization check all read links.json uncached through it.
+  // An ephemeral lease names its key's fingerprint itself: its key is not a config key.
   const fingerprintsFor = (keyId: string, linkId: string): readonly string[] => {
-    if (!readStoreForAdmission().links.some(link => link.id === linkId && link.apiKeyId === keyId)) return [];
+    const record = readStoreForAdmission().links.find(link => link.id === linkId && link.apiKeyId === keyId);
+    if (!record) return [];
+    if (record.lease) return [record.lease.keyFingerprint];
     return startContext?.keyFingerprints?.(keyId) ?? [];
   };
   // The release gate comes first: until the bounded pump lands, the switch admits nothing.
@@ -227,11 +247,8 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
     captureRouteDefaults();
     const requestedPort = store.listenerPort ?? 0;
     const linkWebsocket = startContext.responsesWebsocket;
-    // The resolved inbound limit (index.ts resolves maxInboundBodyBytes), fixed at bind like the public listener's. The
-    // handler re-resolves the live config per request, so after a live raise without a restart a coded body between the
-    // two limits is accepted but releases no hold until the next bind: the safe direction (the link stays in flight).
     const inboundLimit = startContext.maxRequestBodySize;
-    const sessions = createLinkRelaySessions({ peers, activity, traffic, homeFeatures: () => startContext?.homeFeatures?.() ?? buildPeerFeatures(), connectionGeneration: linkId => startContext?.connectionGeneration?.(linkId),
+    const sessions = createLinkRelaySessions({ peers, acpQuotas, activity, traffic, homeFeatures: () => startContext?.homeFeatures?.() ?? buildPeerFeatures(), connectionGeneration: linkId => startContext?.connectionGeneration?.(linkId),
       catalogServed: served => { for (const listener of catalogServedListeners) listener(served); }, fingerprints: fingerprintsFor,
       ...(linkWebsocket ? { upgrade: websocketGate.upgrade, websocketAdvertised: websocketEnabled } : {}),
       observeResponsesRequest: (linkId, req) => {
@@ -242,11 +259,9 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
           const threadId = header || (metadata && typeof metadata.thread_id === "string" ? metadata.thread_id : "");
           try { return threadId ? holds.threadHash(threadId) : null; } catch { return null; }
         };
-        // Every relayed turn reads its upstream only as its client drains (#8601, owner decision 2026-11-16), so a stalled
-        // Child reader holds about one upstream chunk on this Home whether or not the link WebSocket feature is on. Running
-        // marks, and while the feature is on the request-log fields of design 9.1, ride the same observer: the pipeline
-        // reports this request's expanded input and its terminal (src/server/link-turn.ts), through a token header it
-        // removes before anything is forwarded. With the feature off and no marks the observer only asks for paced reads.
+        // Every relayed turn reads its upstream only as its client drains (#8601, owner decision
+        // 2026-11-16), so a stalled Child reader holds about one upstream chunk on this Home whether
+        // or not the link WebSocket feature is on.
         let token: string | null = null;
         const logging = websocketEnabled();
         const tracksMarks = logging || holds.hasMarks(linkId);
@@ -279,7 +294,9 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
             // Never awaited: a tee's cancel waits for the other half, which a refusal may leave unread.
             if (!accepted) { void copy.body?.cancel().catch(() => {}); return; }
             const raw = new Uint8Array(await copy.arrayBuffer());
-            const body = JSON.parse(new TextDecoder().decode(decodeRequestBody(raw, encoding, inboundLimit))) as unknown;
+            const decoded = decodeRequestBody(raw, encoding, inboundLimit);
+            if (exceedsJsonContainerLimit(decoded)) return; // the handler's own read refuses it
+            const body = JSON.parse(new TextDecoder().decode(decoded)) as unknown;
             if (!body || typeof body !== "object") return;
             holds.observe(linkId, threadHashOf(body), resultKeysOf((body as Record<string, unknown>).input), beganAt);
           }).catch(() => {}).finally(() => { holdObservations.delete(observation); });
@@ -399,6 +416,9 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
     linkAdmissionKeyIds() {
       return new Set(readStoreForAdmission().links.map(link => link.apiKeyId));
     },
+    linkLeaseKeys() {
+      return leaseAdmissionKeys(readStoreForAdmission());
+    },
     onAuthenticatedCatalog(listener) {
       authenticatedCatalogListeners.add(listener);
       return () => { authenticatedCatalogListeners.delete(listener); };
@@ -407,9 +427,16 @@ export function createLinkListenerLifecycle<T>(deps: LinkListenerDeps = {}): Lin
       for (const listener of authenticatedCatalogListeners) listener(apiKeyId, routeProofId);
     },
     peerObservation: linkId => peers.get(linkId),
+    childAcpQuota: (linkId, now) => acpQuotas.status(linkId, now),
+    pruneChildAcpQuotas() {
+      let ids: ReadonlySet<string>;
+      try { ids = new Set(readStore(storePath).links.map(link => link.id)); } catch { return; }
+      acpQuotas.retain(ids);
+    },
     linkActivity: (linkId, now) => activity.snapshot(linkId, now),
     // Only the Home's link removal calls this: the link's sockets close and its holds go with it.
-    closeLinkSockets: linkId => { const closed = websocketGate.closeLink(linkId); holds.removeLink(linkId); websocketGate.forgetTransport(linkId); return closed; },
+    // The quota goes first: nothing after it can keep a removed link's report alive.
+    closeLinkSockets: linkId => { acpQuotas.forget(linkId); const closed = websocketGate.closeLink(linkId); holds.removeLink(linkId); websocketGate.forgetTransport(linkId); return closed; },
     linkTransport: linkId => websocketGate.transport(linkId),
     linkHolds: linkId => holds.summary(linkId),
     clearLinkHolds: linkId => holds.clear(linkId),

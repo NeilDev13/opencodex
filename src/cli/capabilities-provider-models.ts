@@ -3,13 +3,58 @@ import type { Capability } from "./capability-types";
 /** Existing provider/model handlers; local configuration operations deliberately have no routes. */
 export const PROVIDER_MODEL_CAPABILITIES: readonly Capability[] = [
   {
+    command: ["batch", "submit"], summary: "Submit independent text requests to the official OpenAI Batch API (opt-in; refuses agent-driven runs).",
+    usage: "ocx batch submit --model MODEL --prompt TEXT [--file FILE ...] [--dry-run [--output FILE]] [--json]",
+    routes: [], flags: [{"name":"--model","value":"string","summary":"Native Batch-capable OpenAI model."},{"name":"--prompt","value":"string","summary":"Shared instruction."},{"name":"--file","value":"string","summary":"Explicit UTF-8 file; repeat for independent items."},{"name":"--dry-run","value":"boolean","summary":"Preview without credentials or upload."},{"name":"--output","value":"string","summary":"With --dry-run, save the exact JSONL to a new private file."},{"name":"--json","value":"boolean","summary":"Print machine-readable results."}], mutates: true, json: "envelope",
+    bannerLines: ["ocx batch <sub>             Review, submit and retrieve asynchronous OpenAI Batch jobs"],
+  },
+  {
+    command: ["batch", "review"], summary: "Review an existing text-only Responses Batch JSONL file offline.",
+    usage: "ocx batch review --input FILE --project PROJECT [--json]",
+    routes: [], mutates: false, json: "envelope",
+    flags: [
+      { name: "--input", value: "string", required: true, summary: "UTF-8 Responses Batch JSONL file." },
+      { name: "--project", value: "string", required: true, summary: "OpenAI API project ID to bind to the review." },
+      { name: "--json", value: "boolean", summary: "Print the review receipt as JSON for approval." },
+    ],
+    details: ["The receipt records the SHA-256 of the exact bytes, item IDs, model, project, endpoint and completion window. Save it for approval.", "Review needs no configuration, credential or network access."],
+  },
+  {
+    command: ["batch", "approve"], summary: "Approve reviewed text requests for the specified OpenAI API project in an operator terminal.",
+    usage: "ocx batch approve --input FILE --receipt RECEIPT --project PROJECT [--dry-run] [--json]",
+    routes: [], mutates: true, json: "envelope",
+    flags: [
+      { name: "--input", value: "string", required: true, summary: "The exact JSONL file used for review." },
+      { name: "--receipt", value: "string", required: true, summary: "JSON receipt saved from batch review." },
+      { name: "--project", value: "string", required: true, summary: "OpenAI API project ID recorded in the receipt." },
+      { name: "--dry-run", value: "boolean", summary: "Check the input and review receipt offline." },
+      { name: "--json", value: "boolean", summary: "Print machine-readable results." },
+    ],
+    details: ["Paid approval uses the active official OpenAI API key in the operator's local OpenCodex configuration. Standard input and standard error must be attached to a non-agent terminal. The confirmation defaults to No, and --json can redirect standard output.", "The CLI rechecks both files after confirmation, pins upload and creation to the project, and makes one create attempt. Reconcile an unconfirmed create in the same project before considering a new submission."],
+  },
+  {
+    command: ["batch", "list"], summary: "Find OpenCodex batches in the same API project.",
+    usage: "ocx batch list [--project PROJECT] [--after BATCH_ID] [--json]",
+    routes: [], flags: [{"name":"--project","value":"string","summary":"Pin the read to this OpenAI API project."},{"name":"--after","value":"string","summary":"Cursor from the previous page."},{"name":"--json","value":"boolean","summary":"Print machine-readable results."}], mutates: false, json: "envelope",
+  },
+  {
+    command: ["batch", "status"], summary: "Read job state and request counts.",
+    usage: "ocx batch status BATCH_ID [--project PROJECT] [--json]",
+    routes: [], flags: [{"name":"--project","value":"string","summary":"Pin the read to this OpenAI API project."},{"name":"--json","value":"boolean","summary":"Print machine-readable results."}], mutates: false, json: "envelope",
+  },
+  {
+    command: ["batch", "results"], summary: "Read output and errors by input ID.",
+    usage: "ocx batch results BATCH_ID [--project PROJECT] [--json]",
+    routes: [], flags: [{"name":"--project","value":"string","summary":"Pin the read to this OpenAI API project."},{"name":"--json","value":"boolean","summary":"Print machine-readable results."}], mutates: false, json: "envelope",
+  },
+  {
     command: ["provider","add"],
     summary: "Add a provider locally or explicitly to the running proxy.",
-    usage: "ocx provider add <name> [--adapter <id>] [--base-url <url>] [--responses-path <path>] [--auth-mode <key|forward|oauth|local>] [--api-key <key>] [--api-key-transport <x-api-key|bearer>] [--default-model <id>] [--model <id> --text-only] [--google-tool-schema-policy <compatible|reject-lossy>] [--allow-private-network] [--set-default] [--force] [--sync | --live] [--json]",
+    usage: "ocx provider add <name> [--adapter <id>] [--base-url <url>] [--responses-path <path>] [--auth-mode <key|forward|oauth|local>] [--api-key <key>] [--api-key-transport <x-api-key|bearer>] [--default-model <id>] [--model <id> --text-only] [--google-tool-schema-policy <compatible|reject-lossy>] [--github-copilot-host <hostname>] [--allow-private-network] [--set-default] [--force] [--sync | --live] [--json]",
     routes: [{"method":"GET","path":"/api/providers"},{"method":"GET","path":"/api/provider-presets"},{"method":"POST","path":"/api/providers"}],
     mutates: true,
     json: "envelope",
-    flags: [{"name":"--adapter","value":"string","summary":"Required for a provider absent from the registry."},{"name":"--base-url","value":"string","summary":"Upstream URL; required for an unregistered provider."},{"name":"--api-key","value":"string","summary":"Legacy argv credential input; prefer the human-operated stdin account add-key workflow."},{"name":"--api-key-transport","value":"string","summary":"x-api-key or bearer."},{"name":"--default-model","value":"string","summary":"Default upstream model ID."},{"name":"--model","value":"string","summary":"Model for --text-only; requires that flag."},{"name":"--text-only","value":"boolean","summary":"Declare text-only input for --model or the default model."},{"name":"--google-tool-schema-policy","value":"string","summary":"Google adapter: compatible or reject-lossy."},{"name":"--allow-private-network","value":"boolean","summary":"Permit a private upstream network."},{"name":"--set-default","value":"boolean","summary":"Also select this provider as default."},{"name":"--force","value":"boolean","summary":"Replace an existing provider."},{"name":"--sync","value":"boolean","summary":"Local only: perform requested Codex sync, including in JSON mode; saved-but-unsynced failures remain nonzero."},{"name":"--json","value":"boolean","summary":"Emit the operation receipt as JSON."},{"name":"--live","value":"boolean","summary":"Use the selected running proxy; omission retains local configuration behavior."},{"name":"--responses-path","value":"string","summary":"Relative upstream Responses path; no scheme, query or fragment."},{"name":"--auth-mode","value":"string","summary":"Explicit key, forward, oauth or local auth mode."}],
+    flags: [{"name":"--adapter","value":"string","summary":"Required for a provider absent from the registry."},{"name":"--base-url","value":"string","summary":"Upstream URL; required for an unregistered provider."},{"name":"--api-key","value":"string","summary":"Legacy argv credential input; prefer the human-operated stdin account add-key workflow."},{"name":"--api-key-transport","value":"string","summary":"x-api-key or bearer."},{"name":"--default-model","value":"string","summary":"Default upstream model ID."},{"name":"--model","value":"string","summary":"Model for --text-only; requires that flag."},{"name":"--text-only","value":"boolean","summary":"Declare text-only input for --model or the default model."},{"name":"--google-tool-schema-policy","value":"string","summary":"Google adapter: compatible or reject-lossy."},{"name":"--github-copilot-host","value":"string","summary":"github-copilot only: github.com or a <tenant>.ghe.com host."},{"name":"--allow-private-network","value":"boolean","summary":"Permit a private upstream network."},{"name":"--set-default","value":"boolean","summary":"Also select this provider as default."},{"name":"--force","value":"boolean","summary":"Replace an existing provider."},{"name":"--sync","value":"boolean","summary":"Local only: perform requested Codex sync, including in JSON mode; saved-but-unsynced failures remain nonzero."},{"name":"--json","value":"boolean","summary":"Emit the operation receipt as JSON."},{"name":"--live","value":"boolean","summary":"Use the selected running proxy; omission retains local configuration behavior."},{"name":"--responses-path","value":"string","summary":"Relative upstream Responses path; no scheme, query or fragment."},{"name":"--auth-mode","value":"string","summary":"Explicit key, forward, oauth or local auth mode."}],
     details: ["Without --live, saves local configuration; --sync reports its actual disposition and needsSync, never fabricated client application. --live cannot be combined with --sync.","Live add reads the target roster and presets. An observed existing row requires --force; POST remains upsert, so the preflight is not atomic create-only protection.","Canonical OpenAI uses the target preset unchanged; transport/auth/model overrides are refused in live add. No local registry fallback when a needed target preset is missing.","Keep real credentials out of argv and agent transcripts; this does not authorize credential capture."],
   },
   {
@@ -41,12 +86,12 @@ export const PROVIDER_MODEL_CAPABILITIES: readonly Capability[] = [
   {
     command: ["provider","edit"],
     summary: "Patch an existing provider through the running proxy.",
-    usage: "ocx provider edit <name> [--adapter <id>] [--base-url <url>] [--default-model <id|->] [--auth-mode <key|forward|oauth|local|->] [--note <text|->] [--api-key-transport <x-api-key|bearer|->] [--headers <json|->] [--enabled <on|off>] [--live-models <on|off>] [--retain-models <id,id|->] [--model <id> --text-only] [--xai-chat <on|off>] [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->] [--json]",
-    routes: [{"method":"PATCH","path":"/api/providers"}],
+    usage: "ocx provider edit <name> [--adapter <id>] [--base-url <url>] [--default-model <id|->] [--auth-mode <key|forward|oauth|local|->] [--note <text|->] [--api-key-transport <x-api-key|bearer|->] [--headers <json|->] [--enabled <on|off>] [--live-models <on|off>] [--retain-models <id,id|->] [--model <id> --text-only] [--xai-chat <on|off>] [--allow-private-network <on|off>] [--model-context-tier <model=default|long_context>] [--github-copilot-host <hostname|->] [--upstream-http-version <http1.1|->] [--fast <on|off>] [--context-window <tokens|->] [--project <id|->] [--location <region|->] [--preserve-responses-reasoning <on|off|->] [--transient-retry <json|->] [--daybreak-model <id|->] [--model-context-window <model=tokens|model=-|->] [--openrouter-routing <json|->] [--model-openrouter-routing <model=json|model=-|->] [--auto-review-model <selector|->] [--auto-review-override <model=selector|model=-|->] [--restrict-to-local-interactive <on|off|->] [--quota-polling <on|off|->] [--account-pool-strategy <sticky-cache|round-robin|least-used|pinned|->] [--json]; ocx provider edit <name> --api-key-stdin [--json]",
+    routes: [{"method":"PATCH","path":"/api/providers"},{"method":"GET","path":"/api/providers/keys"},{"method":"POST","path":"/api/providers/keys"},{"method":"DELETE","path":"/api/providers/keys"}],
     mutates: true,
     json: "payload",
-    flags: [{"name":"--adapter","value":"string","summary":"Adapter ID."},{"name":"--base-url","value":"string","summary":"Upstream URL."},{"name":"--default-model","value":"string","summary":"Model ID; - clears."},{"name":"--auth-mode","value":"string","summary":"key, forward, oauth, local; - clears."},{"name":"--note","value":"string","summary":"Note; - clears."},{"name":"--api-key-transport","value":"string","summary":"x-api-key or bearer; - clears."},{"name":"--headers","value":"string","summary":"JSON object; - or JSON null clears."},{"name":"--enabled","value":"string","summary":"on or off."},{"name":"--live-models","value":"string","summary":"on or off."},{"name":"--retain-models","value":"string","summary":"Comma-separated IDs; - clears with null."},{"name":"--model","value":"string","summary":"Requires --text-only."},{"name":"--text-only","value":"boolean","summary":"Requires --model; declare text-only input."},{"name":"--xai-chat","value":"string","summary":"xai only: on uses Chat, off opts into Responses."},{"name":"--allow-private-network","value":"string","summary":"on or off."},{"name":"--model-context-tier","value":"string","summary":"Repeatable github-copilot model=default or model=long_context."},{"name":"--json","value":"boolean","summary":"Emit the management receipt."},{"name":"--upstream-http-version","value":"string","summary":"http1.1 pins HTTP/1.1; - clears the override."},{"name":"--fast","value":"string","summary":"on or off; false is an explicit edit."},{"name":"--context-window","value":"string","summary":"Positive safe integer provider context limit; - clears, zero is invalid."}],
-    details: ["At least one edit is required; only supplied fields are patched. update is an existing alias. Use provider show only for local state, not as proof of the live write.","Management errors use safe fixed provider diagnostics; catalog failures retain the saved receipt and a nonzero exit."],
+    flags: [{"name":"--adapter","value":"string","summary":"Adapter ID."},{"name":"--base-url","value":"string","summary":"Upstream URL."},{"name":"--default-model","value":"string","summary":"Model ID; - clears."},{"name":"--auth-mode","value":"string","summary":"key, forward, oauth, local; - clears."},{"name":"--note","value":"string","summary":"Note; - clears."},{"name":"--api-key-transport","value":"string","summary":"x-api-key or bearer; - clears."},{"name":"--headers","value":"string","summary":"JSON object; - or JSON null clears."},{"name":"--enabled","value":"string","summary":"on or off."},{"name":"--live-models","value":"string","summary":"on or off."},{"name":"--retain-models","value":"string","summary":"Comma-separated IDs; - clears with null."},{"name":"--model","value":"string","summary":"Requires --text-only."},{"name":"--text-only","value":"boolean","summary":"Requires --model; declare text-only input."},{"name":"--xai-chat","value":"string","summary":"xai only: on uses Chat, off opts into Responses."},{"name":"--allow-private-network","value":"string","summary":"on or off."},{"name":"--model-context-tier","value":"string","summary":"Repeatable github-copilot model=default or model=long_context."},{"name":"--github-copilot-host","value":"string","summary":"github-copilot only: github.com or a <tenant>.ghe.com host; - clears."},{"name":"--json","value":"boolean","summary":"Emit the management receipt."},{"name":"--upstream-http-version","value":"string","summary":"http1.1 pins HTTP/1.1; - clears the override."},{"name":"--fast","value":"string","summary":"on or off; false is an explicit edit."},{"name":"--context-window","value":"string","summary":"Positive safe integer provider context limit; - clears, zero is invalid."},{"name":"--project","value":"string","summary":"Google Cloud project ID; - clears."},{"name":"--location","value":"string","summary":"Google Cloud location; - clears."},{"name":"--api-key-stdin","value":"boolean","summary":"Replace the active API key with one read from piped stdin. Cannot be combined with other edits, and never takes the key as an argument."},{"name":"--preserve-responses-reasoning","value":"string","summary":"on or off: replay plaintext reasoning to a custom Responses endpoint; - clears."},{"name":"--transient-retry","value":"string","summary":"JSON policy with enabled, attempts, holdMaxMs or overloadBackoff. Replaces the whole policy; - clears."},{"name":"--daybreak-model","value":"string","summary":"openai only: concrete GPT model ID for Daybreak; - returns to Automatic."},{"name":"--model-context-window","value":"string","summary":"Repeatable model=tokens. model=- removes one model; - clears all."},{"name":"--openrouter-routing","value":"string","summary":"JSON object with order, only or allowFallbacks. Replaces the provider rule; - clears."},{"name":"--model-openrouter-routing","value":"string","summary":"Repeatable model=<json>. model=- removes one model; - clears all."},{"name":"--auto-review-model","value":"string","summary":"Provider-wide reviewer selector; - clears. Not available for openai."},{"name":"--auto-review-override","value":"string","summary":"Repeatable model=selector. model=- removes one model; - clears all. Not available for openai."},{"name":"--restrict-to-local-interactive","value":"string","summary":"Antigravity CLI (ACP) only: on or off; - clears."},{"name":"--quota-polling","value":"string","summary":"Antigravity CLI (ACP) only: on or off; - clears."},{"name":"--account-pool-strategy","value":"string","summary":"Antigravity CLI (ACP) only: sticky-cache, round-robin, least-used or pinned; - clears."}],
+    details: ["At least one edit is required; only supplied fields are patched. update is an existing alias. Use provider show only for local state, not as proof of the live write.","Management errors use safe fixed provider diagnostics; catalog failures retain the saved receipt and a nonzero exit.","A field value the CLI or the target refuses exits 2 and saves nothing.","--api-key-stdin uses the key pool endpoints. It activates the new key, confirms that, then removes the key that was active before; other pool keys stay. If a step after storing the key does not finish, it exits 1 and the JSON result has success:false with a problem code. It refuses environment and keychain references; use account add-key for those."],
   },
   {
     command: ["provider", "test"], summary: "Probe discovery connectivity or explicitly test one model completion.",
@@ -59,7 +104,14 @@ export const PROVIDER_MODEL_CAPABILITIES: readonly Capability[] = [
     command: ["provider", "quota"], summary: "Read provider quota reports, optionally refreshing them.",
     usage: "ocx provider quota [--refresh] [--json]", routes: [{ method: "GET", path: "/api/provider-quotas" }], mutates: false, json: "payload",
     flags: [{ name: "--refresh", value: "boolean", summary: "Request refresh=1; may contact providers and update cached observations." }, { name: "--json", value: "boolean", summary: "Emit the quota report." }],
-    details: ["Reads quota observations without changing operator settings. Cache misses may probe upstream even without --refresh; --refresh bypasses the cache and updates observations. This GET is not the POST account-refresh operation."],
+    details: ["Reads quota observations without changing operator settings. Cache misses may probe upstream even without --refresh; --refresh bypasses the cache and updates observations. This GET is not the POST account-refresh operation.",
+      "With an openai-apikey key, openaiPrepaidBalance reports the OpenAI API prepaid balance: status available with remaining USD and updatedAt, or status unavailable with a reason and no amount. billingUrl opens OpenAI Billing. Never read unavailable as zero."],
+  },
+  {
+    command: ["provider", "daybreak-models"], summary: "List concrete models confirmed for Daybreak Blue by eligible Codex login accounts.",
+    usage: "ocx provider daybreak-models [--json]",
+    routes: [{ method: "GET", path: "/api/providers/daybreak-models" }], mutates: false, json: "payload",
+    flags: [{ name: "--json", value: "boolean", summary: "Emit the confirmed model IDs as JSON." }],
   },
   {
     command: ["provider", "presets"], summary: "Read provider presets from the running proxy.",
@@ -183,6 +235,12 @@ export const PROVIDER_MODEL_CAPABILITIES: readonly Capability[] = [
     flags: [{ name: "--json", value: "boolean", summary: "Emit recentArrivals grouped by provider." }],
   },
   {
+    command: ["models", "acknowledge"], summary: "Clear chosen models, or all of one provider's models, from the recent arrivals.",
+    usage: "ocx models acknowledge (<provider/model>... | --provider <name>) [--json]", routes: [{ method: "GET", path: "/api/model-discovery" }, { method: "POST", path: "/api/model-discovery/acknowledge" }], mutates: true, json: "envelope",
+    flags: [{ name: "--provider", value: "string", summary: "Acknowledge every recent arrival of this provider; exclusive with named models." }, { name: "--json", value: "boolean", summary: "Emit acknowledged ids, the remaining count and the catalog outcome." }],
+    details: ["Names are the provider/model form printed by models new-arrivals, from one provider per command. A model that is not a recent arrival, or an unknown provider, is refused with exit 4 and nothing is changed.", "Acknowledging does not enable, disable or select a model. The list is read back, and an unconfirmed write exits 1. So does a failed, pending or degraded catalog refresh, although the arrivals are already cleared; run ocx sync instead of repeating the command."],
+  },
+  {
     command: ["models", "discover"], summary: "Re-fetch one provider's live model list now and report new arrivals.",
     usage: "ocx models discover <provider> [--json]", routes: [{ method: "POST", path: "/api/model-discovery/refresh" }], mutates: true, json: "payload",
     flags: [{ name: "--json", value: "boolean", summary: "Emit discovery status, newArrivals and recentArrivals." }],
@@ -217,9 +275,9 @@ export const PROVIDER_MODEL_CAPABILITIES: readonly Capability[] = [
   },
   {
     command: ["models", "shadow", "set"], summary: "Set the shadow-call model or enabled state.",
-    usage: "ocx models shadow set [model|-] [--enabled <on|off>] [--json]", routes: [{ method: "PUT", path: "/api/shadow-call-settings" }], mutates: true, json: "payload",
-    flags: [{ name: "--enabled", value: "string", summary: "on or off; takes a value." }, { name: "--json", value: "boolean", summary: "Emit the settings receipt." }],
-    details: ["At least a model or --enabled is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls."],
+    usage: "ocx models shadow set [model|-] [--enabled <on|off>] [--follow-conversation <provider=model,...|off>] [--json]", routes: [{ method: "PUT", path: "/api/shadow-call-settings" }], mutates: true, json: "payload",
+    flags: [{ name: "--enabled", value: "string", summary: "on or off; takes a value." }, { name: "--follow-conversation", value: "string", summary: "provider=model pairs, or off; takes a value." }, { name: "--json", value: "boolean", summary: "Emit the settings receipt." }],
+    details: ["At least a model, --enabled or --follow-conversation is required; - clears the model with an empty string. Enabling shadow calls can cause subsequent inference calls.", "--follow-conversation sends a helper call to the model mapped to the provider of its conversation's last ordinary turn; unknown conversations keep the fixed model."],
   },
   {
     command: ["models", "auto-review", "status"], summary: "Read the global auto-review model and enabled state.",

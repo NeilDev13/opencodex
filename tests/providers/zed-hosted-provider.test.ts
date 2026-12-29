@@ -864,7 +864,6 @@ describe("Zed OpenAI tool relay", () => {
       let step = await iterator.next();
       while (!step.done && step.value.type !== "tool_call_delta") step = await iterator.next();
       expect(step.done).toBe(false);
-      // Both calls are still open: a is mid-stream and b's arguments are buffered behind it.
       expect(budget.snapshot().activeCalls).toBeGreaterThan(0);
       await iterator.return(undefined);
       expect(budget.snapshot()).toMatchObject({ currentBytes: 0, activeCalls: 0 });
@@ -997,6 +996,28 @@ describe("Zed stream framing", () => {
       { type: "content_block_delta", delta: { text: "hi" } },
       { type: "message_stop" },
     ]);
+  });
+
+  test("a native terminal event keeps its own finish reason instead of a synthetic stop", async () => {
+    const xai = { choices: [{ delta: {}, finish_reason: "length" }] };
+    const google = { candidates: [{ finishReason: "MAX_TOKENS" }] };
+    for (const [provider, terminal] of [["x_ai", xai], ["google", google]] as const) {
+      for (const end of [`${JSON.stringify({ status: "stream_ended" })}\n`, "data: [DONE]\n", ""]) {
+        const frames = await translate([`${JSON.stringify({ event: terminal })}\n${end}`], provider);
+        expect(frames).toEqual([terminal]);
+      }
+    }
+    const emptyXai = { choices: [{ delta: { content: "hi" }, finish_reason: "" }] };
+    expect(await translate([`${JSON.stringify({ event: emptyXai })}\n${JSON.stringify({ status: "stream_ended" })}\n`], "x_ai"))
+      .toEqual([emptyXai, { choices: [{ delta: {}, finish_reason: "stop" }] }]);
+    const emptyGoogle = { candidates: [{ finishReason: "" }] };
+    expect(await translate([`${JSON.stringify({ event: emptyGoogle })}\n${JSON.stringify({ status: "stream_ended" })}\n`], "google"))
+      .toEqual([emptyGoogle, { candidates: [{ finishReason: "STOP" }] }]);
+    const usage = { choices: [], usage: { prompt_tokens: 10, completion_tokens: 5 } };
+    expect(await translate([`${JSON.stringify({ event: xai })}\n${JSON.stringify({ event: usage })}\n${JSON.stringify({ status: "stream_ended" })}\n`], "x_ai"))
+      .toEqual([xai, usage]);
+    expect(await translate([`${JSON.stringify({ event: xai })}\n${JSON.stringify({ status: "stream_ended" })}\n`], "anthropic"))
+      .toEqual([xai, { type: "message_stop" }]);
   });
 
   test("a malformed frame fails the stream instead of being skipped", async () => {

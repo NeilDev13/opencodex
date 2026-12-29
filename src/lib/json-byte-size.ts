@@ -1,6 +1,5 @@
 import { TRANSLATOR_MAX_TURN_BYTES, TranslatorBudgetExceededError } from "./translator-budget";
 
-/** Count one JSON string formed from parts without joining, serializing or encoding it. */
 export function jsonStringPartsUtf8Bytes(parts: readonly string[], limit = TRANSLATOR_MAX_TURN_BYTES): number {
   let bytes = 0;
   let highSurrogate = false;
@@ -31,8 +30,25 @@ export function jsonStringPartsUtf8Bytes(parts: readonly string[], limit = TRANS
   return bytes;
 }
 
-/** Measure plain JSON data without allocating its serialized string or UTF-8 copy. */
-export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES): number {
+/** Measure plain JSON data without allocating its serialized string or UTF-8 copy. The root is depth zero. */
+export function jsonUtf8Bytes(
+  value: unknown,
+  limit = TRANSLATOR_MAX_TURN_BYTES,
+  shape?: { maxDepth: number; maxNodes: number },
+): number {
+  return measureJson(value, limit, shape, true);
+}
+
+export function jsonUtf8BytesWithoutStringValues(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES): number {
+  return measureJson(value, limit, undefined, false);
+}
+
+function measureJson(
+  value: unknown,
+  limit: number,
+  shape: { maxDepth: number; maxNodes: number } | undefined,
+  countStringValues: boolean,
+): number {
   let bytes = 0;
   const add = (count: number) => {
     if (count > limit - bytes) throw new TranslatorBudgetExceededError("request_copies", limit);
@@ -64,9 +80,13 @@ export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES)
     | { readonly array: readonly unknown[]; index: number }
     | { readonly object: Record<string, unknown>; readonly keys: readonly string[]; index: number; first: boolean };
   const stack: Frame[] = [];
+  let nodes = 0;
   const visit = (item: unknown): void => {
+    if (shape && (++nodes > shape.maxNodes || stack.length > shape.maxDepth)) {
+      throw new RangeError("JSON data exceeds structural limits");
+    }
     if (item === null) { add(4); return; }
-    if (typeof item === "string") { string(item); return; }
+    if (typeof item === "string") { if (countStringValues) string(item); else add(2); return; }
     if (typeof item === "boolean") { add(item ? 4 : 5); return; }
     if (typeof item === "number") { add(Number.isFinite(item) ? String(item).length : 4); return; }
     if (Array.isArray(item)) { add(2); stack.push({ array: item, index: 0 }); return; }
@@ -85,8 +105,7 @@ export function jsonUtf8Bytes(value: unknown, limit = TRANSLATOR_MAX_TURN_BYTES)
       const index = frame.index++;
       if (index > 0) add(1);
       const element = frame.array[index];
-      if (element === undefined) add(4);
-      else visit(element);
+      visit(element ?? null);
       continue;
     }
     let field: unknown;

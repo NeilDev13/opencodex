@@ -1,10 +1,3 @@
-/**
- * Single-flight controller for storage cleanup policy runs.
- *
- * Manual, startup, and scheduled evaluations share one in-flight slot. Heavy
- * work (archive scan, FS cleanup, SQLite reconcile) runs in a Bun Worker so the
- * proxy event loop stays responsive.
- */
 import type { CleanupMode, CleanupResult } from "./cleanup";
 import { spawnWorker } from "../lib/worker-embed";
 import { resolveCodexHomeDir } from "../codex/home";
@@ -75,6 +68,8 @@ export interface PolicyJobTestHooks {
   runInProcess?: boolean;
   /** Expose GET /api/storage/cleanup-policy/test-stream for responsiveness tests. */
   enableTestStream?: boolean;
+  /** Test-only callback invoked after `executeJob`'s `finally` releases its mutation slot. */
+  onJobFinally?: () => void;
 }
 
 const WORKER_TIMEOUT_MS = 10 * 60 * 1000;
@@ -85,16 +80,26 @@ let activeWorker: Worker | null = null;
 let testHooks: PolicyJobTestHooks | null = null;
 /** Optional mirror so completed worker runs refresh the live server config. */
 let livePolicyApply: ((policy: PolicyRunResult["policy"]) => void) | undefined;
-/** Settles the active `runInWorker` promise (clears watchdog) before hard terminate. */
 let cancelActiveRun: (() => void) | null = null;
 /** Bumped on abort/reset so a late worker completion cannot clobber newer job state. */
 let runGeneration = 0;
 /** CODEX_HOME whose mutation slot this job holds (parent thread only). */
 let heldMutationLease: AdmissionLease | undefined;
 
-function releaseHeldMutationSlot(): void {
-  heldMutationLease?.release();
+function takeHeldMutationSlot(): AdmissionLease | undefined {
+  const lease = heldMutationLease;
   heldMutationLease = undefined;
+  return lease;
+}
+
+function releaseHeldMutationSlot(expected?: AdmissionLease): void {
+  if (expected !== undefined) {
+    if (heldMutationLease !== expected) return;
+    heldMutationLease = undefined;
+    expected.release();
+    return;
+  }
+  takeHeldMutationSlot()?.release();
 }
 
 export function setStorageCleanupPolicyJobLiveApply(
@@ -173,6 +178,7 @@ export async function resetStorageCleanupPolicyJobForTestsAsync(): Promise<void>
   cancelQueuedStorageWorkerSpawns();
   const worker = activeWorker;
   activeWorker = null;
+  const lease = takeHeldMutationSlot();
   inflight = null;
   testHooks = null;
   state = { status: "idle" };
@@ -182,7 +188,7 @@ export async function resetStorageCleanupPolicyJobForTestsAsync(): Promise<void>
     if (worker) await terminateStorageWorker(worker);
     await drainStorageWorkers();
   } finally {
-    releaseHeldMutationSlot();
+    lease?.release();
   }
 }
 
@@ -222,6 +228,7 @@ export async function abortStorageCleanupPolicyJobAsync(): Promise<void> {
   cancelQueuedStorageWorkerSpawns();
   const worker = activeWorker;
   activeWorker = null;
+  const lease = takeHeldMutationSlot();
   if (state.status === "running") {
     state = {
       ...state,
@@ -239,7 +246,7 @@ export async function abortStorageCleanupPolicyJobAsync(): Promise<void> {
     if (worker) await terminateStorageWorker(worker);
     await drainStorageWorkers();
   } finally {
-    releaseHeldMutationSlot();
+    lease?.release();
   }
 }
 
@@ -385,6 +392,7 @@ function runInWorker(opts: RequestPolicyRunOptions & { blockMs?: number; workerL
 
 async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
   const generation = ++runGeneration;
+  const onJobFinally = testHooks?.onJobFinally;
   const codexHome = opts.codexHome ?? resolveCodexHomeDir();
   const gate = tryBeginStorageMutation("policy", codexHome);
   if (!gate.acquired) {
@@ -401,6 +409,7 @@ async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
     if (testHooks?.runInProcess) {
       // Dynamic import keeps the sync engine out of the hot path for the default Worker mode.
       const { runStorageCleanupPolicy } = await import("./policy");
+      if (generation !== runGeneration) return;
       result = runStorageCleanupPolicy({
         reason: opts.reason,
         force: opts.force === true,
@@ -424,13 +433,11 @@ async function executeJob(opts: RequestPolicyRunOptions): Promise<void> {
     if (err instanceof StorageWorkerAdmissionBusyError) applyMutationBusy();
     else applyFailed(err instanceof Error ? err.message : "worker_failed");
   } finally {
-    releaseHeldMutationSlot();
+    releaseHeldMutationSlot(gate.lease);
+    onJobFinally?.();
   }
 }
 
-/**
- * Start a cleanup evaluation if idle. Returns immediately; poll GET for outcome.
- */
 export function requestStorageCleanupPolicyRun(
   opts: RequestPolicyRunOptions,
 ): { accepted: true; state: PolicyJobState } | { accepted: false; error: "already_running"; state: PolicyJobState } {

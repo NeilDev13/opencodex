@@ -13,20 +13,24 @@ describe("Google Gemini API preset (ai.google.dev models, deprecations and prici
   const google = getProviderRegistryEntry("google")!;
 
   test("defaults to the replacement Google names for the retired 3.5 Flash endpoint", () => {
-    // gemini-3.5-flash is no longer offered in AI Studio; its endpoint routes to gemini-3.6-flash.
     expect(google.defaultModel).toBe("gemini-3.6-flash");
   });
 
-  test("seeds every GA Gemini 4 model and drops the two redirected Flash ids from the picker", () => {
-    for (const id of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon"]) {
+  test("seeds the current Gemini 4 picker and keeps Argon metadata for compatibility", () => {
+    for (const id of ["gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-carbon"]) {
       expect(google.models).toContain(id);
       expect(google.modelContextWindows?.[id]).toBe(1_048_576);
       expect(google.modelInputModalities?.[id]).toEqual(["text", "image"]);
       expect(google.modelReasoningEfforts?.[id]?.length).toBeGreaterThan(0);
     }
+    expect(google.models).not.toContain("gemini-4-argon");
+    expect(google.modelContextWindows?.["gemini-4-argon"]).toBe(1_048_576);
+    expect(google.modelInputModalities?.["gemini-4-argon"]).toEqual(["text", "image"]);
+    expect(google.modelReasoningEfforts?.["gemini-4-argon"]).toEqual(["low", "medium", "high"]);
+    expect(google.modelReasoningEfforts?.["gemini-helium"]).toEqual(["minimal", "low", "medium", "high", "xhigh"]);
+    expect(google.modelDefaultReasoningEfforts?.["gemini-helium"]).toBe("high");
     expect(google.models).not.toContain("gemini-3.5-flash");
     expect(google.models).not.toContain("gemini-3.7-flash");
-    // Saved selections of the redirected ids keep their metadata.
     expect(google.modelContextWindows?.["gemini-3.5-flash"]).toBeDefined();
     expect(google.modelContextWindows?.["gemini-3.7-flash"]).toBeDefined();
   });
@@ -45,6 +49,32 @@ describe("Google Gemini API preset (ai.google.dev models, deprecations and prici
       expect(row?.cost4).toEqual(list);
       expect(row?.source).toContain("through 2026-11-30");
     }
+  });
+});
+
+describe("Mistral 5 Flash and Nano (docs.mistral.ai model pages, 2026-12-17)", () => {
+  const mistral = getProviderRegistryEntry("mistral")!;
+  const models = ["mistral-5-flash", "mistral-5-0-flash", "mistral-5-nano", "mistral-5-0-nano"];
+
+  test("seeds both documented aliases with the same context, output, image and effort contract", () => {
+    expect(mistral.defaultModel).toBe("codestral-latest");
+    for (const model of models) {
+      expect(mistral.modelContextWindows?.[model]).toBe(1_000_000);
+      expect(mistral.modelMaxOutputTokens?.[model]).toBe(256_000);
+      expect(mistral.modelInputModalities?.[model]).toEqual(["text", "image"]);
+      expect(mistral.modelReasoningEfforts?.[model]).toEqual(["low", "medium", "high"]);
+    }
+  });
+});
+
+describe("Muse Ember 1.1 (dev.meta.ai/docs/muse-ember, 2026-12-22)", () => {
+  test.each(["meta-model", "meta-muse"])("%s seeds the documented Ember contract", providerId => {
+    const entry = getProviderRegistryEntry(providerId)!;
+    expect(entry.models).toContain("muse-ember-1.1");
+    expect(entry.modelContextWindows?.["muse-ember-1.1"]).toBe(1_048_576);
+    expect(entry.modelMaxOutputTokens?.["muse-ember-1.1"]).toBe(524_288);
+    expect(entry.modelReasoningEfforts?.["muse-ember-1.1"]).toEqual(["minimal", "low", "medium", "high", "xhigh", "max"]);
+    expect(entry.modelDefaultReasoningEfforts?.["muse-ember-1.1"]).toBe("max");
   });
 });
 
@@ -81,7 +111,6 @@ describe("GLM-5.4 on the Z.ai / BigModel Coding Plan (docs.z.ai glm-5.4 + devpac
     for (const model of ids) {
       expect(row.models).toContain(model);
       expect(row.modelContextWindows?.[model]).toBe(context);
-      // Upstream input modality: video / image / text / file. Never through the vision sidecar.
       expect(row.modelInputModalities?.[model]).toEqual(["text", "image"]);
       expect(row.noVisionModels ?? []).not.toContain(model);
       expect(row.modelReasoningEfforts?.[model]).toEqual(["low", "high", "max"]);
@@ -148,7 +177,6 @@ describe("DeepSeek first-party seed (api-docs.deepseek.com create-chat-completio
 describe("OpenRouter seed (openrouter.ai/api/v1/models, 2026-11-26)", () => {
   test("seeds only OpenAI slugs OpenRouter's public catalog lists", () => {
     const openrouter = getProviderRegistryEntry("openrouter")!;
-    // OpenAI documents bare gpt-5.6 as an alias of gpt-5.6-sol; OpenRouter lists only the tiers.
     expect(openrouter.models).not.toContain("openai/gpt-5.6");
     for (const id of ["openai/gpt-5.6-sol", "openai/gpt-5.6-terra", "openai/gpt-5.6-luna", "openai/gpt-6.2-sol", "openai/gpt-6.2-astra"]) {
       expect(openrouter.models).toContain(id);
@@ -172,10 +200,13 @@ describe("Cursor fallback seed (cursor.com/docs/models/gemini-4-neon, 2026-11-26
 describe("saved static rosters follow the refreshed seeds without losing an id the operator could have selected", () => {
   type Row = Record<string, unknown>;
   const refresh = (provider: string, row: Row) => {
+    const before = structuredClone(row);
     const config = { providers: { [provider]: row } } as unknown as OcxConfig;
     const first = projectStartupConfigRepairs(config);
     const again = projectStartupConfigRepairs(structuredClone(first.config));
-    return { changed: first.changed, row: first.config.providers![provider]! as Row, idempotent: !again.changed };
+    const after = first.config.providers![provider]! as Row;
+    // Compare the row itself: the projection also reports a change when it only records its one-time marker.
+    return { changed: !Bun.deepEquals(after, before, true), row: after, idempotent: !again.changed };
   };
 
   test.each(["deepseek-chat", "deepseek-reasoner", "deepseek-flash"])("DeepSeek's historical seed keeps %s as default and in the list", defaultModel => {
@@ -196,9 +227,47 @@ describe("saved static rosters follow the refreshed seeds without losing an id t
     expect(changed).toBe(true);
     expect(idempotent).toBe(true);
     expect(row.defaultModel).toBe("gemini-3.5-flash");
-    for (const id of [...before, "gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon"]) expect(row.models).toContain(id);
+    for (const id of [...before.filter(id => id !== "gemini-4-argon"), "gemini-4-neon", "gemini-4-hydrogen", "gemini-helium", "gemini-4-carbon"]) expect(row.models).toContain(id);
+    expect(row.models).not.toContain("gemini-4-argon");
     expect((row.modelContextWindows as Record<string, number>)["gemini-4-neon"]).toBe(1_048_576);
+    expect((row.modelContextWindows as Record<string, number>)["gemini-helium"]).toBe(1_048_576);
     expect((row.modelDefaultReasoningEfforts as Record<string, string>)["gemini-4-hydrogen"]).toBe("high");
+    expect((row.modelDefaultReasoningEfforts as Record<string, string>)["gemini-helium"]).toBe("high");
+  });
+
+  test("the immediately previous Google seeds gain gemini-helium without disturbing hand-edited lists or custom destinations", () => {
+    const fresh261126 = ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "gemini-4-argon", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3.5-flash-lite", "gemini-3.1-pro-preview"];
+    const migrated261126 = [...fresh261126, "gemini-3.5-flash", "gemini-3.7-flash"];
+
+    const fresh = refresh("google", {
+      adapter: "google", baseUrl: "https://generativelanguage.googleapis.com", models: [...fresh261126],
+      modelContextWindows: {}, modelDefaultReasoningEfforts: {},
+    });
+    expect(fresh.changed).toBe(true);
+    expect(fresh.idempotent).toBe(true);
+    expect(fresh.row.models).toEqual(getProviderRegistryEntry("google")!.models);
+    expect(fresh.row.models).not.toContain("gemini-3.5-flash");
+    expect(fresh.row.models).not.toContain("gemini-3.7-flash");
+    expect((fresh.row.modelContextWindows as Record<string, number>)["gemini-helium"]).toBe(1_048_576);
+    expect((fresh.row.modelDefaultReasoningEfforts as Record<string, string>)["gemini-helium"]).toBe("high");
+
+    const retained = refresh("google", {
+      adapter: "google", baseUrl: "https://generativelanguage.googleapis.com", models: [...migrated261126], defaultModel: "gemini-3.5-flash",
+      modelContextWindows: {}, modelDefaultReasoningEfforts: {},
+    });
+    expect(retained.changed).toBe(true);
+    expect(retained.idempotent).toBe(true);
+    expect(retained.row.models).toContain("gemini-helium");
+    expect(retained.row.models).toContain("gemini-3.5-flash");
+    expect(retained.row.models).toContain("gemini-3.7-flash");
+    expect((retained.row.modelContextWindows as Record<string, number>)["gemini-helium"]).toBe(1_048_576);
+    expect((retained.row.modelDefaultReasoningEfforts as Record<string, string>)["gemini-helium"]).toBe("high");
+
+    const handEditedSeed = fresh261126.filter(id => id !== "gemini-4-argon");
+    for (const models of [handEditedSeed.slice(1), [...handEditedSeed].reverse(), [...handEditedSeed, "custom-gemini"]]) {
+      expect(refresh("google", { adapter: "google", baseUrl: "https://generativelanguage.googleapis.com", models }).changed).toBe(false);
+    }
+    expect(refresh("google", { adapter: "google", baseUrl: "https://gateway.example/v1", models: [...fresh261126] }).changed).toBe(false);
   });
 
   const glmBefore = ["glm-5.3", "glm-5.3[1m]", "glm-5.3-flash", "glm-5.2", "glm-5.2[1m]", "glm-5.1", "glm-5", "glm-4.6"];

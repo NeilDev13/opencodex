@@ -19,9 +19,10 @@ import {
   type ReadyLive,
   type ReadyProbe,
 } from "../../src/cli/ready";
+import { getConfigDir } from "../../src/config";
+import { windowsStopCanonicalPaths } from "../../src/service/windows-checked-stop-live";
 import { repoPath } from "../helpers/repo-root";
 
-// ── parseReadyArgs ────────────────────────────────────────────────────────────
 
 describe("parseReadyArgs", () => {
   function ok(args: ReadyArgs, json: boolean, wait: boolean, timeoutSeconds: number): void {
@@ -105,7 +106,6 @@ describe("parseReadyArgs", () => {
   });
 });
 
-// ── runReady over injected io ─────────────────────────────────────────────────
 
 function captureIo(): { io: ReadyIo; out: string[] } {
   const out: string[] = [];
@@ -140,7 +140,6 @@ describe("runReady single probe (no --wait)", () => {
     expect(code).toBe(0);
     const parsed = JSON.parse(out.join(""));
     expect(parsed).toEqual({ ready: true, status: "ready", pid: 4242, port: 10100 });
-    // Sanitized: no urls/paths/errors/provider data.
     expect(JSON.stringify(parsed)).not.toContain("http");
     expect(JSON.stringify(parsed)).not.toContain("error");
   });
@@ -333,7 +332,6 @@ describe("runReady --wait (single bounded loop, deterministic)", () => {
     );
     expect(code).toBe(1);
     const parsed = JSON.parse(out.join(""));
-    // Foreign/invalid bodies never promote to pending; status stays unreachable.
     expect(parsed.status).toBe("unreachable");
     expect(parsed.ready).toBe(false);
   });
@@ -515,12 +513,6 @@ describe("runReady --wait deadline correctness", () => {
     }
   });
 
-  // ── hard-deadline I/O gating (P1) ────────────────────────────────────────────
-  // The deadline must gate I/O, not just sleeps. Before EVERY discovery and
-  // EVERY probe the loop computes remaining = deadline - now() and refuses to
-  // start that I/O when it is non-positive; after each awaited discovery/probe
-  // it re-reads the clock and a reached/exceeded deadline wins (code 1). No
-  // second discovery/probe may start once the deadline is reached.
   test("deadline already expired before first I/O → finds=0, probes=0, code 1", async () => {
     const { io, out } = captureIo();
     let findCalls = 0;
@@ -634,14 +626,6 @@ describe("runReady --wait deadline correctness", () => {
   });
 });
 
-// ── handleStart readinessGate wiring (source-level integration guard) ─────────
-// A bounded source-level assertion reading ONLY src/cli/index.ts. It verifies
-// that the SAME identifier `readinessGate` is (1) created in handleStart via
-// createReadinessGate(), (2) passed to startServer in the retry path, and
-// (3) passed to reconcileClientStartupBeforeReady before that helper gives a
-// deferred gate through catalog observation to syncCodexOnStartIfEnabled. The successful transition is held
-// until the Claude roster fence settles; this source guard complements the
-// executable delayed-roster test in tests/claude-integration/claude-agent-startup-sync.test.ts.
 describe("handleStart readinessGate wiring (source-level)", () => {
   const cliSource = readFileSync(repoPath("src/cli/index.ts"), "utf8");
 
@@ -688,14 +672,6 @@ describe("handleStart readinessGate wiring (source-level)", () => {
   });
 });
 
-// ── P1: ready pre-parse before maybeAutoRestoreCodexShimAsync (source-level) ────────
-// `ocx ready` must reject invalid arguments with exit 64 BEFORE the global
-// maybeAutoRestoreCodexShimAsync preflight (or any discovery/probe/filesystem-capable
-// step) runs. These source-level guards pin that ordering and the single-parse
-// contract so a future edit cannot silently move parsing back into handleReady
-// or after auto-restore. The head block lives in src/cli/root.ts (Phase 1 of the
-// CLI deepening); the dispatch switch stays in src/cli/index.ts. No
-// subprocess/network/HOME is used.
 describe("ready pre-parse before maybeAutoRestoreCodexShimAsync (source-level, P1)", () => {
   const rootSource = readFileSync(repoPath("src/cli/root.ts"), "utf8");
   const cliSource = readFileSync(repoPath("src/cli/index.ts"), "utf8");
@@ -737,9 +713,6 @@ describe("ready pre-parse before maybeAutoRestoreCodexShimAsync (source-level, P
     const body = rest.slice(0, bodyEnd === -1 ? undefined : bodyEnd);
     expect(body).not.toContain("parseReadyArgs");
     expect(body).toContain("runReady");
-    // The normal ready result must propagate through dispatchCommand to the
-    // single top-level process.exit — handleReady must return runReady's code,
-    // not call process.exit itself (CodeRabbit #1455).
     expect(body).toContain("return runReady(args)");
     expect(body).not.toContain("process.exit");
   });
@@ -761,21 +734,12 @@ describe("ready pre-parse before maybeAutoRestoreCodexShimAsync (source-level, P
     // The ready runner is followed by the provider runner; slice to that key.
     const nextCaseIdx = dispatchSource.indexOf("provider: async", readyCaseIdx + 1);
     const caseBody = dispatchSource.slice(readyCaseIdx, nextCaseIdx === -1 ? undefined : nextCaseIdx);
-    // Passes the stashed readyArgs; fail-closed guard exits 64 with NO I/O if
-    // the impossible state (missing pre-parsed args) ever occurs. Phase 4 made
-    // the runner return 64; index.ts turns the returned code into process.exit.
     expect(caseBody).toContain("readyArgs");
     expect(caseBody).toContain("handleReady");
     expect(caseBody).toContain("return 64");
   });
 });
 
-// ── P1: invalid matrices never reach discovery/probe (counters) ───────────────
-// parseReadyArgs is pure (no I/O), and runReady only accepts already-valid
-// ReadyArgs. So an invalid matrix exits 64 in the pre-parse block and can never
-// reach runReady's findLive/probe. The valid counterpart below exercises
-// find/probe exactly once, confirming the ONLY path to discovery/probe is
-// valid-args → runReady. No subprocess/network/HOME.
 describe("invalid ready matrices never invoke findLive/probe (P1 counters)", () => {
   const invalidMatrices: string[][] = [
     ["--timeout", "5"],
@@ -849,11 +813,6 @@ describe("runReady production findLiveProxy deadline wiring (source-level)", () 
   });
 });
 
-// ── handleStart service-wrapper exit guard (source-level) ─────────────────────
-// #764 follow-up: in OCX_SERVICE context a healthy proxy from ANY source must
-// end handleStart with the intentional stay-out code, so the service wrapper
-// does not respawn every 5s against a listener it can never
-// claim. Source-level pin so a future edit cannot drop the guard silently.
 describe("handleStart OCX_SERVICE exit guard (source-level)", () => {
   const cliSource = readFileSync(repoPath("src/cli/index.ts"), "utf8");
 
@@ -885,19 +844,14 @@ describe("handleStart OCX_SERVICE exit guard (source-level)", () => {
   });
 
   test("wrapper kill matches the canonical paths of THIS installation, not bare filenames", () => {
-    // Review follow-up: matching by bare filename would force-terminate a
-    // wrapper from another OpenCodex home (or any process whose command line
-    // merely contains the name). The kill must target the exact canonical
-    // paths windowsServiceScriptPath()/windowsLauncherVbsPath() produce.
-    // Since #7771 the stop binds wrappers through the checked stop's binding rule, whose
-    // path set is exactly these canonical paths (tests/windows/windows-stop-binding.test.ts
-    // covers other homes, substrings and image names).
-    const live = readFileSync(repoPath("src/service/windows-checked-stop-live.ts"), "utf8");
-    const paths = live.match(/export function windowsStopCanonicalPaths\(\)[\s\S]*?\n}/);
-    expect(paths, "windowsStopCanonicalPaths body must exist").not.toBeNull();
-    expect(paths![0]).toContain("return [windowsLauncherVbsPath(), windowsServiceScriptPath()];");
-    // Bare wrapper filenames must NOT be the match target.
-    expect(live).not.toMatch(/\$pats = @\('opencodex-service\.cmd'\)/);
+    // A stop must never bind by basename or reach a different OpenCodex home.
+    // Keep both launcher generations so existing tasks remain identifiable after an upgrade.
+    const home = getConfigDir();
+    expect(windowsStopCanonicalPaths().sort()).toEqual([
+      join(home, "opencodex-service-launcher.vbs"),
+      join(home, "opencodex-service-launcher.js"),
+      join(home, "opencodex-service.cmd"),
+    ].sort());
   });
 
   test("wrapper kill requires the canonical path as a complete command-line token", () => {

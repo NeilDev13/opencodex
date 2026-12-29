@@ -71,6 +71,8 @@ ocx eject back
 
 這是範圍很廣且具破壞性的重新標記：所有含有使用者訊息且目前標記為 `opencodex` 的 thread 都會改標為 `openai`，`exec` 會正規化為 `cli`，並設定 event marker。正常的專用 provider 歷史也包含在內。請先備份狀態，而且只有在確實需要這個完整範圍時才執行。
 
+如果某個討論串的歷史記錄只剩 `.jsonl.zst` 檔案、最後一筆記錄末尾沒有換行字元，或從檔案末端讀取最多 16 MiB 仍無法判定末端記錄的格式，預先檢查會回報 `history_rollout_uninspectable`，並在變更標籤前停止。請保留現有檔案。此指令不會重建行動應用程式的對話索引。
+
 ### `ocx recover-history --ocx-compaction <thread-id> --yes`
 
 在透過原生 Codex 恢復曾由路由提供方壓縮的工作前，修復該工作的歷史記錄。此命令依 UUID 精確選取一個工作，先儲存私有的逐位元組備份，然後只把 OpenCodeX 自有的 `ocx1:`/`ocx2:` 壓縮狀態轉換成原生 Codex 可重播的普通摘要。原生加密內容與其他工作不會變更。執行前請關閉所選工作；若 rollout 在處理期間發生變化，復原會停止且不會取代原始檔案。
@@ -82,6 +84,8 @@ ocx eject back
 當 `ocx uninstall` 以 root 身分或在已提升（系統管理員）權限的 Windows 提示字元中執行時，會先確認其他帳號無法變更設定目錄、其上層目錄以及其中的任何目錄，並確認設定目錄內沒有指向其外部的連結（在 Windows 上則是完全沒有連結）。只要有一項不符合，解除安裝就會在做出任何變更之前停止並說明原因。請以擁有設定目錄的帳號、不使用 `sudo` 或系統管理員權限執行 `ocx uninstall`，或將這些目錄限制為僅該帳號可寫入並移除此類連結，然後再次執行。在無法判斷提示字元是否已提升權限的 Windows ARM64 上也會進行相同檢查；若檢查無法完成，請先停止 opencodex，再手動移除設定目錄。
 
 若某個已記錄項目在設定目錄內的上層目錄是連結（符號連結或連接點），該項目會保留原樣並列為剩餘路徑，本次執行以部分解除安裝結束。將該連結換成實際目錄或將其移除後，再次執行 `ocx uninstall` 即可完成。
+
+如果對用戶端設定的變更被中斷且無法處理，例如用戶端目錄不存在，或變更由較新版本的 opencodex 寫入，解除安裝會保留設定目錄，並列出用戶端與原因。各種情況的安全處理方式請參閱[中斷的變更](/zh-tw/guides/integrations/#interrupted-changes)。
 
 ## 狀態與健康
 
@@ -164,9 +168,9 @@ ocx status --json
 
 ### `ocx doctor`
 
-執行唯讀環境與連線診斷：狀態路徑與檔案系統類型、WSL 雙重安裝、代理環境／設定、ChatGPT 可達性、Codex plugin 與專案設定警告，以及待處理的歷史遷移。Codex app-home 定向區段也會偵測窄義的 Windows Orca runtime-home 不符，並在適用時說明服務遷移。此診斷顯示的路徑會遮罩 OS 使用者名稱。Doctor 印出修復提示但不套用它們。
+執行唯讀環境與連線診斷：狀態路徑與檔案系統類型、WSL 雙重安裝、代理環境／設定、ChatGPT 可達性、Codex plugin 與專案設定警告，以及待處理的歷史遷移。Codex app-home 定向區段也會偵測窄義的 Windows Orca runtime-home 不符，並在適用時說明服務遷移。此診斷顯示的路徑會遮罩 OS 使用者名稱。Doctor 印出修復提示但不套用它們。Windows 上有一個例外：當 Windows 拒絕開啟由 OpenCodex 寫入的檔案時，**Private files** 區段會還原該檔案的權限，不會變更其內容。詳情請參閱英文頁面 [Windows File Permissions](/troubleshooting/windows-acl-timeouts/#a-private-file-cannot-be-opened)。
 
-**OAuth 可靠度** 區段回報憑證儲存是否可寫、是否可在 `OPENCODEX_HOME` 下建立 refresh single-flight／lock 檔案、非健康的 OAuth 或 Codex pool 帳號（遮罩 id）及其恢復 `Action:`，以及一個關於 Codex forward path 不偽造官方客戶端中繼資料的靜態 OK。Doctor 永不變更憑證或套用修復。
+**OAuth 可靠度** 區段回報憑證儲存是否可寫、是否可在 `OPENCODEX_HOME` 下建立 refresh single-flight／lock 檔案、非健康的 OAuth 或 Codex pool 帳號（遮罩 id）及其恢復 `Action:`，以及一個關於 Codex forward path 不偽造官方客戶端中繼資料的靜態 OK。Doctor 永不變更憑證的內容。除上述 Windows 檔案權限外，也不會套用其他修復。
 
 ## 目錄同步
 
@@ -229,7 +233,7 @@ macOS 代理使用 `ProcessType=Interactive`，避免預設 daemon 類別的 CPU
 | 子指令 | 動作 |
 | --- | --- |
 | 無 | 服務不存在時安裝並啟動；已存在時執行 `repair`。正常的 Windows 工作排程器定義會沿用；過時的定義可能會重新註冊並需要提高權限。 |
-| `install` | 建立並啟動服務。註冊它，在 Windows 上需要提高權限。 |
+| `install` | 建立並啟動服務。Windows 工作排程器會先使用目前的權限註冊新工作。 |
 | `repair` | 就地重新整理已安裝的服務。在 macOS 上，僅在有變更時才重新載入 launchd，因此正常且未變更的工作會繼續執行，repair 不會造成中斷。在 Linux 和 Windows 上會重啟服務；正常的 Windows 工作排程器定義會沿用，過時的定義可能會重新註冊並需要提高權限。 |
 | `restart` | 執行相同的重新整理，並在所有平台上保證重啟。在 macOS 上，未變更且已載入的工作會就地 kickstart。不是 `repair` 的別名。 |
 | `start` | 啟動已安裝的服務。 |
@@ -266,7 +270,11 @@ ocx service uninstall
 
 在 Windows 上，`ocx service status` 將 Task Scheduler 註冊與身分驗證過的 OpenCodex 代理可達性分開回報。它不印出本地化的 `schtasks` 表格，使摘要在各 Windows code page 中保持可讀。
 
-在 Windows 上，建立 Task Scheduler 項目需要提高權限。可識別的本地化存取拒絕文字保持既有的指引路徑。若該文字不可讀，後備方案需要擁有的指令形式 `/create /tn opencodex-proxy /xml <non-empty-path> /f`、狀態 1，以及確認的非提高 token；儀表板的 Startup Safety 動作隨後可自動請求 UAC。若該後備無法判斷 token 狀態，則保留原始排程器錯誤。外部工作與操作永不發出自動提高標記。請核准儀表板 UAC 提示，或在提高的 PowerShell 視窗中重新執行 `ocx service install`。
+在 Windows 上使用工作排程器全新安裝時，CLI 會先嘗試以目前的權限註冊工作。如果存取遭拒，可在以系統管理員身分開啟的 PowerShell 中執行 `ocx service install --scheduler`，或執行 `ocx service install --scheduler --allow-uac`，允許 Windows 詢問是否提升權限。省略這個選項時，註冊工作與安裝失敗後的清理都不會觸發 UAC 提示。如果復原時嘗試刪除工作，且可以驗證刪除結果，CLI 會回報工作是否仍在排程器中註冊。每次安裝失敗後，請先執行 `ocx service status` 查看狀態，再重試。這個選項僅適用於明確執行的工作排程器 `service install` 命令。提升權限仍須核准，安裝也可能失敗。
+
+如果 Windows 工作排程器中沒有 OpenCodex 的工作，OpenCodex 會在不加 `/f` 的情況下註冊工作。`ocx service install` 辨識出存取遭拒時會回報錯誤，不會顯示 UAC 提示。在儀表板中為工作排程器選取**安裝**會執行 `ocx service install --allow-uac`，讓 CLI 得以在 Windows 拒絕註冊時要求提升權限。
+
+使用 `/f` 取代自己的既有工作時，如果確認程序尚未提升權限，OpenCodex 也可以將結束代碼 1 判定為存取遭拒。儀表板只會針對**安裝**另外嘗試提升權限並重試。**修復**會自行處理所需的權限提升。
 
 如果啟動時回報 `another process owns the runtime mutation lease`，或 `ocx service status` 顯示 `Runtime mutation lease busy`，表示即使代理沒有在執行，這個租約也正在阻擋啟動或服務變更。訊息中包含鎖定路徑、記錄的 PID、該 PID 目前是否存活、可取得時的執行檔名稱，以及租約已持有的時間。程序身分未經驗證：PID 可能已被重複使用，因此存活狀態與執行檔名稱描述的是目前占用該 PID 的程序。請等待作業結束後再試；不要只憑這個 PID 刪除鎖定或停止程序。當租約時間超過 30 秒且記錄的 PID 已不再存活時，之後的變更作業可以回收這個過期租約；`ocx service status` 只會檢查它，不會回收。
 
@@ -341,4 +349,4 @@ ocx update --tag preview
 
 ## Remote Hub 用戶端生命週期
 
-使用 `ocx connect <url> --pairing-code-stdin`、`ocx connect status`、`ocx sync` 與 `ocx connect rotate --pairing-code-stdin`。`ocx disconnect` 可離線還原本機狀態，但不會撤銷 hub 金鑰。仍連線時，`ocx connect revoke --admin-token-stdin` 會撤銷已保存的 `apiKeyId`；中斷後請使用 hub 的 **連線 → API 金鑰**。秘密值只能透過 stdin 傳遞，不能放入 argv。
+使用 `ocx connect <url> --pairing-code-stdin`、`ocx connect status`、`ocx sync` 與 `ocx connect rotate --pairing-code-stdin`。`ocx disconnect` 可離線還原本機狀態，但不會撤銷 hub 金鑰。仍連線時，`ocx connect revoke --admin-token-stdin` 會撤銷已保存的 `apiKeyId`；中斷後請使用 hub 的 **路由 → API 金鑰**。秘密值只能透過 stdin 傳遞，不能放入 argv。

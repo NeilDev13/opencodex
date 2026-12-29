@@ -49,7 +49,7 @@ ocx claude
 | `CLAUDE_CODE_AUTO_COMPACT_WINDOW` | 自动上下文压缩阈值（默认 `829800`）；仅在启用自动上下文时注入 |
 | `ANTHROPIC_MODEL` | `claudeCode.model`（可选） |
 | `ANTHROPIC_DEFAULT_HAIKU_MODEL` | `claudeCode.tierModels.haiku ?? claudeCode.smallFastModel`（可选，也包括旧版 `ANTHROPIC_SMALL_FAST_MODEL`） |
-| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。使用订阅在本地启动时，如果启用了 `nativePassthrough`，且上下文计量模式为 1M（默认），符合自动标记条件的未设置槽位会填入原生 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`。Fable 在 Claude Code 2.1.290 或更高版本中使用 `claude-fable-5-2[1m]`，版本较低或未知时使用 `claude-fable-5-1[1m]`。将 `claudeCode.contextAccounting` 设置为 `200k` 会禁用自动添加 `[1m]` 标记，未设置的槽位保持为空。 仪表板中的手动启动命令仅在配置了 Fable 槽位时才导出该变量。槽位为空时，由粘贴命令的终端中运行的 Claude Code 选择 Fable 模型。 |
+| `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE}_MODEL` | `claudeCode.tierModels.*`。使用订阅在本地启动时，如果启用了 `nativePassthrough`，且上下文计量模式为 1M（默认），符合自动标记条件的未设置槽位会填入原生模型：Claude Code 2.1.354 或更高版本使用 `claude-opus-5-6[1m]` / `claude-sonnet-5-6[1m]`，版本较低或未知时使用 `claude-opus-5-5[1m]` / `claude-sonnet-5-5[1m]`。Fable 在 Claude Code 2.1.290 或更高版本中使用 `claude-fable-5-2[1m]`，版本较低或未知时使用 `claude-fable-5-1[1m]`。将 `claudeCode.contextAccounting` 设置为 `200k` 会禁用自动添加 `[1m]` 标记，未设置的槽位保持为空。 仪表板中的手动启动命令仅在配置了 Fable 槽位时才导出该变量。槽位为空时，由粘贴命令的终端中运行的 Claude Code 选择 Fable 模型。 |
 | `ANTHROPIC_DEFAULT_{OPUS,SONNET,FABLE,HAIKU}_MODEL_NAME` | OpenCodex 将层级槽位设为路由别名时对应的 `/model` 标签（例如 `ocx-claude-native--gpt-6.1-sol` → `gpt-6.1-sol (native)`）。launchd 系统环境和 shell 钩子中也成对写入。模型 ID 仍为别名。您自己设置的槽位或标签不会被修改 |
 | `CLAUDE_CODE_ALWAYS_ENABLE_EFFORT` | 启用 `alwaysEnableEffort` 时设为 `1`（条件注入） |
 | `ENABLE_TOOL_SEARCH` | 设置了 `claudeCode.toolSearch` 时注入（条件注入；默认不注入，沿用 Claude Code 自身的默认值） |
@@ -92,6 +92,10 @@ source hook，以自动加载该文件，但仅限 `PATH` 中存在可执行的 
 不存在或系统环境集成未启用时，启动过程和 `ocx ensure` 会移除 OpenCodex 自己写入的 hook。
 Claude Desktop 使用独立 profile，不会触发 shell hook 安装。
 
+未设置 Opus 和 Sonnet 槽位时，共享值跟随代理找到的 Claude Code 版本。如果新 shell 自己的 `claude` 早于 2.1.354，`claude-env.sh` 会把该 shell 切换为 `claude-opus-5-5[1m]` 和 `claude-sonnet-5-5[1m]`。它根据加载该文件时的 `PATH`，从已安装的文件中读取版本，不会启动 Claude Code。如果无法确定版本，则保留共享值。只从 `launchctl` 获取环境的应用始终使用共享值。如果这类应用运行较旧的 Claude Code，请在 OpenCodex 中设置这两个槽位。您在 shell 中导出的值，或在 opencodex 注入该键之前用 `launchctl` 设置的值，仍然优先，因此请先修改或删除它。
+
+每个槽位单独处理。只有当槽位未在 OpenCodex 中设置、且其值与自动值完全一致时，`claude-env.sh` 才会切换它。您自己导出的值会保留，除非它与自动值相同。
+
 可以在配置中设置 `claudeCode.systemEnv: false`，或使用 GUI 开关来禁用。此功能仅适用于
 macOS；在其他平台上，请使用 `ocx claude`。
 
@@ -131,7 +135,7 @@ Claude 模型 ID 会交给路由器。路由器先检查路由策略别名，再
 
 ## Claude Desktop 模式：网关（默认）与第一方
 
-在控制台的 **连接 → Claude Desktop → 连接模式** 中，或使用
+在控制台的 **路由 → Claude Desktop → 连接模式** 中，或使用
 `ocx claude desktop apply --first-party|--gateway` 选择互斥的模式。
 
 ### 网关（默认）
@@ -160,7 +164,7 @@ OpenCodex 拥有的已选网关条目、保存的网关指纹、`settings.json` 
 
 ### Claude Code CLI 第一方模式
 
-在 连接 → Claude 中开启 CLI 开关，或运行 `ocx claude config set --first-party on`；关闭时用 `off`。若本地代理不可用、CA 无法准备、设置无法读取，或代理键由其他程序所有，开启请求会被拒绝。关闭操作始终可以保存。仅开启 Desktop 第一方模式时，要让终端完全原生直连，请在 shell 中设置 `NO_PROXY='*'`。上述账户风险也适用于 CLI。 第一方模式开启期间，OpenCodex 还会在 `~/.claude/settings.json` 的 `NO_PROXY` 中加入 `127.0.0.1`、`localhost`、`::1` 和 `0.0.0.0`，让本地 MCP 服务器（包括 `*.localhost` 名称）绕过代理；其他 `127.x` 地址需自行添加。已有的 `NO_PROXY` 只会补上缺少的条目，关闭后，若 OpenCodex 已成功记录原值且你之后未修改该值，则恢复原值；否则保留当前值（包括新增的条目）。
+在 路由 → Claude 中开启 CLI 开关，或运行 `ocx claude config set --first-party on`；关闭时用 `off`。若本地代理不可用、CA 无法准备、设置无法读取，或代理键由其他程序所有，开启请求会被拒绝。关闭操作始终可以保存。仅开启 Desktop 第一方模式时，要让终端完全原生直连，请在 shell 中设置 `NO_PROXY='*'`。上述账户风险也适用于 CLI。 第一方模式开启期间，OpenCodex 还会在 `~/.claude/settings.json` 的 `NO_PROXY` 中加入 `127.0.0.1`、`localhost`、`::1` 和 `0.0.0.0`，让本地 MCP 服务器（包括 `*.localhost` 名称）绕过代理；其他 `127.x` 地址需自行添加。已有的 `NO_PROXY` 只会补上缺少的条目，关闭后，若 OpenCodex 已成功记录原值且你之后未修改该值，则恢复原值；否则保留当前值（包括新增的条目）。
 关闭 Claude 路由会保留由 OpenCodex 管理的代理设置。监听器仍运行时，所有 Messages 请求原样转发；停止后，运行 OpenCodex 或关闭 Desktop/CLI 第一方模式之前，直接运行 `claude` 无法连接。`ocx claude` 原生启动仅在有自有设置且未继承外部 HTTPS 代理时设置 `NO_PROXY=*`。否则保留外部代理，并警告设置中的拦截仍生效；请关闭第一方模式或取消该设置。
 界面区分设置不可读（unknown）、带 opencodex 令牌的代理 URL 却搭配外部 CA（foreign：手动修正 HTTPS_PROXY / NODE_EXTRA_CA_CERTS），以及 Claude 路由已关闭但仍有监听器原样转发请求（disabled：重启前关闭第一方模式以清除设置）。没有监听器时为 stopped；使用受管理的 CA 但端口或令牌不匹配时为 broken。第一方模式开启但无法提供拦截服务时，stopped 和 broken 都显示 routingOff：Claude 路由或拦截功能已关闭，或此设备是另一台 opencodex 中枢的客户端；请在此设备上重新启用拦截服务，或关闭第一方模式以移除设置。仅在拦截服务可用时，stopped 才提示启动 opencodex，broken 才提示运行 `ocx ensure` 或重启。CLI 已开启但没有代理设置为未应用；仅开启一个客户端且代理正常时提示共享转发；两个客户端都关闭但代理设置仍在时提示残留。
 unknown 表示 opencodex 无法确定设置是否仍指向自己的代理。外部 CA 搭配 127.0.0.1 上无令牌的代理时显示 local：归属无法确认；如果不再使用，请从 ~/.claude/settings.json 中删除 HTTPS_PROXY。disabled 仅在设置与运行中的监听器匹配时出现；端口或令牌不匹配时，即使路由关闭也显示 broken。
@@ -183,7 +187,7 @@ OpenCodex 配置目录中不保存明文 Picker 签名密钥。受限 CA 的完�
 Picker 模式开启期间，Claude Desktop 通过 OpenCodex 访问网络。如果 OpenCodex 停止，Desktop 会处于离线状态，
 直到你完全重启 Desktop 或关闭 Picker 模式。使用 `ocx claude desktop picker status` 查看状态，使用
 `ocx claude desktop picker trust` 重复信任步骤，或使用 `ocx claude desktop picker off` 关闭。
-控制台 **连接 → Claude Desktop** 中也有同样的开关。选择 Picker 配置档案后，请完全退出并重新打开 Claude Desktop。
+控制台 **路由 → Claude Desktop** 中也有同样的开关。选择 Picker 配置档案后，请完全退出并重新打开 Claude Desktop。
 
 Picker 模式属于第一方模式，因此[第一方账户风险](#第一方主动选择)同样适用。
 
@@ -221,7 +225,7 @@ ocx claude desktop bind claude-opus-4-6 native/gpt-6.1-sol
 ocx claude desktop unbind claude-opus-4-6
 ```
 
-也可以在仪表板中通过 **连接 → Claude Desktop → Code 标签页模型绑定** 完成同样操作。绑定之后，在
+也可以在仪表板中通过 **路由 → Claude Desktop → Code 标签页模型绑定** 完成同样操作。绑定之后，在
 Code 标签页选择 **Sonnet 4.6** 时会由 `xai/grok-4.7` 响应。选择器仍显示 Anthropic 名称，且
 Claude Code 的系统提示仍会把模型介绍为那个 Claude 模型，所以建议选择平时不用的条目
 （**More models** 中的条目是不错的候选）。绑定在下一个请求即生效，无需重启 Desktop。
@@ -505,7 +509,7 @@ Search 和图像描述沿用仓库已有的 Claude Code OAuth fingerprint 先例
 
 | Messages 输入 | Responses 输出 |
 | --- | --- |
-| 顶层 `system` | `instructions`（文本块以 `\n\n` 连接）；通过 Codex 登录使用 GPT-6.2 Sol 和 Astra 时，改为作为第一条 `developer` 消息发送，以便缓存 |
+| 顶层 `system` | `instructions`（文本块以 `\n\n` 连接）；通过 Codex 登录使用 GPT-6.2 Sol/Astra 和 GPT-6.3 Astra 时，改为作为第一条 `developer` 消息发送，以便缓存 |
 | `messages[].role: "system"` | 在原位置转换为 `developer` 消息 |
 | 用户文本 / 图像 | `input_text` / `input_image`（base64 → data URL） |
 | Assistant 文本 | `output_text` |
@@ -579,7 +583,7 @@ HMAC 等值标签。**不会存储提示文本、原始对象或跨运行稳定�
 
 ## GUI（Claude 页面）
 
-仪表板的 **连接 → Claude** 在同一页面显示 Claude Code 设置。**Claude Desktop** 是 **连接** 下的另一个标签页。连接概览中的 Claude 卡片也提供同一个连接开关。
+仪表板的 **路由 → Claude** 在同一页面显示 Claude Code 设置。**Claude Desktop** 是 **路由** 下的另一个标签页。路由概览中的 Claude 卡片也提供同一个连接开关。
 页面从上到下依次显示：
 
 - **Claude Code CLI 第一方** 开关。
@@ -612,9 +616,7 @@ OAuth 活动账户未标记 `needsReauth`。显式选择 Anthropic 却没有可�
 导出，请取消设置。`ocx claude` 会注入 `ANTHROPIC_BASE_URL`、发现相关变量、自动上下文和已配置的模型槽位，但绝不会注入 `ANTHROPIC_API_KEY`。
 
 **模型未显示在 /model 选择器中**——确认已设置
-`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（使用 `ocx claude` 时会自动设置）。运行
-`ocx claude` 以刷新 `~/.claude/cache/gateway-models.json` 中的网关模型缓存。检查
-`claudeCode.enabled` 不为 `false`。
+`CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY=1`（使用 `ocx claude` 时会自动设置）。如果需要使用网关，先在 API 页面打开 Messages（`apiSurfaces.messages.enabled`），并确认 Claude 路由已启用（`claudeCode.enabled` 不为 `false`）。对于模型列表，Messages 的显式设置优先。未设置时沿用旧规则：除非 `claudeCode.enabled` 为 `false`，否则启用列表。`claudeCode.enabled` 独立控制路由。然后运行 `ocx claude` 以刷新 `~/.claude/cache/gateway-models.json` 中的网关模型缓存。
 
 **端口更改后环境变量过时**——如果代理端口发生变化，旧 shell 中的
 `ANTHROPIC_BASE_URL` 可能已经过时。请打开一个新终端，或重新运行 `ocx claude`。

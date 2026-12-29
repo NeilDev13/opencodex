@@ -1,14 +1,7 @@
-/**
- * Dispatcher arm for the Gemini-compatible inbound API (the google-genai SDK with a custom base
- * URL, `agy` with the genai wire protocol). Like the Ollama arm it runs only for the exact native
- * paths and reuses the data-plane gates; refusals keep their status and retry advice and are
- * reshaped into the Gemini error body. Gemini clients authenticate with `x-goog-api-key` or a
- * `?key=` query parameter, so the request is cloned with that credential moved onto
- * `x-opencodex-api-key` and the query key dropped; the key is never logged or forwarded.
- */
 import { ADVISOR_INTERNAL_CAPABILITY_HEADER } from "../../lib/local-internal-call-capability";
+import { matchingDeniedModel, ModelDeniedError, projectModelDeniedLog } from "../../lib/denied-models";
 import { clientFacingModelLabel, clientFacingModelText } from "../../lib/error-destination";
-import { classifyUsageClient } from "../../usage/client";
+import { usageClientLogContext } from "../../usage/client";
 import { admissionFields, isAllowedRequestOrigin, resolveApiAuth, resolveResponsesApiAuth, withCors } from "../auth-cors";
 import { AdmissionModelDeniedError, projectAdmissionModelDeniedLog, routeAllowedByScope } from "../admission-model-scope";
 import { SIDECAR_INTERNAL_CAPABILITY_HEADER } from "../advisor-admission-scope";
@@ -24,7 +17,7 @@ import { handleGeminiNative } from "../gemini-native";
 import { logGeminiNativeDelivery } from "../gemini-native-log";
 import { nativeInnerErrorMessage } from "../native-chat-bridge";
 import { nextRequestLogId, type RequestLogContext } from "../request-log";
-import { runAdmittedBodyWork } from "../inbound-body-admission";
+import { runAdmittedBodyRead } from "../admitted-http-turn";
 import { disableResponsesRequestTimeout } from "../responses";
 import { withRequestLogId } from "./startup-warnings";
 import type { OllamaRouteDeps } from "./ollama-routes";
@@ -44,7 +37,6 @@ function withProxyCredential(req: Request, url: URL): Request {
   return new Request(clean, init);
 }
 
-/** Returns undefined when the path is not one of the native routes. */
 export async function dispatchGeminiRoute(original: Request, url: URL, deps: GeminiRouteDeps): Promise<Response | undefined> {
   const route = parseGeminiNativePath(url.pathname);
   if (!route) return undefined;
@@ -88,8 +80,8 @@ async function handleGeminiRoute(route: GeminiNativeRoute, original: Request, ur
         // countTokens reads and decodes a body, so it holds the shared body allowance until its
         // answer settles; it sends nothing upstream and takes no turn slot.
         : route.kind === "method" && route.method === "countTokens"
-          ? await runAdmittedBodyWork(req, policy, config.maxInboundBodyBytes,
-            () => handleGeminiCountTokens(config, req, admission, route.model), undefined, toGeminiRefusal,
+          ? await runAdmittedBodyRead(req, policy, config.maxInboundBodyBytes,
+            () => handleGeminiCountTokens(config, req, admission, route.model), toGeminiRefusal,
             () => geminiError(499, "request cancelled"))
           : route.kind === "method" ? geminiError(501, `${route.method} is not supported`)
             : geminiError(405, "method not allowed");
@@ -105,7 +97,7 @@ async function handleGeminiRoute(route: GeminiNativeRoute, original: Request, ur
     model: "unknown",
     provider: "unknown",
     ...deps.requestMetricsLogContext,
-    client: classifyUsageClient(req.headers),
+    ...usageClientLogContext(req.headers),
     ...admissionFields(admission),
   };
   const sessionReq = withCallerSessionIdentity(req, admission);
@@ -124,8 +116,13 @@ async function handleGeminiRoute(route: GeminiNativeRoute, original: Request, ur
       const modelLabel = clientFacingModelLabel(route.model);
       logCtx.requestedModel = clientFacingModelText(modelLabel);
       let result: Response;
-      if (!routeAllowedByScope(advisorAdmissionPolicy.modelScope, native.route)) {
-        projectAdmissionModelDeniedLog(new AdmissionModelDeniedError(modelLabel, native.route), logCtx);
+      const wireDestination = { providerName: native.route.providerName, modelId: native.wireModel };
+      const denied = matchingDeniedModel(config.deniedModels, wireDestination);
+      if (denied !== undefined) {
+        projectModelDeniedLog(new ModelDeniedError(clientFacingModelText(modelLabel), wireDestination, denied), logCtx);
+        result = geminiError(403, nativeInnerErrorMessage(403));
+      } else if (!routeAllowedByScope(advisorAdmissionPolicy.modelScope, native.route)) {
+        projectAdmissionModelDeniedLog(new AdmissionModelDeniedError(modelLabel, native.route, advisorAdmissionPolicy.modelScope), logCtx);
         result = geminiError(403, nativeInnerErrorMessage(403));
       } else {
         logCtx.model = native.route.modelId;

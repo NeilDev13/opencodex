@@ -21,6 +21,7 @@ import { clearUpstreamHostHealth, getUpstreamHostHealth, upstreamHostHealthKey }
 import { handleClaudeMessages } from "../../src/server/claude-messages";
 import * as familyQuota from "../../src/oauth/anthropic-model-quota";
 import { anthropicSessionAffinitySizeForTests } from "../../src/oauth/anthropic-routing";
+import { anthropicRatePauseUntil } from "../../src/oauth/anthropic-rate-limit-policy";
 import { nativeOAuthBindingIsCurrent, resolveNativeOAuthBinding } from "../../src/server/messages-native-oauth";
 import { getRequestLogEntries } from "../../src/server/request-log";
 import { providerRequestPacingStatus, resetProviderRequestPacingForTest, waitForProviderRequestSlot } from "../../src/providers/request-pacing";
@@ -311,10 +312,8 @@ describe("managed native Messages over Anthropic OAuth", () => {
     expect(wire.headers.get("anthropic-beta")).toBe(`${ANTHROPIC_OAUTH_BETA},${ALLOWED_BETA}`);
     expect((wire.body.system as { text: string }[])[0]!.text).toBe(CLAUDE_CODE_SYSTEM_INSTRUCTION);
     expect((wire.body.tools as { name: string }[])[0]!.name).toBe("custom_lookup");
-    // First-party Anthropic receives the signature it minted.
     expect(JSON.stringify(wire.body)).toContain(SIGNATURE);
 
-    // The answer names the caller's tool, not the wire name.
     expect(text).toContain("\"name\":\"lookup\"");
     expect(text).not.toContain("custom_lookup");
 
@@ -445,7 +444,6 @@ describe("managed native Messages over Anthropic OAuth", () => {
 
   test("the account is the one the selection holds, not merely the first stored", async () => {
     const ids = await seed(2);
-    // One usable account remains, so no rotation quorum: the lane serves the selected one.
     await markAccountNeedsReauth("anthropic", ids[0]!, true);
     await setActiveAccount("anthropic", ids[1]!);
     forgetAnthropicFailoverQuorum();
@@ -824,25 +822,33 @@ test("refusal cancellation starts before replacement selection without awaiting 
   const cancellationFinished = deferred<void>();
   let cancelled = false;
   let selectedAtCancellation: string | undefined;
+  const refusal = Response.json({ type: "error", error: { type: "rate_limit_error", message: "fixture throttle" } }, {
+    status: 429, headers: { "anthropic-ratelimit-unified-5h-status": "rejected", "retry-after": "30" },
+  });
+  // The replay probe must reach EOF. Defer disposal of the original branch after it does.
+  const cancelBody = ReadableStream.prototype.cancel;
+  const cancelSpy = spyOn(ReadableStream.prototype, "cancel").mockImplementation(function (this: ReadableStream<Uint8Array>, reason) {
+    if (this !== refusal.body) return cancelBody.call(this, reason);
+    cancelled = true;
+    selectedAtCancellation = captureOAuthAccountSelection("anthropic")?.accountId;
+    return cancelBody.call(this, reason).then(() => cancellationFinished.promise);
+  });
   config.providers.anthropic!.fetch = (async (input, init) => {
     sent.push({ url: String(input), headers: new Headers(init?.headers), body: JSON.parse(String(init?.body)) });
     if (sent.length > 1) {
       expect(cancelled).toBe(true);
       return Response.json(MESSAGE);
     }
-    return new Response(new ReadableStream<Uint8Array>({
-      cancel() {
-        cancelled = true;
-        selectedAtCancellation = captureOAuthAccountSelection("anthropic")?.accountId;
-        return cancellationFinished.promise;
-      },
-    }), { status: 429, headers: { "anthropic-ratelimit-unified-5h-status": "rejected", "retry-after": "30" } });
+    return refusal;
   }) as typeof fetch;
   try {
     expect((await send(config, { ...BODY, stream: false })).response.status).toBe(200);
     expect(selectedAtCancellation).toBe(ids[0]);
     expect(sent).toHaveLength(2);
-  } finally { cancellationFinished.resolve(); }
+  } finally {
+    cancellationFinished.resolve();
+    cancelSpy.mockRestore();
+  }
 });
 
 test("late replaced sending credential cannot attribute refusal to its replacement", async () => {
@@ -901,6 +907,11 @@ test("a pool whose every account refuses on spent quota answers the usage limit 
   });
   expect(text.length).toBeGreaterThan(0); expect(text).not.toContain(new Date(resetSeconds * 1000).toISOString().replace(".000Z", "Z"));
   expect(Number(response.headers.get("retry-after"))).toBeGreaterThan(7_000);
+  expect(Object.fromEntries([...response.headers].filter(([name]) => name.startsWith("anthropic-ratelimit-")))).toEqual({
+    "anthropic-ratelimit-unified-status": "rejected",
+    "anthropic-ratelimit-unified-reset": String(resetSeconds),
+    "anthropic-ratelimit-unified-representative-claim": "seven_day",
+  });
   expect(response.headers.get("request-id")).toBeNull();
   expect(row.protocolTrace?.mode).toBe("native");
 });
@@ -968,4 +979,62 @@ test("malformed native model routes answer 400 rather than an authentication ref
   expect(response.status).toBe(400);
   expect(JSON.parse(text).error.type).toBe("invalid_request_error");
   expect(sent).toHaveLength(0);
+});
+
+test.each(["shared-quota", "transient-rate", "stale credential"] as const)("native Messages settles a no-retry OAuth 429 (%s) without rotation", async kind => {
+  const [sender, alternate] = await seed(2);
+  const config = fixtureConfig();
+  config.anthropicAccountPool = { enabled: true };
+  let sends = 0;
+  config.providers.anthropic!.fetch = (async (_input, init) => {
+    sends++;
+    if (sends > 1) return Response.json(MESSAGE);
+    expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${credential(0).access}`);
+    if (kind === "stale credential") {
+      await saveAccountCredential("anthropic", sender!, { ...credential(0), access: "fixture-new-generation" });
+    }
+    return Response.json({ type: "error", error: { type: "rate_limit_error", message: "fixture quota" } }, {
+      status: 429, headers: { "x-should-retry": "false", "retry-after": "30",
+        ...(kind !== "transient-rate" ? { "anthropic-ratelimit-unified-5h-status": "rejected" } : {}) },
+    });
+  }) as typeof fetch;
+  const { response, row, text } = await send(config, { ...BODY, stream: false });
+  expect(row.protocolTrace?.mode).toBe("native");
+  expect(sends).toBe(1);
+  expect(response.status).toBe(429);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(response.headers.get("retry-after")).toBeNull();
+  expect(JSON.parse(text)).toEqual({ type: "error", error: {
+    type: "rate_limit_error", message: "The provider rate limit was reached; retry later.",
+  } });
+  if (kind === "shared-quota") {
+    expect(getAnthropicAccountHealthSnapshot(sender!)?.cooldownSource).toBe("retry-after");
+    expect(getAnthropicAccountHealthSnapshot(sender!)?.cooldownUntil).toBeGreaterThan(Date.now());
+  } else {
+    expect(getAnthropicAccountHealthSnapshot(sender!)).toBeNull();
+    if (kind === "transient-rate") expect(anthropicRatePauseUntil(sender!)).toBeGreaterThan(Date.now());
+    else expect(anthropicRatePauseUntil(sender!)).toBeUndefined();
+  }
+  expect(getAnthropicAccountHealthSnapshot(alternate!)).toBeNull();
+  expect(anthropicRatePauseUntil(alternate!)).toBeUndefined();
+});
+
+test.each([false, true])("replay veto: revoked native OAuth credential is quarantined without resending (stale %s)", async stale => {
+  const [sender, alternate] = await seed(2);
+  const config = fixtureConfig();
+  config.anthropicAccountPool = { enabled: true };
+  let sends = 0;
+  config.providers.anthropic!.fetch = (async () => {
+    sends++;
+    if (stale) await saveAccountCredential("anthropic", sender!, { ...credential(0), access: "fixture-new-generation" });
+    return Response.json({ type: "error", error: {
+      type: "authentication_error", message: "OAuth access token has been revoked.",
+    } }, { status: 401, headers: { "x-should-retry": "false" } });
+  }) as typeof fetch;
+  const { response } = await send(config, { ...BODY, stream: false });
+  expect(response.status).toBe(401);
+  expect(response.headers.get("x-should-retry")).toBe("false");
+  expect(sends).toBe(1);
+  expect(getAccountSet("anthropic")!.accounts.find(account => account.id === sender)!.needsReauth === true).toBe(!stale);
+  expect(getAccountSet("anthropic")!.accounts.find(account => account.id === alternate)!.needsReauth).toBeFalsy();
 });

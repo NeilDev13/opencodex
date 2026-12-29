@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import ClaudeDesktop from "../src/pages/ClaudeDesktop";
@@ -14,9 +14,7 @@ import { clearClientResourceStoresForTests } from "../src/client-resource";
  * profile" check must not leak into first-party status.
  */
 
-const globals = ["document", "window", "navigator", "localStorage", "fetch", "IS_REACT_ACT_ENVIRONMENT"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
-let testWindow: Window;
+let dom: DomHarness;
 let container: HTMLElement;
 let root: Root | null = null;
 let requests: { url: string; init?: RequestInit }[] = [];
@@ -84,30 +82,21 @@ function installFetch(status: Record<string, unknown>) {
 beforeEach(() => {
   clearClientResourceStoresForTests();
   requests = [];
-  previousGlobals = Object.fromEntries(globals.map(k => [k, Reflect.get(globalThis, k)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/" });
-  Object.defineProperty(testWindow.navigator, "language", { configurable: true, value: "en-US" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ navigatorLanguage: "en-US", saveGlobals: ["fetch"], createHost: true });
+  container = dom.host;
   installFetch(statusPayload());
-  container = testWindow.document.createElement("div") as unknown as HTMLElement;
-  testWindow.document.body.appendChild(container as never);
 });
 
 afterEach(async () => {
-  if (root) {
-    const current = root;
-    await act(async () => { current.unmount(); });
-    root = null;
-  }
-  clearClientResourceStoresForTests();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
+  try {
+    await dom.unmount(root);
+  } finally {
+    try {
+      root = null;
+      clearClientResourceStoresForTests();
+    } finally {
+      await dom.teardown();
+    }
   }
 });
 
@@ -276,4 +265,32 @@ test("an unknown mode in /status is rejected as malformed", async () => {
   installFetch(statusPayload({ mode: "proxy" }));
   await mount();
   expect(container.textContent ?? "").toContain("Failed to load Claude Desktop profile.");
+});
+
+test("ca_unverified picker reason in /status is accepted and rendered", async () => {
+  installFetch(statusPayload({
+    firstParty: {
+      applied: true,
+      stale: false,
+      interceptEnabled: true,
+      interceptRunning: true,
+      proxyPort: 10200,
+      caCertPath: "/tmp/ocx/claude-intercept/ca.pem",
+      picker: {
+        desired: true,
+        supported: true,
+        trust: "untrusted",
+        profile: "absent",
+        listenerReady: true,
+        effective: false,
+        reason: "ca_unverified",
+        models: 2,
+        snapshotAt: null,
+        lastBootstrapAt: null,
+      },
+    },
+  }));
+  await mount();
+  expect(container.textContent ?? "").not.toContain("Failed to load Claude Desktop profile.");
+  expect(container.querySelector(".claude-picker-state-ca_unverified")?.textContent).toContain("Picker certificate could not be verified");
 });

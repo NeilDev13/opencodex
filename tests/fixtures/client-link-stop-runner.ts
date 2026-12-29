@@ -61,7 +61,7 @@ const options = JSON.parse(readFileSync(0, "utf8")) as {
   observeNativeRefusal?: boolean;
   receiptState?: "live" | "abandoned" | "abandoned-guessed" | "abandoned-other" | "abandoned-unknown" | "abandoned-dead-other" | "quarantined" | "invalid" | "parent" | "parent-stale" | "parent-invalid" | "parent-start" | "parent-status" | "parent-unfenced" | "parent-finished" | "parent-port" | "parent-host" | "parent-guessed" | "parent-oversized" | "parent-nonregular" | "parent-symlink" | "parent-reused" | "parent-wrong-nonce" | "parent-spaced";
   preserve?: "service" | "desktop" | "receipt" | "sibling" | "restart" | "restart-rollback" | "recycle-pending" | "restart-rollback-recycle";
-  mutation?: "connection" | "journal" | "process-journal" | "config" | "profile" | "unverified" | "selection" | "oversized" | "nonregular" | "rotation" | "hub" | "catalog" | "prior-catalog" | "api-key" | "token" | "management" | "link-id";
+  mutation?: "connection" | "journal" | "process-journal" | "config" | "profile" | "unverified" | "selection" | "oversized" | "nonregular" | "rotation" | "hub" | "catalog" | "prior-catalog" | "api-key" | "token" | "management" | "link-id" | "zeroed-journal" | "corrupt-journal";
 };
 const home = process.env.OPENCODEX_HOME!;
 mkdirSync(CODEX_HOME, { recursive: true });
@@ -76,6 +76,8 @@ mock.module("../../src/client/lifecycle-lock", () => ({ ...lifecycle,
 }));
 const token = `ocx_data_${"c".repeat(40)}`;
 const config = getDefaultConfig();
+// Stop/restore tests exercise the Link listener. They reserve no port for Claude interception.
+config.claudeCode = { ...config.claudeCode, intercept: { ...config.claudeCode?.intercept, enabled: false } };
 const probe = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: () => new Response(null) });
 const fixtureHome = options.transport === "hub" ? undefined : unavailableFixtureHome();
 config.port = probe.port!;
@@ -89,6 +91,9 @@ config.client = {
   selectedClients: ["codex", ...(options.deferFileApply ? [] : options.fileClients ?? [])], tokenEnv: "OPENCODEX_API_AUTH_TOKEN", apiKeyId: "fixture-client",
   tokenFingerprint: serviceApiTokenFingerprint(token), protocolVersion: 1, connectedAt: "2026-10-01T00:00:00.000Z",
 };
+// The linked-Child Claude intercept binds port+100, which can collide or overflow on a random
+// test port and print a startup warning; no case here measures it (claude-intercept-linked-child does).
+config.claudeCode = { ...config.claudeCode, intercept: { ...config.claudeCode?.intercept, enabled: false } };
 saveConfig(config);
 const expected = structuredClone(config.client);
 const codexProbe = join(home, "unexpected-codex-discovery");
@@ -205,6 +210,9 @@ const mutate = () => {
     if (options.mutation === "oversized") writeFileSync(CODEX_CONFIG_PATH, " ".repeat(1024 * 1024 + 1));
     else { unlinkSync(CODEX_CONFIG_PATH); mkdirSync(CODEX_CONFIG_PATH); }
   }
+  // #9425: an unclean shutdown left the journal all NUL; with native config there is nothing to restore.
+  if (options.mutation === "zeroed-journal") { writeFileSync(JOURNAL_PATH, Buffer.alloc(12_755)); writeFileSync(CODEX_CONFIG_PATH, 'model = "native"\n'); }
+  if (options.mutation === "corrupt-journal") writeFileSync(JOURNAL_PATH, "{not json");
 };
 if (options.mode !== "runtime" && options.mode !== "guard") mutate();
 const protectedPaths = [join(home, "config.json"), join(home, "service-api-token")];
@@ -223,13 +231,25 @@ const snapshot = (result: unknown) => ({
   result, before, profileBefore, syncEvidence, after: configContents(),
   profileAfter: existsSync(CODEX_PROFILE_PATH) ? readFileSync(CODEX_PROFILE_PATH, "utf8") : null,
   journalRetained: existsSync(JOURNAL_PATH),
-  journalHomeBound: existsSync(JOURNAL_PATH) && typeof JSON.parse(readFileSync(JOURNAL_PATH, "utf8")).opencodexHome === "string",
+  journalHomeBound: (() => {
+    try { return existsSync(JOURNAL_PATH) && typeof JSON.parse(readFileSync(JOURNAL_PATH, "utf8")).opencodexHome === "string"; }
+    catch { return false; } // the zeroed and corrupt journal cases leave unparseable bytes on purpose
+  })(),
   protectedUnchanged: protectedPaths.every((path, index) => existsSync(path) && readFileSync(path, "utf8") === protectedBefore[index]),
   catalogBefore, catalogAfter: JSON.parse(readFileSync(DEFAULT_CATALOG_PATH, "utf8")),
   grokBefore, grokAfter: readFileSync(grokPath, "utf8"),
   fileOwnedBytes, fileAfter: Object.fromEntries(Object.entries(filePaths).map(([id, path]) => [id, readFileSync(path, "utf8")])), fileRefusal, fileLateResult,
   teardownOutstanding: pendingTeardownOutstanding(), codexDiscovery: existsSync(codexProbe),
+  writerEpoch: homeWriterEpoch(),
 });
+/** How often this home was claimed for writing; null when no CLI command or server took the home lease. */
+function homeWriterEpoch(): number | null {
+  const path = join(home, "home-lease.sqlite");
+  if (!existsSync(path)) return null;
+  const lease = new Database(path, { readonly: true });
+  try { return (lease.query("SELECT writer_epoch FROM home_lease").get() as { writer_epoch: number } | null)?.writer_epoch ?? null; }
+  finally { lease.close(); }
+}
 const report = (result: unknown) => writeFileSync(join(home, "result.json"), JSON.stringify(snapshot(result)));
 process.on("exit", () => writeFileSync(join(home, "exit.json"), JSON.stringify(snapshot(null))));
 function holdConfigLock() {
@@ -445,6 +465,17 @@ if (options.mode === "retry") {
       },
     }));
   }
+  // The seeded Home intent above enables only the file clients, so a periodic route sync of the
+  // live runtime correctly restores native Codex while this fixture keeps Codex injected. Its
+  // timer could fire between setup and the assertions under load (Windows CI, lane=all run
+  // 48019304243) and read as a stop writing config.toml. No case here measures the periodic
+  // sync; explicit syncs (requestSync, lateFileSync) still run.
+  const tick = await import("../../src/integrations/route-intent-tick");
+  const startTick = tick.startRouteIntentTick;
+  mock.module("../../src/integrations/route-intent-tick", () => ({ ...tick,
+    startRouteIntentTick: (...args: Parameters<typeof startTick>) =>
+      startTick(args[0], { ...args[1], setTimer: () => undefined, clearTimer: () => {} }),
+  }));
   const { scheduleStandaloneRecycle, startClientRuntime } = await import("../../src/client/runtime");
   const { startMachineListener } = await import("../../src/client/machine-listener");
   let requestRestart: (() => Promise<unknown>) | undefined;
@@ -542,6 +573,7 @@ if (options.mode === "retry") {
       ...(options.finishStopBeforeRollback ? { retainedStop: after.clientStopRequested === false } : {}), sync, admission });
     process.exit(0);
   }
+  if (options.newerFile) writeFileSync(join(home, "config.json"), JSON.stringify({ ...JSON.parse(readFileSync(join(home, "config.json"), "utf8")), openaiProviderTierVersion: 3 }));
   if (options.lateFileSync) {
     const { clientSyncRuntimeGuard } = await import("../../src/client/sync-runtime");
     const { withConfigMutationLockSync } = await import("../../src/config");
@@ -779,7 +811,7 @@ if (options.mode === "retry") {
     const { syncConnectedClient } = await import("../../src/client/connect");
     const { assertClientConnectionUnchanged } = await import("../../src/client/state");
     const synced = await syncConnectedClient({}, {
-      fetchImpl: (async () => Response.json({ models: [{ slug: "fixture/synced" }] })) as typeof fetch,
+      fetchImpl: (async () => Response.json({ models: [{ slug: "fixture/synced", supported_reasoning_levels: [] }] })) as typeof fetch,
       now: () => new Date("2026-10-31T00:00:00.000Z"),
       catalogCompatibility: { supportedEfforts: () => new Set(["low", "medium", "high"]) },
       linkHome: { fetchImpl: (async () => Response.json({}, { status: 404 })) as typeof fetch },

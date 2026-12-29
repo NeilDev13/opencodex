@@ -1,5 +1,7 @@
+import { useWindowFakeTimers } from "./helpers/window-fake-timers";
 import { afterEach, beforeEach, expect, jest, test } from "bun:test";
-import { Window } from "happy-dom";
+import type { Window } from "happy-dom";
+import { installDom, type DomHarness } from "./helpers/dom-harness";
 import { act } from "react";
 import type { Root } from "react-dom/client";
 import { LanguageProvider } from "../src/i18n/provider";
@@ -7,8 +9,7 @@ import { clearClientResourceStoresForTests } from "../src/client-resource";
 import Logs from "../src/pages/Logs";
 import { chooseOption, selectOptionValues, selectTrigger, selectValue } from "./helpers/custom-select";
 
-const globals = ["document", "window", "navigator", "localStorage", "sessionStorage", "IS_REACT_ACT_ENVIRONMENT", "ResizeObserver"] as const;
-let previousGlobals: Record<(typeof globals)[number], unknown>;
+let dom: DomHarness;
 let testWindow: Window;
 const originalFetch = globalThis.fetch;
 
@@ -26,6 +27,61 @@ const sampleLog = {
     cost: { kind: "unavailable", reason: "price_unmatched" },
   },
 };
+
+test("classifier selection filters the server snapshot and labels its rows", async () => {
+  const urls: string[] = [];
+  globalThis.fetch = (async input => {
+    const url = String(input);
+    if (url.includes("/api/settings")) return jsonResponse({});
+    urls.push(url);
+    return jsonResponse({ logs: [{ ...sampleLog, classifierStage: "stage1" }], ...(new URL(url).searchParams.has("classifierStage") ? { classifierStage: "stage1" } : {}) });
+  }) as typeof fetch;
+  const { root, container } = await mountLogs();
+  const select = selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]');
+  await chooseOption(select, "stage1");
+  await flushMicrotasks();
+  expect(urls.some(url => new URL(url).searchParams.get("classifierStage") === "stage1")).toBe(true);
+  const row = [...container.querySelectorAll("tbody tr")].find(item => item.textContent?.includes("req-1"));
+  expect(row).toBeDefined();
+  expect(row?.textContent).toContain("Classifier stage 1");
+  await act(async () => root.unmount());
+});
+
+test.each([undefined, "stage2", ""])('stage poll rejects unconfirmed echo %s', async echo => {
+  globalThis.fetch = (async input => {
+    const url = String(input);
+    if (url.includes("/api/settings")) return jsonResponse({});
+    const stage = new URL(url).searchParams.get("classifierStage");
+    return jsonResponse(stage ? { logs: [], ...(echo === undefined ? {} : { classifierStage: echo }) } : { logs: [sampleLog] });
+  }) as typeof fetch;
+  const { root, container } = await mountLogs();
+  const select = selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]');
+  await chooseOption(select, "stage1");
+  await flushMicrotasks();
+  expect(container.textContent).toContain("Classifier stage filtering is unavailable");
+  await act(async () => root.unmount());
+});
+
+test("a repeated stage poll without confirmation reports failure even after a confirmed empty window", async () => {
+  let polls = 0;
+  globalThis.fetch = (async input => {
+    const url = String(input);
+    if (url.includes("/api/settings")) return jsonResponse({});
+    const stage = new URL(url).searchParams.get("classifierStage");
+    if (!stage) return jsonResponse({ logs: [sampleLog] });
+    polls++;
+    return jsonResponse(polls === 1 ? { logs: [], classifierStage: "stage1" } : { logs: [] });
+  }) as typeof fetch;
+  const { root, container } = await mountLogs();
+  await chooseOption(selectTrigger(container, '[role="combobox"][aria-label="Classifier stage"]'), "stage1");
+  await flushMicrotasks();
+  expect(container.textContent).not.toContain("Classifier stage filtering is unavailable");
+  await act(async () => { jest.advanceTimersByTime(2500); await Promise.resolve(); });
+  await flushMicrotasks();
+  expect(polls).toBeGreaterThan(1);
+  expect(container.textContent).toContain("Classifier stage filtering is unavailable");
+  await act(async () => root.unmount());
+});
 
 const updatedLog = {
   ...sampleLog,
@@ -83,30 +139,21 @@ function installLayoutStubs(win: Window): void {
 }
 
 beforeEach(() => {
-  previousGlobals = Object.fromEntries(globals.map(key => [key, Reflect.get(globalThis, key)])) as typeof previousGlobals;
-  testWindow = new Window({ url: "http://localhost/#logs" });
-  Object.defineProperties(globalThis, {
-    document: { configurable: true, value: testWindow.document },
-    window: { configurable: true, value: testWindow },
-    navigator: { configurable: true, value: testWindow.navigator },
-    localStorage: { configurable: true, value: testWindow.localStorage },
-    sessionStorage: { configurable: true, value: testWindow.sessionStorage },
-  });
-  (globalThis as typeof globalThis & { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+  dom = installDom({ url: "http://localhost/#logs", windowGlobals: ["sessionStorage"], saveGlobals: ["ResizeObserver"] });
+  testWindow = dom.window;
+  useWindowFakeTimers(testWindow);
   installLayoutStubs(testWindow);
   jest.useFakeTimers({ now: 1_700_000_000_000 });
-  // Logs reads through the shared resource layer now, and that cache is module-level: without
-  // this, one test's rows leak into the next one's cold mount and suppress its request.
   clearClientResourceStoresForTests();
 });
 
-afterEach(() => {
+afterEach(async () => {
   jest.useRealTimers();
-  globalThis.fetch = originalFetch;
-  clearClientResourceStoresForTests();
-  testWindow.close();
-  for (const key of globals) {
-    Object.defineProperty(globalThis, key, { configurable: true, value: previousGlobals[key] });
+  try {
+    await dom.teardown();
+  } finally {
+    globalThis.fetch = originalFetch;
+    clearClientResourceStoresForTests();
   }
 });
 
@@ -116,7 +163,7 @@ async function mountLogs(apiBase = "http://localhost"): Promise<{ root: Root; co
   document.body.append(container);
   let root!: Root;
   await act(async () => {
-    root = createRoot(container);
+    root = dom.trackRoot(createRoot(container));
     root.render(
       <LanguageProvider>
         <Logs apiBase={apiBase} />
@@ -499,6 +546,87 @@ test("Logs: attempt details render exact reasoning wire values without legacy pl
   await act(async () => { root.unmount(); });
 });
 
+test("Logs: requested-only Codex Persistent survives the table, detail and attempt views", async () => {
+  const persistent = {
+    ...sampleLog, client: "codex_desktop", requestedEffort: "disabled",
+    attempts: [{ ordinal: 1, provider: "openai", model: "gpt-test", adapter: "openai-responses", status: 200,
+      durationMs: 10, sendCount: 1, recoveryKinds: [], usageStatus: "reported", requestedEffort: "disabled" }],
+  };
+  globalThis.fetch = (async input => String(input).includes("/api/logs")
+    ? jsonResponse([persistent]) : new Response(null, { status: 404 })) as typeof fetch;
+  const { root, container } = await mountLogs();
+  try {
+    await flushMicrotasks();
+    const cell = container.querySelector<HTMLElement>(".log-reasoning-cell");
+    expect(cell?.textContent).toBe("Persistent");
+    expect(cell?.title).toContain("requestedEffort=disabled");
+    await act(async () => { container.querySelector<HTMLButtonElement>(".log-detail-btn")!.click(); });
+    const dialog = container.querySelector<HTMLElement>(".log-detail-card")!;
+    expect(dialog.querySelectorAll('[title*="requestedEffort=disabled"]')).toHaveLength(2);
+    expect(dialog.querySelector(".log-detail-attempts tbody tr")?.textContent).toContain("Persistent");
+    expect(dialog.textContent).not.toContain("configuration_update=");
+  } finally { await act(async () => { root.unmount(); }); }
+});
+
+test("Logs: a Codex configuration_update of disabled reads as Persistent and keeps the protocol detail (#9733)", async () => {
+  const persistentLog = {
+    ...sampleLog,
+    client: "codex_desktop",
+    requestedEffort: "xhigh",
+    effectiveEffort: "disabled",
+    reasoningWireField: "configuration_update",
+    reasoningWireValue: "disabled",
+    attempts: [
+      {
+        ordinal: 1, provider: "openai", model: "gpt-test", adapter: "openai-responses", status: 200, durationMs: 10,
+        sendCount: 1, recoveryKinds: [], usageStatus: "reported",
+        requestedEffort: "xhigh", effectiveEffort: "disabled", reasoningWireField: "configuration_update", reasoningWireValue: "disabled",
+      },
+      {
+        ordinal: 2, provider: "openai", model: "gpt-test", adapter: "openai-responses", status: 200, durationMs: 10,
+        sendCount: 1, recoveryKinds: [], usageStatus: "reported",
+        requestedEffort: "disabled", effectiveEffort: "disabled", reasoningWireField: "reasoning.effort", reasoningWireValue: "disabled",
+      },
+      {
+        ordinal: 3, provider: "anthropic", model: "claude-test", adapter: "anthropic", status: 200, durationMs: 10,
+        sendCount: 1, recoveryKinds: [], usageStatus: "reported",
+        requestedEffort: "none", effectiveEffort: "disabled", reasoningWireField: "thinking.type", reasoningWireValue: "disabled",
+      },
+    ],
+  };
+  globalThis.fetch = (async (input) => {
+    if (!String(input).includes("/api/logs")) return new Response(null, { status: 404 });
+    return jsonResponse([persistentLog]);
+  }) as typeof fetch;
+
+  const { root, container } = await mountLogs();
+  await flushMicrotasks();
+  const cell = container.querySelector<HTMLElement>(".log-reasoning-cell");
+  expect(cell?.textContent).toBe("xhigh → Persistent");
+  expect(cell?.getAttribute("title")).toContain("configuration_update=disabled");
+  expect(cell?.getAttribute("title")).toContain("does not confirm how the provider ran the request");
+  await act(async () => {
+    container.querySelector<HTMLButtonElement>(".log-detail-btn")!.click();
+  });
+
+  const dialog = container.querySelector<HTMLElement>(".log-detail-card")!;
+  expect(dialog.textContent).toContain("xhigh → Persistent (configuration_update=disabled)");
+  expect(dialog.textContent).not.toContain("xhigh → disabled");
+  const rows = [...container.querySelectorAll<HTMLTableRowElement>(".log-detail-attempts tbody tr")];
+  expect(rows).toHaveLength(3);
+  expect(rows[0]?.textContent).toContain("xhigh → Persistent (configuration_update=disabled)");
+  // A top-level reasoning.effort of disabled may be an operator mapping: raw value, hint only.
+  expect(rows[1]?.textContent).toContain("disabled (reasoning.effort=disabled)");
+  expect(rows[1]?.textContent).not.toContain("Persistent");
+  expect(rows[1]?.querySelector("[title*='can be Codex Persistent']")).not.toBeNull();
+  // Anthropic thinking really is off; nothing is renamed or hinted.
+  expect(rows[2]?.textContent).toContain("none → disabled (thinking.type=disabled)");
+  expect(rows[2]?.textContent).not.toContain("Persistent");
+  expect(rows[2]?.querySelector("[title*='Persistent']")).toBeNull();
+
+  await act(async () => { root.unmount(); });
+});
+
 test("Logs: inside-card clicks keep the detail dialog open; backdrop dismiss closes it", async () => {
   globalThis.fetch = (async (input) => {
     if (!String(input).includes("/api/logs")) return new Response(null, { status: 404 });
@@ -828,6 +956,30 @@ test("Logs: casing-only rollover retains model and provider selection with curre
     expect(container.querySelector(".logs-filter-status")?.textContent).toContain("Showing 1 of 3");
   } finally {
     await act(async () => { root.unmount(); });
+  }
+});
+
+test("Logs: open the matching stored session without forwarding the pasted Codex link", async () => {
+  const thread = "fixture-thread";
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(thread));
+  const id = Array.from(new Uint8Array(digest).slice(0, 16), n => n.toString(16).padStart(2, "0")).join("");
+  serveLogSnapshot(() => [{ ...sampleLog, requestId: "linked", conversationId: id }]);
+  const { root, container } = await mountLogs();
+  const original = window.location.hash;
+  try {
+    await flushMicrotasks();
+    await enterConversation(container, "codex://threads/" + thread + "?hostId=local");
+    await act(async () => { await new Promise(resolve => setImmediate(resolve)); });
+    expect(visibleRequestIds(container)).toEqual(["linked"]);
+    const open = () => container.querySelector<HTMLButtonElement>(".logs-conversation-totals button");
+    expect(open()).not.toBeNull();
+    await act(async () => { open()!.click(); });
+    expect(window.location.hash).toBe("#sessions?session=" + id);
+    await enterConversation(container, "no-match");
+    expect(open()).toBeNull();
+  } finally {
+    await act(async () => { root.unmount(); });
+    window.location.hash = original;
   }
 });
 
@@ -1436,11 +1588,13 @@ test("Logs: a pending refresh reconciles the user's latest selection rather than
   }
 });
 
-
 test.each([
   ["codex_cli", "Codex", "openai.svg", false], ["codex_desktop", "Codex", "openai.svg", false], ["codex_ide", "Codex", "openai.svg", false],
   ["claude_code", "Claude Code", "claude-color.svg", false], ["claude_desktop", "Claude Desktop", "claude-color.svg", false],
-  ["grok", "Grok", "grok.svg", true], ["opencode", "OpenCode", "opencode.svg", true], ["aside", "Aside", "aside.svg", true],
+  ["grok", "Grok", "grok.svg", true], ["opencode", "OpenCode", "opencode.svg", true],
+  ["hermes", "Hermes Agent", "hermes-agent.svg", true], ["aside", "Aside", "aside.svg", true],
+  ["orca", "Orca", "orca.svg", true],
+  ["t3code", "T3 Code", "t3code.svg", false], ["goat", "GOAT", "goat.svg", true],
   ["other", "Other", null, false], ["unknown", "Unknown", null, false],
 ])("Logs: classified client %s has an icon-only far-left chip", async (client, label, icon, mono) => {
   // Intentionally conflicting legacy surface: it must not supply the chip label.
@@ -1470,6 +1624,39 @@ test.each([
 });
 
 test.each([
+  ["openviking-vlm", "openviking-vlm"], ["openviking-planner", "openviking-planner"], ["vikingbot", "VikingBot"],
+])("Logs: the %s identity is visible when its chip receives keyboard focus", async (client, label) => {
+  serveLogSnapshot(() => [{ ...sampleLog, client }]);
+  const { root, container } = await mountLogs();
+  try {
+    await flushMicrotasks();
+    const trigger = container.querySelector("[data-log-client]")?.closest<HTMLElement>(".ocx-tooltip");
+    expect(trigger).toBeTruthy();
+    await act(async () => {
+      trigger!.focus();
+      jest.advanceTimersByTime(150);
+    });
+    expect(trigger!.querySelector('[role="tooltip"]')?.textContent).toBe(label);
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test("Logs: clicking a labelled client chip opens its request details", async () => {
+  serveLogSnapshot(() => [{ ...sampleLog, client: "vikingbot" }]);
+  const { root, container } = await mountLogs();
+  try {
+    await flushMicrotasks();
+    const chip = container.querySelector<HTMLElement>('[data-log-client="vikingbot"]');
+    expect(chip).not.toBeNull();
+    await act(async () => { chip!.click(); });
+    expect(container.querySelector("dialog")?.textContent).toContain("req-1");
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test.each([
   undefined, null, 42, true, {}, [], { client: "codex_cli" },
   "Codex", "CODEX_CLI", " codex_cli ", "__proto__", "constructor", "toString",
   "raw-private-agent-value", "<script>agent</script>", "x".repeat(2048),
@@ -1488,6 +1675,31 @@ test.each([
     expect(chip.outerHTML).not.toContain("raw-private-agent-value");
     expect(chip.outerHTML).not.toContain("<script>");
     expect(visibleRequestIds(container)).toEqual(["req-1"]);
+  } finally {
+    await act(async () => { root.unmount(); });
+  }
+});
+
+test.each([
+  [undefined, undefined, undefined],
+  ["unconfirmed", undefined, "The response did not confirm the program."],
+  ["confirmed_blue", "not_requested", "The response confirmed Daybreak Blue."],
+  ["reported_standard", undefined, "The response reported the standard program."],
+  ["conflicting", undefined, "The stream reported both Daybreak Blue and standard."],
+    [undefined, "not_requested", "The incoming request did not specify Daybreak Blue."],
+    [undefined, "standard_requested", "The incoming request specified Standard."],
+  [undefined, "no_eligible_account", "No eligible account was available for Daybreak Blue on the requested model."],
+  [undefined, "not_dispatched", "Daybreak Blue was requested, but the request was not sent upstream."],
+  [undefined, "not_forwarded", "The client requested Daybreak Blue, but the upstream request omitted it."],
+])("request details distinguish Daybreak outcomes and reasons from HTTP success (%s, %s)", async (program, reason, label) => {
+  serveLogSnapshot(() => [{ ...sampleLog, status: 200, daybreakProgramOutcome: program, daybreakProgramReason: reason }]);
+  const { root, container } = await mountLogs();
+  try {
+    await flushMicrotasks();
+    await act(async () => { container.querySelector<HTMLButtonElement>(".log-detail-btn")!.click(); });
+    const detail = container.querySelector("dialog")!.textContent ?? "";
+    expect(detail.includes("Daybreak Blue request")).toBe(label !== undefined);
+    if (label) expect(detail).toContain(label);
   } finally {
     await act(async () => { root.unmount(); });
   }

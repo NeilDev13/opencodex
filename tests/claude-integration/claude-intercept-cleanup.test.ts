@@ -101,7 +101,9 @@ for (const explicitPort of [false, true]) {
     const first = f.lifecycle.ensure();
     expect(f.lifecycle.ensure()).toBe(first);
     expect((await first).ok).toBe(true);
-    expect(f.events).toEqual(["cleanup", "observe", "start"]);
+    expect(f.events).toEqual(["cleanup", "start"]);
+    f.start.mock.calls[0]![0].desiredClients!();
+    expect(f.events).toEqual(["cleanup", "start", "observe"]);
     expect(f.lifecycle.ownsListener(f.handle.listener)).toBe(true);
     await f.lifecycle.ensure();
     expect(f.discard).toHaveBeenCalledTimes(1);
@@ -122,7 +124,9 @@ test("legacy cleanup failure does not block a later enabled start", async () => 
   f.events.length = 0;
   f.options.config.claudeCode!.enabled = true;
   expect((await f.lifecycle.ensure()).ok).toBe(true);
-  expect(f.events).toEqual(["cleanup", "observe", "start"]);
+  expect(f.events).toEqual(["cleanup", "start"]);
+  f.start.mock.calls[0]![0].desiredClients!();
+  expect(f.events).toEqual(["cleanup", "start", "observe"]);
   expect(f.start).toHaveBeenCalledTimes(1);
 });
 

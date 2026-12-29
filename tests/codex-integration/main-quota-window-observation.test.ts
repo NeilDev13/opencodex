@@ -90,7 +90,7 @@ describe("declared short-window producer evidence", () => {
         calls += 1;
         const data = { plan_type: "plus", rate_limit: {
           primary_window: { used_percent: percent,
-            limit_window_seconds: 18_000, reset_at: 1 },
+            limit_window_seconds: 18_000, reset_at: 4_000_000_000 },
           secondary_window: { used_percent: 0, limit_window_seconds: 604_800 },
           tertiary_window: { used_percent: 0 },
         } };
@@ -130,7 +130,7 @@ describe("declared short-window producer evidence", () => {
       const enabled = { codexMainAccountHardLock: true };
       const headers = new Headers({
         "x-codex-primary-used-percent": "0", "x-codex-primary-window-minutes": "300",
-        "x-codex-primary-reset-at": "1", "x-codex-secondary-used-percent": "0",
+        "x-codex-primary-reset-at": "4000000000", "x-codex-secondary-used-percent": "0",
         "x-codex-tertiary-used-percent": "0",
       });
       headers.set(`x-codex-${slot}-used-percent`, String(value));
@@ -300,7 +300,6 @@ describe("declared short-window producer evidence", () => {
         expect(getMainPolicyQuota()).not.toHaveProperty("shortPercent");
         expect(getMainPolicyQuota()).not.toHaveProperty("shortObservedAt");
         expect(matchesMainQuotaCredential(accessToken, "fixture-main-a")).toBe(true);
-        // The unknown 5h reading cannot hide the retained weekly99: either window blocks alone.
         expect(getMainAccountHardLockStatus({ codexMainAccountHardLock: true })).toMatchObject({ enabled: true, state: "blocked" });
         // Unknown metadata replaces the legacy tuple but must retain trusted policy short99.
         const firstShortObservedAt = observationTime;
@@ -321,7 +320,6 @@ describe("declared short-window producer evidence", () => {
         expect(calls).toBe(5);
         expect(getMainPolicyQuota()).toMatchObject({ shortPercent: 0, shortResetAt: 4_000_000_000, shortObservedAt: observationTime });
         expect(getAccountQuota(MAIN)?.shortObservedAt).toBe(observationTime);
-        // A fresh 5h 0% releases only the 5h window; the retained weekly99 still blocks.
         expect(getMainPolicyQuota()?.weeklyPercent).toBe(99);
         expect(getMainAccountHardLockStatus(enabled, 3_000_000_000_000 - 1).state).toBe("blocked");
       } finally {

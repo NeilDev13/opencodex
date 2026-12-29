@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { atomicWriteFile, getConfigDir, loadConfig } from "../config";
 import { readPid, readRuntimePort, verifyPidIdentity } from "../config/process-state";
 import { isProcessAlive } from "../lib/process-control";
+import { quotePowerShell } from "../lib/powershell-quote.mjs";
 import { selfLaunchArgv } from "../lib/self-launch-argv";
 import { buildWindowsElevatedArgumentList,
   resolveTrustedWindowsPowerShellExe,
@@ -14,13 +15,9 @@ import { buildWindowsElevatedArgumentList,
 import { listListenPids, scanListenPids, type ListenPidScan } from "../server/port-reclaim";
 import { guardedReclaimListenPort as reclaimListenPort } from "./guarded-port-reclaim";
 import { guardedKillProxy, guardedRemovePid, guardedRemoveRuntimePort, guardedDropWindowsTcp, guardedPublishJob, type KillProxy } from "./guarded-runtime-ops";
-import {
-  isHealthzVersion,
-  isOpencodexHealthz,
-  probeHostname,
-  proxyIdentityAt,
-  type HealthzIdentity,
-} from "../server/proxy-liveness";
+import { observeStartupEndpoint, proxyIdentityAt } from "../server/proxy-liveness";
+import { RuntimeCapabilityCache } from "../protocols/runtime-capabilities";
+import { discoverRuntimeCapabilities, RuntimeDiscoveryUnavailable } from "../server/runtime-discovery";
 import { isServiceInstalled, isServiceViable } from "../service";
 import { stopWindowsServiceForRestart, WINDOWS_SERVICE_STOP_ABORT } from "./job-windows-restart";
 import { createUpdateServiceHomePolicy, inspectUpdateServiceHome, type UpdateServiceHomeInspector } from "./service-home-authority";
@@ -41,14 +38,15 @@ import {
   resolveCurrentPnpmGlobalOwner,
   resolvePnpmActiveLauncher,
 } from "./index";
-import type { UpdateCheckDeps } from "./check-types";
+import type { UpdateCheckDeps, UpdateCheckResult } from "./check-types";
 import { managedReleaseDirectory } from "./managed-release";
-export type { UpdateCheckDeps } from "./check-types";
+export type { UpdateCheckDeps, UpdateCheckResult } from "./check-types";
 import type { PnpmGlobalOwner } from "./pnpm-global-install.mjs";
 import { isNewer } from "./notify";
 import { isRealBunBinary } from "../lib/bun-binary-validator.mjs";
 import { planWindowsTrayUpdate } from "./tray-update-plan.mjs";
-import { GUI_UPDATE_FAILURE_NEXT_STEP } from "./update-failure-guidance.mjs";
+import { DASHBOARD_STOP_ARG, dashboardStopFailureMessage, GUI_UPDATE_FAILURE_NEXT_STEP, readDashboardProxyDown, readDashboardProxyRestored, readDashboardStopReason } from "./update-failure-guidance.mjs";
+import type { StopServiceReason } from "../cli/stop-report";
 import {
   npmCachePreflightFailureMessage,
   runNpmCachePreflight,
@@ -58,20 +56,22 @@ import { guiUpdateWorkerCommand } from "./worker-launch";
 import { prepareWorkerUpdateHome, packageOnlyUpdateSucceeded } from "./job-update-home";
 import { defaultWorkerTrayHandoff } from "./job-update-tray";
 import { spawnWorkerPinnedStart } from "./job-pinned-start";
+import { startAuthorizer } from "./npm-state-snapshot.mjs";
 import type { UpdateMutationAuthorizer } from "./mutation-guard.mjs";
 import { spawnBindProbe, strictBindProbeScript } from "./bind-probe";
 import { withoutUpdateTeardownHandover, withUpdateTeardownHandover } from "./teardown-handover";
+import { runMutationChild } from "./timed-mutation-child";
 import type { WorkerLaunchContext } from "./worker-launch";
+import { debPackageOwning, debUpdateHint } from "./deb-ownership";
 
-const RELEASE_NOTES_URL = "https://github.com/lidge-jun/opencodex/releases/latest";
+import { isKnownNpmErrorCode, isKnownPosixSyscall, RELEASE_NOTES_URL, sanitizePersistedUpdateJob, withheldSummary } from "./job-text";
 const UPDATE_JOB_FILENAME = "update-job.json";
-const UPDATE_TIMEOUT_MS = 180_000;
+export const UPDATE_TIMEOUT_MS = 480_000; // in launcher order: 75 s stop, 180 s install, 10 s tree join, one 150 s repair, 60 s status read (#9273)
 const RESTART_TIMEOUT_MS = 60_000;
 // A Windows `service repair` can spend up to 45s in its own serving probe after
-// Task Scheduler/ACL work. The generic 60s child ceiling can kill that valid repair
-// and launch a competing foreground proxy. Keep this below the update worker's 180s
-// ceiling while covering the measured probe plus bounded Windows setup work.
-const WINDOWS_SERVICE_REPAIR_TIMEOUT_MS = 150_000;
+// Task Scheduler/ACL work. Past this the worker reports the overrun and keeps waiting:
+// killing the repair would leave Task Scheduler state unknown.
+export const WINDOWS_SERVICE_REPAIR_TIMEOUT_MS = 150_000;
 const RESTART_HEALTH_TIMEOUT_MS = 30_000;
 const RESTART_STABILITY_WINDOW_MS = 15_000;
 /** Legacy active records did not persist a worker PID, so age is their only safe recovery signal. */
@@ -80,18 +80,6 @@ export const UPDATE_JOB_LEGACY_STALE_MS = 10 * 60_000;
 export const RESTART_PORT_RECLAIM_MS = 30_000;
 
 export type UpdateJobStatus = "running" | "restarting" | "succeeded" | "failed";
-
-export interface UpdateCheckResult {
-  currentVersion: string;
-  latestVersion: string | null;
-  channel: Channel;
-  installer: Installer;
-  updateAvailable: boolean;
-  canUpdate: boolean;
-  command: string;
-  releaseNotesUrl: string;
-  reason?: string;
-}
 
 export interface UpdateJobState {
   id: string;
@@ -139,6 +127,7 @@ const defaultCheckDeps: UpdateCheckDeps = {
   latestVersion,
   managedReleaseDirectory,
   miseUpdateCommand,
+  debPackage: () => debPackageOwning(process.execPath),
 };
 
 function nodeBin(): string {
@@ -238,135 +227,11 @@ function ensureJobDir(): void {
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
 }
 
-/**
- * Describe external text without reproducing it.
- *
- * Use this wherever an `Error.message`, a vendor stream, or any string this module did not
- * compose would otherwise be interpolated into a persisted field. The result names the error's
- * TYPE and size — enough to tell a reader what class of failure occurred — and never its text,
- * which is where the paths and account names live.
- */
-function withheldSummary(error: unknown): string {
-  // `error.name` is writable, so it is external text like the message. A fixed classification
-  // is the only part of an unknown error we can state without repeating something we were
-  // handed: `new Error(...)` with `error.name = "Jane Doe"` was persisting the name verbatim.
-  const name = error instanceof Error ? "Error" : typeof error;
-  // NO MESSAGE TEXT, ever. An earlier version kept messages that carried no path, which sounds
-  // reasonable and is wrong: `spawn denied for Jane Doe` has no path in it and still names a
-  // person. There is no test on message CONTENT that separates a diagnostic from an identity,
-  // so the message does not cross this boundary at all.
-  const code = (error as { code?: unknown } | null)?.code;
-  // Only recognized codes — an arbitrary uppercase `error.code` can be attacker-shaped too.
-  const codeNote = typeof code === "string" && NPM_ERROR_CODES.has(code) ? ` ${code}` : "";
-  const text = error instanceof Error ? error.message : String(error ?? "");
-  // Node's own errors are structured the same way npm's output is: `syscall` and `errno` are
-  // named properties, not prose. Reading those gives a user the actual cause —
-  // `Error EACCES · syscall: mkdir · errno: -13` — without repeating a message that could name
-  // a person or a path. Both are shape-validated: a syscall is a short lowercase identifier and
-  // an errno is an integer, so neither can carry arbitrary text.
-  const parts = [`${name}${codeNote}`];
-  const syscall = (error as { syscall?: unknown } | null)?.syscall;
-  // Same explicit vocabulary as the npm field: a shape check accepts `janedoe`.
-  if (typeof syscall === "string" && POSIX_SYSCALLS.has(syscall)) parts.push(`syscall: ${syscall}`);
-  const errno = (error as { errno?: unknown } | null)?.errno;
-  if (typeof errno === "number" && Number.isInteger(errno)) parts.push(`errno: ${errno}`);
-  parts.push(`${Buffer.byteLength(text, "utf8")} bytes withheld`);
-  return parts.join(" · ");
-}
 
-/**
- * Decide, per field, whether the value is ours to keep.
- *
- * `log` and `error` are composed from this module's own templates; every place that would have
- * interpolated external text now calls `withheldSummary()` first, so the strings arriving here
- * are ours by construction. `releaseNotesUrl` is compared against the module constant rather
- * than pattern-matched, which is what stops a URL-shaped value from smuggling a path.
- * `command` is rendered from validated parts.
- */
-function brandOwnComposedText(key: string, value: unknown): unknown {
-  if (key === "releaseNotesUrl") {
-    return value === RELEASE_NOTES_URL ? value : "";
-  }
-  if (key === "command") {
-    // Render the command shape first, then apply the same path test as every other field. The
-    // renderer only understands space-separated arguments; anything else reaching this field is
-    // not a command we built and must not be trusted because of where it was stored.
-    return typeof value === "string" ? withholdIfPathBearing(renderSafeCommand(value)) : value;
-  }
-  // `log` and `error` are ours by construction, but a caller can still slip external text in by
-  // interpolating it. Withhold any value that carries an absolute path of any form — that is a
-  // narrow, unambiguous test on strings we already control, not the free-text classification
-  // that failed nine times.
-  if (typeof value === "string") return withholdIfPathBearing(value);
-  if (Array.isArray(value)) return value.map(item => (typeof item === "string" ? withholdIfPathBearing(item) : item));
-  return value;
-}
 
-/** Absolute paths cannot appear in text this module composed; if one does, it came from outside. */
-function withholdIfPathBearing(value: string): string {
-  const pathBearing = /[A-Za-z]:[\\/]/.test(value)          // C:\ or C:/
-    || /\\\\/.test(value)                                    // \\server\share
-    || /\\/.test(value)                                      // any backslash
-    || /~[\w.-]*\//.test(value)                              // ~/ or ~user/ anywhere
-    || /[%$][A-Za-z_]/.test(value)                           // %APPDATA%, $HOME
-    || /\/[\w.\-~%]+\//.test(value)                          // any two-segment path run
-    || /\b(?:Users|home|Documents and Settings|AppData|Profiles)\b/i.test(value)
-    || /\r?\n/.test(value);                                  // multi-line vendor output
-  if (!pathBearing) return value;
-  return `<withheld: ${Buffer.byteLength(value, "utf8")} bytes, may contain local paths>`;
-}
 
-/**
- * Keep a command readable without persisting the launcher path it contains.
- *
- * The real npm worker command is `node /Users/<name>/.../bin/ocx.mjs update --tag latest`, so
- * the account name is inside it by construction. Absolute path arguments are replaced with a
- * placeholder and everything else — the binary name, the flags, the tag — is kept, which is the
- * part a reader actually needs.
- */
-function renderSafeCommand(value: string): string {
-  if (!value) return value;
-  // Rebuild from a recognized shape rather than filtering the string we were handed. Content
-  // cannot distinguish `npm install Mary-Jane` — an account name — from a legitimate package
-  // argument, so anything that is not this exact shape is withheld by the caller's path test.
-  const parts = value.trim().split(/\s+/);
-  const tool = parts[0] === "$" ? parts[1] : parts[0];
-  if (tool !== undefined && /^(?:npm|bun|pnpm|yarn|node)$/.test(tool)) {
-    const rendered = parts.map(part =>
-      /^(?:[A-Za-z]:[\\/]|[\\/]|~|\\\\)/.test(part) ? "<path>" : part);
-    // Only fixed flags, our own package spec, and placeholders survive; a bare word that is not
-    // one of those is treated as unknown input and the whole value is withheld.
-    const allowed = rendered.every(part =>
-      part === "$" || part === "<path>"
-      || /^(?:npm|bun|pnpm|yarn|node)$/.test(part)
-      || /^-{1,2}[\w-]+$/.test(part)
-      || /^(?:install|add|update|i)$/.test(part)
-      || /^opencodex(?:@[\w.\-]+)?$/.test(part)
-      || /^(?:latest|preview|next|beta)$/.test(part)
-      || /^\d[\w.\-]*$/.test(part));
-    if (allowed) return rendered.join(" ");
-  }
-  return `<withheld: ${Buffer.byteLength(value, "utf8")} bytes, unrecognized command shape>`;
-}
 
-/**
- * Fields that can carry free-form text and therefore need checking at the write boundary.
- *
- * The rest of the record is a closed vocabulary — statuses, channels, installers, versions, an
- * id, timestamps — so checking it only risks mangling values that were never a disclosure
- * route. Naming the risky fields keeps the boundary narrow and auditable.
- */
-const FREE_TEXT_JOB_FIELDS = new Set(["command", "error", "log", "releaseNotesUrl"]);
 
-/** Apply the per-field rule at the single point where a job reaches disk. */
-function sanitizePersistedUpdateJob(job: UpdateJobState): UpdateJobState {
-  return Object.fromEntries(
-    Object.entries(job).map(([key, item]) => [
-      key,
-      FREE_TEXT_JOB_FIELDS.has(key) ? brandOwnComposedText(key, item) : item,
-    ]),
-  ) as UpdateJobState;
-}
 
 function writeJob(job: UpdateJobState, authorizeMutation: UpdateMutationAuthorizer = () => false,
   kind: "publish" | "package-publish" = "publish"): void {
@@ -476,7 +341,8 @@ export function checkForUpdate(
   const latest = (installer === "source" && !managedRelease) || installer === "standalone" ? null : deps.latestVersion(channel);
   const updateAvailable = !!latest && isNewer(latest, current, channel);
   let reason: string | undefined;
-  let command = installer === "standalone" ? STANDALONE_UPDATE_HINT : managedRelease ? "" : installer === "source"
+  const debPackage = installer === "standalone" ? deps.debPackage?.() ?? null : null;
+  let command = installer === "standalone" ? (debPackage ? debUpdateHint(debPackage) : STANDALONE_UPDATE_HINT) : managedRelease ? "" : installer === "source"
     ? manualSourceCommand()
     : installer === "mise"
       ? (ownership && deps.miseUpdateCommand?.(ownership)) ?? ""
@@ -590,11 +456,10 @@ export function spawnGuiUpdateWorker(
 
   // Single -ArgumentList string with CommandLineToArgvW quoting so paths with
   // spaces survive Start-Process's space-join (array elements lose outer quotes).
-  const psQuote = (value: string): string => `'${value.replace(/'/g, "''")}'`;
   const argumentList = buildWindowsElevatedArgumentList(args);
   const ps = [
     `$env:OCX_SERVICE = '1'`,
-    `$p = Start-Process -FilePath ${psQuote(process.execPath)} -ArgumentList ${psQuote(argumentList)} -WindowStyle Hidden -PassThru`,
+    `$p = Start-Process -FilePath ${quotePowerShell(process.execPath)} -ArgumentList ${quotePowerShell(argumentList)} -WindowStyle Hidden -PassThru`,
     `if (-not $p) { exit 1 }`,
     `Write-Output $p.Id`,
   ].join("; ");
@@ -692,66 +557,55 @@ export function startUpdateJob(
   child.unref();
   return startedJob;
 }
-
 /**
  * Run an update step and record WHAT HAPPENED, not what the tool printed.
  *
- * Raw installer output used to be persisted verbatim, which put local paths and account names
- * into a stored file. Six rounds of trying to sanitize it after the fact each produced a new
- * leak — a wrap inside the keyword, a wrap inside the account name, an indented continuation,
- * three consecutive wraps, an empty continuation line. Every fix was an attempt to reconstruct
- * arbitrary multi-line text well enough to match it, and that is not a problem a redactor can
- * win: the leak surface is whatever npm decides to print.
- *
- * So the raw stream is no longer persisted at all. The job keeps the command, its exit status,
- * and a bounded, structured summary — enough to tell a user which step failed and how, with no
- * free-form vendor text passing through the boundary. Detailed output stays ephemeral.
+ * Raw installer output can carry local paths and account names in any shape npm decides to print,
+ * and redacting it after the fact leaked six times. The job keeps the command, its exit status and
+ * a bounded, structured summary; the raw stream is never persisted.
  */
 function runLoggedCommand(
   job: UpdateJobState,
   bin: string,
   args: string[],
   timeout: number,
-  env?: NodeJS.ProcessEnv,
-  authorizeMutation: UpdateMutationAuthorizer = () => false,
-  kind: Parameters<UpdateMutationAuthorizer>[0] = "runtime",
-): { status: number | null; signal: NodeJS.Signals | null; timedOut: boolean } {
+  authorizeMutation: UpdateMutationAuthorizer,
+  kind: Parameters<UpdateMutationAuthorizer>[0],
+): { status: number | null; signal: NodeJS.Signals | null } {
   job = updateJob(job, {}, `$ ${formatCommand(bin, args)}`);
-  if (!authorizeMutation(kind)) return { status: 1, signal: null, timedOut: false };
-  const result = guardedSpawnSync(authorizeMutation, kind, bin, args, {
-    encoding: "utf8",
-    timeout,
-    windowsHide: true,
-    ...(env ? { env } : {}),
-  });
-  const stdout = typeof result.stdout === "string" ? result.stdout.trim() : "";
-  const stderr = typeof result.stderr === "string" ? result.stderr.trim() : "";
-  const summary = summarizeCommandOutput(stdout, stderr, result.status, result.signal);
+  if (!authorizeMutation(kind)) return { status: 1, signal: null };
+  const result = guardedSpawnSync(authorizeMutation, kind, bin, args, { encoding: "utf8", timeout, windowsHide: true });
+  const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+  const summary = summarizeCommandOutput(text(result.stdout), text(result.stderr), result.status, result.signal);
   if (summary) updateJob(job, {}, summary);
-  return {
-    status: result.status,
-    signal: result.signal,
-    timedOut: (result.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT",
-  };
+  return { status: result.status, signal: result.signal };
 }
 
-/**
- * Recognized npm/libc error codes, as an explicit set.
- *
- * A shape pattern like `E[A-Z]{3,}` is NOT a vocabulary: `C:\Users\ERROR\.npm` matches it, and
- * the summary then re-emits the username the withheld output was protecting. Only codes on this
- * list are surfaced, and only when they appear in npm's canonical `code <CODE>` position.
- */
-const NPM_ERROR_CODES = new Set([
-  "EACCES", "EPERM", "ENOENT", "EEXIST", "ENOTDIR", "EISDIR", "EMFILE", "ENFILE",
-  "ENOSPC", "EROFS", "EXDEV", "ELOOP", "ENAMETOOLONG", "ENOTEMPTY", "EBUSY",
-  "EAGAIN", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "ENOTFOUND", "EAI_AGAIN",
-  "EPROTO", "ECONNABORTED", "EHOSTUNREACH", "ENETUNREACH", "EPIPE",
-  "E401", "E403", "E404", "E409", "E429", "E500", "E503",
-  "EINTEGRITY", "ERESOLVE", "ETARGET", "EPUBLISHCONFLICT", "ENEEDAUTH",
-  "EUSAGE", "EJSONPARSE", "EOTP", "EINVALIDTYPE", "ELIFECYCLE",
-  "ERR_SOCKET_TIMEOUT", "ERR_INVALID_ARG_TYPE", "ERR_MODULE_NOT_FOUND",
-]);
+/** The package and service steps: same record, but past `timeout` the child is reported, never killed (#9273). */
+async function runLoggedMutationCommand(
+  job: UpdateJobState,
+  bin: string,
+  args: string[],
+  timeout: number,
+  env: NodeJS.ProcessEnv | undefined,
+  authorizeMutation: UpdateMutationAuthorizer,
+  kind: "package" | "service",
+  io?: Pick<GuiUpdateWorkerIo, "platform" | "spawnMutationFn" | "mutationTimerFn" | "mutationClearTimerFn">,
+): Promise<{ status: number | null; signal: NodeJS.Signals | null; stopReason?: StopServiceReason | null; proxyDown?: "service" | "direct" | null; proxyRestored?: "service" | null }> {
+  job = updateJob(job, {}, `$ ${formatCommand(bin, args)}`);
+  if (!authorizeMutation(kind)) return { status: 1, signal: null };
+  const captureStop = kind === "package" && (io?.platform ?? process.platform) === "win32"
+    && usesNodeLauncher(job.installer) && args.at(-1) === "--update-worker-result" && !args.includes("--update-package-only");
+  const token = captureStop ? crypto.randomUUID().replaceAll("-", "") : null;
+  const spawnArgs = token ? [...args, DASHBOARD_STOP_ARG + token] : args;
+  const result = await runMutationChild(authorizeMutation, kind, bin, spawnArgs, { timeoutMs: timeout, ...(env ? { env } : {}) }, {
+    spawnFn: io?.spawnMutationFn, setTimer: io?.mutationTimerFn, clearTimer: io?.mutationClearTimerFn,
+    onOverrun: () => { job = updateJob(job, {}, `${kind === "service" ? "Service repair" : "Update step"} is taking longer than expected and is still running. It must not be interrupted or started a second time.`); },
+  });
+  const summary = summarizeCommandOutput(result.stdout.trim(), result.stderr.trim(), result.status, result.signal);
+  if (summary) updateJob(job, {}, summary);
+  return { status: result.status, signal: result.signal, stopReason: readDashboardStopReason(token, result), proxyDown: readDashboardProxyDown(token, result), proxyRestored: readDashboardProxyRestored(token, result) };
+}
 
 /** npm prints `npm ERR! code EACCES`; anchor on that position rather than scanning free text. */
 const NPM_CODE_RECORD = /^\s*npm\s+ERR!\s+code\s+([A-Z][A-Z0-9_]{2,})\s*$/gm;
@@ -774,20 +628,6 @@ const NPM_CODE_RECORD = /^\s*npm\s+ERR!\s+code\s+([A-Z][A-Z0-9_]{2,})\s*$/gm;
  */
 const NPM_FIELD_LINE = /^\s*npm\s+(?:error|ERR!)\s+([a-z0-9]+)\s+(.*)$/gim;
 
-/**
- * POSIX syscall names npm actually reports. An explicit vocabulary, not a shape.
- *
- * `^[a-z][a-z0-9_]{1,20}$` accepts `janedoe`, which is the whole problem: allowlisting the
- * FIELD NAME while leaving its VALUE free-form just moves the leak one level in.
- */
-const POSIX_SYSCALLS = new Set([
-  "open", "openat", "close", "read", "write", "stat", "lstat", "fstat", "mkdir", "rmdir",
-  "unlink", "rename", "symlink", "readlink", "link", "chmod", "chown", "utimes", "access",
-  "scandir", "readdir", "copyfile", "realpath", "futime", "ftruncate", "fchmod", "fchown",
-  "connect", "getaddrinfo", "getnameinfo", "socket", "bind", "listen", "accept", "send",
-  "recv", "shutdown", "spawn", "spawnSync", "kill", "watch", "lchown", "lutimes", "mkdtemp",
-]);
-
 /** Per-field value contracts. A field is only kept when its value satisfies its own rule. */
 const KNOWN_REGISTRY_HOSTS = new Set([
   "registry.npmjs.org",
@@ -798,9 +638,9 @@ const KNOWN_REGISTRY_HOSTS = new Set([
 
 const NPM_FIELD_VALIDATORS: Record<string, (value: string) => string | null> = {
   // A recognized code, nothing else.
-  code: value => (NPM_ERROR_CODES.has(value) ? value : null),
+  code: value => (isKnownNpmErrorCode(value) ? value : null),
   // A known syscall name, nothing else.
-  syscall: value => (POSIX_SYSCALLS.has(value) ? value : null),
+  syscall: value => (isKnownPosixSyscall(value) ? value : null),
   // An integer, rendered from the parsed number so the original string never passes through.
   errno: value => (/^-?\d{1,10}$/.test(value) ? String(Number(value)) : null),
   // Version resolution: the FACT only.
@@ -998,13 +838,13 @@ export interface RestartIo {
   now?: () => number;
   /** Test seam — defaults to process.platform so the Windows-only branch is reachable off Windows. */
   platform?: NodeJS.Platform;
-  /** Service-mode install/reinstall command (defaults to spawnSync via runLoggedCommand). */
+  /** Service-mode install/reinstall command (defaults to the async mutation runner). */
   runService?: (
     job: UpdateJobState,
     bin: string,
     args: string[],
     timeoutMs: number,
-  ) => { status: number | null; signal?: NodeJS.Signals | null; timedOut?: boolean };
+  ) => { status: number | null; signal?: NodeJS.Signals | null } | Promise<{ status: number | null; signal?: NodeJS.Signals | null }>;
   /** Override the explicit restart path (used by finishGuiUpdateRestart tests). */
   restartAfterUpdateFn?: (
     job: UpdateJobState,
@@ -1077,6 +917,13 @@ async function restartAfterUpdate(
   const homePolicy = createUpdateServiceHomePolicy(io.serviceHomeAuthorityFn ?? inspectUpdateServiceHome,
     refusal => { updateJob(job, { status: "failed", restarted: false, error: refusal }, refusal); }, false, io.serviceHomeBaseline);
   if (!homePolicy.check(io.serviceHomeBaseline ? undefined : homePolicy.initial)) return false;
+  // Asked right before every start: another updater may have begun a state restore while this one held no lease.
+  const authorizeStart = startAuthorizer(homePolicy.authorizeMutation, getConfigDir);
+  const startRefused = () => {
+    if (authorizeStart("runtime") || !homePolicy.authorizeMutation("runtime")) return false;
+    updateJob(job, { status: "failed", restarted: false, error: "The proxy was not restarted: an update may not have finished putting your previous settings back. Run 'ocx start' in a terminal to see which folder to check." });
+    return true;
+  };
   const serviceInstalled = homePolicy.initial.kind === "same" && (io.serviceInstalledFn ?? isServiceInstalled)();
   const config = loadConfig();
   // Stop-first update already cleared pid/runtime state, so the pre-update capture is
@@ -1167,34 +1014,20 @@ async function restartAfterUpdate(
       }
     }
     if (!skipServiceInstall) {
-      // `service repair` re-activates a manager whose `ocx start` child cannot join
-      // this lease; holding it through the serving wait kills that child at the deadline (#5760).
+      // `service repair` re-activates a manager whose `ocx start` child cannot join this lease (#5760).
       io.releaseForServiceManagerFn?.();
-      if (!homePolicy.authorizeMutation("runtime")) return false;
+      if (!homePolicy.authorizeMutation("runtime") || startRefused()) return false;
       const prevBake = process.env.OCX_BAKE_PORT;
       process.env.OCX_BAKE_PORT = String(Math.trunc(port));
       let serviceOk = false;
       try {
-        const repairTimeoutMs = (io.platform ?? process.platform) === "win32"
-          ? WINDOWS_SERVICE_REPAIR_TIMEOUT_MS
-          : RESTART_TIMEOUT_MS;
-        const run = io.runService ?? ((j, bin, args, timeoutMs) => runLoggedCommand(j, bin, args, timeoutMs, undefined, homePolicy.authorizeMutation, "service"));
-        const result = homePolicy.authorizeMutation("service") ? run(job, cmd.bin, cmd.args, repairTimeoutMs) : { status: 0, timedOut: false };
+        const repairTimeoutMs = (io.platform ?? process.platform) === "win32" ? WINDOWS_SERVICE_REPAIR_TIMEOUT_MS : RESTART_TIMEOUT_MS;
+        const run = io.runService ?? ((j, bin, args, timeoutMs) => runLoggedMutationCommand(j, bin, args, timeoutMs, undefined, authorizeStart, "service", io));
+        const result = homePolicy.authorizeMutation("service") ? await run(job, cmd.bin, cmd.args, repairTimeoutMs) : { status: 0 };
         serviceOk = homePolicy.serviceAllowed && result.status === 0;
         if (!serviceOk && homePolicy.serviceAllowed) {
-          if (result.timedOut) {
-            // UAC and scheduler mutation can outlive a fixed child deadline. Once the
-            // worker kills that child, ownership is ambiguous: launching a foreground
-            // proxy here can race a registration that completes moments later.
-            updateJob(job, {}, "Service repair timed out with Task Scheduler state unknown; refusing a competing direct start.");
-            throw new Error(
-              "Service repair timed out with Task Scheduler state unknown; refusing a competing direct start. "
-              + "Run 'ocx service status', then 'ocx service repair' by hand.",
-            );
-          }
-          // The refresh that just failed was `ocx service repair`. Advising `install`
-          // here would send the user to re-registration (UAC, possible WinSW backend
-          // switch) for a service that is already registered; name the failed command.
+          // Name the command that failed: advising `install` would re-register (UAC, possible
+          // WinSW backend switch) a service that is already registered.
           updateJob(
             job,
             {},
@@ -1305,7 +1138,7 @@ async function restartAfterUpdate(
   // Injected spawnStart keeps unit tests deterministic (one call). Production path
   // retries on missing /healthz after prepare + ghost-LISTEN clear.
   if (io.spawnStart) {
-    if (!homePolicy.authorizeMutation("runtime")) return false;
+    if (!homePolicy.authorizeMutation("runtime") || startRefused()) return false;
     io.spawnStart(job, job.installer, port, launcher);
     return fallback;
   }
@@ -1378,8 +1211,8 @@ async function restartAfterUpdate(
       );
       continue;
     }
-    if (!homePolicy.authorizeMutation("runtime")) return false;
-    const child = spawnPinnedStart(job, job.installer, port, launcher, homePolicy.authorizeMutation);
+    if (!homePolicy.authorizeMutation("runtime") || startRefused()) return false;
+    const child = spawnPinnedStart(job, job.installer, port, launcher, authorizeStart);
     lastChild = child;
     const retireChild = () => {
       if (lastChild === child) lastChild = null;
@@ -1445,7 +1278,7 @@ function restartFailureHint(port: number, installer: Installer): string {
 
 type AwaitHealthyResult =
   | { ok: true }
-  | { ok: false; reason: "timeout" | "flapped" };
+  | { ok: false; reason: "timeout" | "flapped" | "unverified" };
 
 /**
  * Wait for an identity-checked /healthz on the captured listen target, then require a short
@@ -1458,15 +1291,21 @@ async function awaitRestartedProxyHealthy(
 ): Promise<AwaitHealthyResult> {
   // Fresh post-update starts are busy with catalog sync / OAuth; a single 750ms
   // /healthz miss must not fail the job. Use a longer probe and tolerate brief blips.
-  const probe = io.probeProxy ?? (async (port: number, hostname?: string) => (
-    !!(await proxyIdentityAt(port, { hostname }, { timeoutMs: 2_000, attempts: 3 }))
-  ));
+  const { port, hostname } = captured;
+  const capabilities = new RuntimeCapabilityCache();
+  const probe = async (): Promise<boolean | "unverified"> => {
+    try {
+      if (io.probeProxy) return await io.probeProxy(port, hostname);
+      return !!(await defaultProbeProxyIdentity(port, hostname, { timeoutMs: 2_000, attempts: 3, capabilities }));
+    } catch (error) {
+      if (error instanceof RuntimeDiscoveryUnavailable) return "unverified";
+      throw error;
+    }
+  };
   const sleep = io.sleepMs ?? (async (ms: number) => {
     await new Promise(resolve => setTimeout(resolve, ms));
   });
   const now = io.now ?? (() => Date.now());
-  const port = captured.port;
-  const hostname = captured.hostname;
   const startDeadline = now() + (io.healthTimeoutMs ?? RESTART_HEALTH_TIMEOUT_MS);
   /** Consecutive failed probes before the stability window counts as a flap. */
   const stabilityMissLimit = 3;
@@ -1475,13 +1314,19 @@ async function awaitRestartedProxyHealthy(
     // Always make one identity-aware probe at or after the boundary. A replacement
     // becoming healthy on the final tick must not be mistaken for a timeout.
     const finalProbe = now() >= startDeadline;
-    if (await probe(port, hostname)) {
+    const arrival = await probe();
+    if (arrival === true) {
       updateJob(job, {}, `Proxy reported healthy on ${hostname}:${port}; confirming it stays up...`);
       const stableUntil = now() + RESTART_STABILITY_WINDOW_MS;
       let misses = 0;
+      let verificationPending = false;
       while (now() < stableUntil) {
-        if (await probe(port, hostname)) {
+        const observation = await probe();
+        if (observation !== false) {
+          // A responding listener breaks a run of health failures. Only a verified
+          // response clears uncertainty from an earlier missed capability read.
           misses = 0;
+          verificationPending = observation === "unverified";
         } else {
           misses += 1;
           if (misses >= stabilityMissLimit) {
@@ -1491,14 +1336,13 @@ async function awaitRestartedProxyHealthy(
         }
         await sleep(500);
       }
+      if (verificationPending) return { ok: false, reason: "unverified" };
       updateJob(job, {}, `Proxy stayed healthy for ${Math.trunc(RESTART_STABILITY_WINDOW_MS / 1000)}s after restart.`);
       return { ok: true };
     }
-    if (finalProbe) break;
+    if (finalProbe) return { ok: false, reason: arrival === "unverified" ? "unverified" : "timeout" };
     await sleep(Math.min(250, Math.max(0, startDeadline - now())));
   }
-
-  return { ok: false, reason: "timeout" };
 }
 
 /**
@@ -1511,6 +1355,7 @@ async function confirmRestartedProxy(
   job: UpdateJobState,
   captured: { port: number; hostname: string },
   io: RestartIo = {},
+  unsupervised = false,
 ): Promise<boolean> {
   /* [Decision Log]
   - 목적과 의도: GUI update job이 detached restart 요청만 보고 성공 처리하지 않도록, 실제 프록시 복귀 여부를 확인한다.
@@ -1522,16 +1367,15 @@ async function confirmRestartedProxy(
   */
   const result = await awaitRestartedProxyHealthy(job, captured, io);
   if (result.ok) return true;
+  if (result.reason === "unverified") return unverifiedRestart(job, unsupervised);
   const port = captured.port;
   const hostname = captured.hostname;
-  const error = result.reason === "flapped"
+  const reason = result.reason === "flapped"
     ? `proxy restart became unhealthy on ${hostname}:${port}`
     : `proxy restart never became healthy on ${hostname}:${port}`;
-  updateJob(job, {
-    status: "failed",
-    restarted: false,
-    error,
-  }, restartFailureHint(port, job.installer));
+  const error = unsupervised ? `${reason}.${UNSUPERVISED_RISK}` : reason;
+  updateJob(job, { status: "failed", restarted: false, error },
+    unsupervised ? `Update installed, but ${error}` : restartFailureHint(port, job.installer));
   return false;
 }
 
@@ -1546,25 +1390,77 @@ export function confirmRestartAfterUpdateForTests(
 async function defaultProbeProxyIdentity(
   port: number,
   hostname?: string,
+  options: {
+    timeoutMs: number;
+    attempts: number;
+    capabilities?: RuntimeCapabilityCache;
+    final?: { deadline: number; now: () => number };
+  } = { timeoutMs: 750, attempts: 1 },
 ): Promise<RestartProxyIdentity | null> {
-  try {
-    const res = await fetch(`http://${probeHostname(hostname)}:${port}/healthz`, {
-      signal: AbortSignal.timeout(750),
-    });
-    if (!res.ok) return null;
-    const body = (await res.json().catch(() => null)) as HealthzIdentity | null;
-    if (!isOpencodexHealthz(body)) return null;
-    return {
-      pid: typeof body?.pid === "number" ? body.pid : null,
-      // Validate the shape at the boundary where the value ENTERS, not where it is logged.
-      // `/healthz` is answered by whatever is listening on that port, so a hostile or confused
-      // responder can return any string here — and the restart-evidence reasons below
-      // interpolate it into a persisted field. A version is a version or it is nothing.
-      ...(isHealthzVersion(body?.version) ? { version: body.version } : {}),
-    };
-  } catch {
+  const { capabilities, final, ...probeOptions } = options;
+  const { identity, verdict } = await observeStartupEndpoint(port, { hostname: hostname ?? "127.0.0.1" }, probeOptions);
+  if (!identity) {
+    capabilities?.clear();
+    if (final && verdict === "unknown") throw new RuntimeDiscoveryUnavailable();
     return null;
   }
+  // Refuse incompatible replacements explicitly. Reporting them as absent could trigger a second start.
+  const live = { ...identity, port, hostname, source: "runtime" as const };
+  try {
+    const timeoutMs = final ? final.deadline - final.now() : undefined;
+    if (timeoutMs !== undefined && timeoutMs <= 0) throw new RuntimeDiscoveryUnavailable();
+    await discoverRuntimeCapabilities(live, { timeoutMs }, capabilities);
+    return identity;
+  } catch (error) {
+    capabilities?.clear();
+    throw error;
+  }
+}
+
+/** After stability, only confirmed absence or contrary replacement evidence permits another restart.
+ * Share one deadline across health, the signed capability read and the pauses between attempts.
+ */
+async function finalRestartIdentity(
+  { port, hostname }: { port: number; hostname: string },
+  io: RestartIo,
+): Promise<RestartProxyIdentity | null | "unverified"> {
+  const now = io.now ?? Date.now;
+  const sleep = io.sleepMs ?? (ms => Bun.sleep(ms));
+  const deadline = now() + 2_000;
+  let lastMiss: null | "unverified" = "unverified";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const started = now();
+    const timeoutMs = Math.min(750, deadline - started);
+    if (timeoutMs <= 0) return "unverified";
+    try {
+      const identity = io.probeProxyIdentity
+        ? await io.probeProxyIdentity(port, hostname)
+        : await defaultProbeProxyIdentity(port, hostname, {
+          timeoutMs, attempts: 1, final: { deadline: started + timeoutMs, now },
+        });
+      if (now() >= deadline) return "unverified";
+      if (identity) return identity;
+      // The listener can exit after an inconclusive read. Only the latest observation counts.
+      lastMiss = null;
+    } catch (error) {
+      if (!(error instanceof RuntimeDiscoveryUnavailable)) throw error;
+      lastMiss = "unverified";
+    }
+    const delay = Math.min(100, deadline - now());
+    if (attempt < 2 && delay > 0) await sleep(delay);
+  }
+  return lastMiss;
+}
+
+const UNSUPERVISED_RISK = " Service supervision is unconfirmed. A direct fallback may be running UNSUPERVISED. "
+  + "After checking ownership, run 'ocx service repair'.";
+
+function unverifiedRestart(job: UpdateJobState, unsupervised = false): false {
+  const message = "Update installed, but the proxy restart could not be verified. "
+    + "Run 'ocx status' and 'ocx service status' to check the serving runtime and its owner before restarting manually."
+    + (unsupervised ? UNSUPERVISED_RISK : "");
+  updateJob(job, { status: "failed", restarted: false, error: message }, message);
+  return false;
 }
 
 /**
@@ -1627,7 +1523,8 @@ export const npmSelfUpdateRestartEvidence = packageManagerSelfUpdateRestartEvide
  * calls `stopWindows()` on that healthy listener, then often fails elevation from the
  * non-interactive worker — leaving the captured port (default 10100) dead until a manual
  * restart. Prefer confirming the package-manager self-update's own restart first; only re-run restart
- * when that probe fails. Bun/source installs still always take the explicit restart path.
+ * for a failed health check or verified stale identity, never for capability uncertainty.
+ * Bun/source installs still always take the explicit restart path.
  *
  * Probe-first applies only to service-managed npm/pnpm installs: without a service, `ocx.mjs`
  * only prints `ocx start` and never brings the proxy back, so waiting would always burn
@@ -1675,10 +1572,8 @@ export async function finishGuiUpdateRestart(
         }
         const already = await awaitRestartedProxyHealthy(job, captured, io);
         if (already.ok) {
-          const identity = await (io.probeProxyIdentity ?? defaultProbeProxyIdentity)(
-            captured.port,
-            captured.hostname,
-          );
+          const identity = await finalRestartIdentity(captured, io);
+          if (identity === "unverified") return unverifiedRestart(job);
           const evidence = packageManagerSelfUpdateRestartEvidence(job, captured, identity);
           if (evidence.ok) {
             updateJob(
@@ -1693,6 +1588,8 @@ export async function finishGuiUpdateRestart(
             {},
             `${installer} self-update left a healthy proxy but ${evidence.reason}; performing explicit restart...`,
           );
+        } else if (already.reason === "unverified") {
+          return unverifiedRestart(job);
         } else {
           updateJob(job, {}, `${installer} self-update did not leave a healthy proxy; performing explicit restart...`);
         }
@@ -1702,11 +1599,18 @@ export async function finishGuiUpdateRestart(
   const restartFn = io.restartAfterUpdateFn ?? restartAfterUpdate;
   const restarted = await restartFn(job, captured, io);
   if (restarted === false) return false;
-  // Bun/source: health alone remains enough unless a richer identity probe is supplied.
-  const confirm = !usesNodeLauncher(installer) && !io.probeProxyIdentity ? confirmRestartedProxy : confirmPackageManagerExplicitRestart;
-  const confirmed = await confirm(job, captured, io);
-  if (confirmed && restarted === "unsupervised") updateJob(job, ...unsupervisedRestartFailure(captured.port)); // #7043
-  return confirmed && restarted !== "unsupervised";
+  const unsupervised = restarted === "unsupervised";
+  let confirmed: boolean;
+  try {
+    confirmed = usesNodeLauncher(installer) || io.probeProxyIdentity
+      ? await confirmPackageManagerExplicitRestart(job, captured, io, unsupervised)
+      : await confirmRestartedProxy(job, captured, io, unsupervised);
+  } catch (error) {
+    if (!unsupervised) throw error;
+    return unverifiedRestart(job, true);
+  }
+  if (confirmed && unsupervised) updateJob(job, ...unsupervisedRestartFailure(captured.port)); // #7043
+  return confirmed && !unsupervised;
 }
 
 /**
@@ -1718,27 +1622,13 @@ export async function finishGuiUpdateRestart(
 async function confirmPackageManagerExplicitRestart(
   job: UpdateJobState,
   captured: { port: number; hostname: string; oldPid?: number },
-  io: RestartIo = {},
+  io: RestartIo,
+  unsupervised: boolean,
 ): Promise<boolean> {
-  const healthy = await awaitRestartedProxyHealthy(job, captured, io);
-  if (!healthy.ok) {
-    const port = captured.port;
-    const hostname = captured.hostname;
-    const error = healthy.reason === "flapped"
-      ? `proxy restart became unhealthy on ${hostname}:${port}`
-      : `proxy restart never became healthy on ${hostname}:${port}`;
-    updateJob(job, {
-      status: "failed",
-      restarted: false,
-      error,
-    }, restartFailureHint(port, job.installer));
-    return false;
-  }
+  if (!await confirmRestartedProxy(job, captured, io, unsupervised)) return false;
 
-  const identity = await (io.probeProxyIdentity ?? defaultProbeProxyIdentity)(
-    captured.port,
-    captured.hostname,
-  );
+  const identity = await finalRestartIdentity(captured, io);
+  if (identity === "unverified") return unverifiedRestart(job, unsupervised);
   const evidence = packageManagerSelfUpdateRestartEvidence(job, captured, identity);
   if (!evidence.ok) {
     updateJob(job, {
@@ -1785,13 +1675,17 @@ export interface GuiUpdateWorkerIo {
   trayHandoffFn?: (capturePlan?: Parameters<typeof defaultWorkerTrayHandoff>[0], authorizeMutation?: UpdateMutationAuthorizer) => ReturnType<typeof planWindowsTrayUpdate> | Promise<ReturnType<typeof planWindowsTrayUpdate>>;
   /** Isolated tray command runner for focused worker tests (default: runLoggedCommand). */
   trayCommandFn?: GuiUpdateWorkerIo["runCommandFn"];
+  /** Async child seam for the package and service mutation runner. */
+  spawnMutationFn?: typeof import("node:child_process").spawn;
+  mutationTimerFn?: (callback: () => void, timeoutMs: number) => unknown;
+  mutationClearTimerFn?: (timer: unknown) => void;
   runCommandFn?: (
     job: UpdateJobState,
     bin: string,
     args: string[],
     timeout: number,
     env?: NodeJS.ProcessEnv,
-  ) => { status: number | null; signal: NodeJS.Signals | null };
+  ) => { status: number | null; signal: NodeJS.Signals | null; stopReason?: StopServiceReason | null; proxyDown?: "service" | "direct" | null; proxyRestored?: "service" | null };
 }
 export async function runGuiUpdateWorker(
   jobId: string,
@@ -1817,6 +1711,7 @@ export async function runGuiUpdateWorker(
     hostname: (runtimeTrusted ? rt.hostname : undefined) ?? preUpdateConfig.hostname ?? "127.0.0.1",
     ...(runtimeTrusted && livePid ? { oldPid: livePid } : {}),
   };
+  let confirmingRestart = false;
   let trayWasInstalled = false;
   let trayWasRunning = false;
   let activeLauncher = packageLauncherPath();
@@ -1826,7 +1721,7 @@ export async function runGuiUpdateWorker(
   const trayRun = (args: string[], timeout: number) => {
     if (!workerAuthorizeMutation(args[1] === "start" ? "own-tray" : "tray")) return { status: 1, signal: null };
     return io.trayCommandFn ? io.trayCommandFn(job!, process.execPath, [activeLauncher, ...args], timeout)
-      : runLoggedCommand(job!, process.execPath, [activeLauncher, ...args], timeout, undefined, workerAuthorizeMutation, args[1] === "start" ? "own-tray" : "tray");
+      : runLoggedCommand(job!, process.execPath, [activeLauncher, ...args], timeout, workerAuthorizeMutation, args[1] === "start" ? "own-tray" : "tray");
   };
   if (!job) {
     job = {
@@ -1925,7 +1820,9 @@ export async function runGuiUpdateWorker(
     const updateEnv = restart ? withUpdateTeardownHandover(process.env) : withoutUpdateTeardownHandover(process.env);
     // Raw package-manager lanes cannot carry the baseline argv; the parent rechecks it at the boundary.
     if (!homePolicy.authorizeMutation("package")) { refuseWorkerHome(); return; }
-    const result = (io.runCommandFn ?? runLoggedCommand)(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv, homePolicy.authorizeMutation, "package");
+    const result = io.runCommandFn
+      ? await io.runCommandFn(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv)
+      : await runLoggedMutationCommand(job, cmd.bin, cmd.args, UPDATE_TIMEOUT_MS, updateEnv, homePolicy.authorizeMutation, "package", io);
     if (packageOnlyUpdateSucceeded(cmd, result.status, homePolicy.packageOnly)) {
       homePolicy.check({ kind: "unknown" });
       if (!homePolicy.authorizeMutation("package-publish")) { refuseWorkerHome(); return; }
@@ -1945,7 +1842,8 @@ export async function runGuiUpdateWorker(
         status: "failed",
         exitCode: result.status,
         signal: result.signal,
-        error: `update command failed (${result.status ?? "?"}). ${GUI_UPDATE_FAILURE_NEXT_STEP}`,
+        error: dashboardStopFailureMessage(result.stopReason, result.proxyDown, result.proxyRestored)
+          || `update command failed (${result.status ?? "?"}). ${GUI_UPDATE_FAILURE_NEXT_STEP}`,
       });
       return;
     }
@@ -1971,6 +1869,7 @@ export async function runGuiUpdateWorker(
     if (restart) {
       const outcome = await runUpdateRestartWithOwnershipLease(io.resolveOwnershipFn, async lease => {
         job = updateJob(job!, { status: "restarting" }, "Update installed. Restarting proxy...");
+        confirmingRestart = true;
         return finishGuiUpdateRestart(job!, captured, check.installer, {
           ...io.restartIo,
           serviceHomeAuthorityFn: io.restartIo?.serviceHomeAuthorityFn ?? io.serviceHomeAuthorityFn, serviceHomeBaseline: homePolicy.initial,
@@ -1979,6 +1878,7 @@ export async function runGuiUpdateWorker(
           packageLauncherPathFn: () => activeLauncher,
         });
       });
+      confirmingRestart = false;
       if (outcome.kind === "veto") { if (!homePolicy.authorizeMutation("publish")) { refuseWorkerHome(); return; } writeJob(prepareUpdateJob(job, { status: "succeeded", restarted: false }, outcome.notice), homePolicy.authorizeMutation, "publish"); return; }
       if (!outcome.value) return;
       if (!homePolicy.authorizeMutation("publish")) { refuseWorkerHome(); return; }
@@ -1990,6 +1890,10 @@ export async function runGuiUpdateWorker(
   } catch (err) {
     if (check.installer === "pnpm") activeLauncherVerified = false;
     if (trayWasRunning && activeLauncherVerified && workerAuthorizeMutation("own-tray")) trayRun(["tray", "start"], 15_000);
+    if (confirmingRestart) {
+      unverifiedRestart(job);
+      return;
+    }
     updateJob(job, {
       status: "failed",
       error: withheldSummary(err),

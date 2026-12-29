@@ -4,15 +4,9 @@ import { formatUsageReport } from "../../src/cli/usage-report";
 /** formatUsageReport returns lines; assertions here are about rendered text. */
 const joinReport = (input: Parameters<typeof formatUsageReport>[0]): string => formatUsageReport(input).join("\n");
 import { formatAccountTable, type AccountRowForTest } from "../../src/cli/account";
+import { providerQuotaLine } from "../../src/cli/account-extended";
 import { fetchRows, type AccountDeps } from "../../src/cli/account-api";
 
-/**
- * #2700, #2703: the CLI discarded fields the API already returned.
- *
- * Each case here is a field that existed on the wire, was declared in a type, and never
- * reached the operator -- the failure mode where the code typechecks, the renderer reads
- * correctly, and only the output is wrong.
- */
 describe("#2700 usage report renders per-account totals", () => {
   const base = {
     range: "7d",
@@ -119,7 +113,8 @@ describe("#2703 paused state and the 5h window reach the operator", () => {
 
   test("a 5h-only quota renders instead of collapsing to a dash", () => {
     const out = formatAccountTable([row({ quota: { fiveHourPercent: 42 } })], true);
-    expect(out).toContain("5h 42%");
+    expect(out).toContain("5h 58% left");
+    expect(providerQuotaLine("openai", { provider: "openai", quota: { shortPercent: 42 } })).toContain("5h 58% left");
   });
 });
 
@@ -222,6 +217,35 @@ describe("Codex account identity projection", () => {
   });
 });
 
+/** Terminal column at which `text` starts on the line that contains it. */
+const startColumn = (out: string, text: string): number => {
+  const line = out.split("\n").find(candidate => candidate.includes(text));
+  if (line === undefined) throw new Error(`no line contains ${text}`);
+  return Bun.stringWidth(line.slice(0, line.indexOf(text)));
+};
+
+describe("tables stay aligned when a cell uses two-column characters", () => {
+  test("account rows keep later columns under their header", () => {
+    const row = (id: string, label: string): AccountRowForTest =>
+      ({ provider: "openai", type: "codex", id, label, active: true }) as AccountRowForTest;
+    const out = formatAccountTable([row("acct_1", "회사 계정"), row("acct_2", "🚀 team")]);
+    expect(out.split("\n").slice(1).map(line => startColumn(line, "selected")))
+      .toEqual([startColumn(out, "STATUS"), startColumn(out, "STATUS")]);
+  });
+
+  test("usage rows keep later columns under their header", () => {
+    const out = joinReport({
+      range: "7d",
+      summary: { requests: 10, totalTokens: 1000 },
+      accounts: [
+        { accountLogLabel: "회사 계정", requests: 7, totalTokens: 700 },
+        { accountLogLabel: "work-account", requests: 3, totalTokens: 300 },
+      ],
+    });
+    expect(startColumn(out, "700")).toBe(startColumn(out, "300"));
+  });
+});
+
 describe("#2705 access key usage columns", () => {
   async function listOutput(payload: Record<string, unknown>): Promise<string> {
     const { handleAccessCommand } = await import("../../src/cli/access");
@@ -251,6 +275,19 @@ describe("#2705 access key usage columns", () => {
     expect(out).toContain("1,204");
     expect(out).toContain("18,330");
     expect(out).toContain("2026-08-27T04:11:00Z");
+  });
+
+  test("a key with a Korean name keeps the columns after it aligned", async () => {
+    const usage = { requests7d: 1204, totalRequests: 18330, lastUsedAt: "2026-08-27T04:11:00Z" };
+    const out = await listOutput({
+      keys: [
+        { id: "k_1", name: "회사 노트북 키", prefix: "ocx_data_abc...", usage },
+        { id: "k_2", name: "laptop", prefix: "ocx_data_def...", usage },
+      ],
+      attributionSince: "2026-07-29T00:00:00Z",
+    });
+    expect([startColumn(out, "ocx_data_abc"), startColumn(out, "ocx_data_def")])
+      .toEqual([startColumn(out, "PREFIX"), startColumn(out, "PREFIX")]);
   });
 
   test("an ambiguous key prints the marker and NEVER a fabricated 0", async () => {
@@ -326,13 +363,6 @@ describe("#2705 access key usage columns", () => {
   });
 });
 
-/**
- * The OAuth account DTO declares `plan` optional because older proxies never sent it.
- * An absent key means the proxy predates tier reporting while `plan: null` means the
- * proxy checked and found no tier -- the same silently-wrong-output class of defect as
- * the fields above, one layer earlier: the wire value was fine and the projection
- * rewrote it.
- */
 describe("OAuth plan field preserves the wire presence signal", () => {
   const deps = (accounts: Array<Record<string, unknown>>): AccountDeps => ({
     baseUrl: "http://127.0.0.1:10100",

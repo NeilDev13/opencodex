@@ -2,15 +2,8 @@ import { upstreamValidationIssues, type ValidationIssue } from "../lib/upstream-
 import { isDeveloperRoleRejection } from "../lib/developer-role-rejection";
 import { clientFacingModelText, errorDestinationText, providerErrorDestinationLabel } from "../lib/error-destination";
 import { knownModelIdentity } from "../lib/model-identity";
-/**
- * Proxy-authored failure detail for request logs.
- *
- * Some transports describe a failure themselves (header timeout, body stall, byte cap, client close,
- * a restated upstream status and closed error type). The row keeps a closed FailureDetail code with
- * bounded parameters (src/lib/failure-detail.ts); the English text goes only into the context's
- * upstreamError, which internal classifiers and status heuristics read and which never reaches a row.
- * Only proxy-composed text may be passed here.
- */
+import { isReplayRefusalResponse, replayRefusalDetail } from "../lib/upstream-retry";
+/** Proxy-authored failure detail for request logs. */
 import { boundedFailureDetail, providerErrorTypeOf, providerFailureDetailOf, type FailureDetail, type FailureDetailCode } from "../lib/failure-detail";
 
 export type { FailureDetail };
@@ -42,7 +35,33 @@ export function upstreamErrorIsLocal(logCtx: object): boolean {
   return localOnly.has(logCtx);
 }
 
-/** One attempt's local verdict on a reused context: the proxy-text mark and the detail recorded with it. */
+/**
+ * Record a replay refusal this process synthesized. Its 429 is a transport verdict, not a provider
+ * rate limit. The row also names what ended the exchange when the transport saw it; an unknown cause
+ * adds no detail. Returns false, writing nothing, for any other response, so a refusal code read from
+ * an upstream body never becomes a cause this process did not observe.
+ */
+export function recordSyntheticReplayRefusal(
+  logCtx: Pick<import("./request-log").RequestLogContext, "causeHint" | "terminalSource" | "failureDetail">,
+  response: Response,
+): boolean {
+  if (!isReplayRefusalResponse(response)) return false;
+  logCtx.causeHint = "transport-ambiguous";
+  logCtx.terminalSource = "synthetic";
+  const detail = replayRefusalDetail(response);
+  if (detail) logCtx.failureDetail = detail;
+  return true;
+}
+
+export async function withSyntheticReplayRefusalLog(
+  logCtx: Pick<import("./request-log").RequestLogContext, "causeHint" | "terminalSource" | "failureDetail">,
+  request: () => Promise<Response>,
+): Promise<Response> {
+  const response = await request();
+  recordSyntheticReplayRefusal(logCtx, response);
+  return response;
+}
+
 export interface LocalFailureState { local: boolean; detail?: FailureDetail }
 
 /**
@@ -122,11 +141,6 @@ const isRecord = (value: unknown): value is Record<string, unknown> => !!value &
  */
 const developerRoleValidation = (): ValidationIssue[] => [{ field: "messages.role", type: "enum" }];
 
-/**
- * Capture bounded schema facts before a 4xx is replaced by the client-facing error policy. Only a caller
- * holding the provider's own body sets `providerBody`, which also reads its message once for a
- * developer-role rejection; a body this proxy formatted keeps validation-only capture.
- */
 export function recordUpstreamValidationDetail(
   logCtx: { failureDetail?: FailureDetail }, status: number, payload: unknown, options: { providerBody?: boolean } = {},
 ): void {
@@ -147,14 +161,6 @@ export function recordUpstreamValidationDetail(
   logCtx.failureDetail = boundedFailureDetail({ code: "provider_error", type: nested?.type ?? record?.type, validation });
 }
 
-/**
- * Capture the closed provider error class from a raw upstream error body (#8446): the envelope
- * `type` (Anthropic/OpenAI) or Google's `error.status`, the latter also as the first element of a
- * streamed JSON array. Validation pairs keep their existing capture and win when present. Only
- * callers holding the provider's own body may use this; a body this proxy formatted is not evidence.
- * An adapter transport that rewrote the body (normalizeUpstreamHttpErrorResponse) attached the class
- * it read from the original to `response`, which is preferred.
- */
 export function recordUpstreamProviderErrorDetail(
   logCtx: { failureDetail?: FailureDetail },
   status: number,
@@ -180,7 +186,6 @@ export function recordUpstreamProviderErrorDetail(
   providerDetails.set(logCtx, detail);
 }
 
-/** The provider detail each context last recorded, so a later success can retract exactly that one. */
 const providerDetails = new WeakMap<object, FailureDetail>();
 
 /**

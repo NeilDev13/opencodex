@@ -39,15 +39,16 @@ import { modelInList } from "../../types";
 import { CODEX_REASONING_LEVELS, codexEffortRank, configuredReasoningEfforts, modelRecordValue, sanitizeCodexReasoningEfforts } from "../../reasoning-effort";
 import { isModelVisionSidecarConsumer } from "../../vision/eligibility";
 import { getModelMetadata, getModelMetadataCaseInsensitive, listModelMetadata, resolveMetadataProvider, type ModelMetadata } from "../../generated/model-metadata";
+import { copyCapabilityOrigins } from "../../providers/reasoning-capabilities";
 import { enrichProviderFromRegistry, shouldCaseFoldMetadataModelId } from "../../providers/derive";
-import { applyRegistryCapabilitySeedFill, captureCatalogModelPolicy } from "./model-hints";
+import { applyRegistryCapabilitySeedFill, captureCatalogModelPolicy, captureUserReasoningLists } from "./model-hints";
 import {
   captureFastPolicyAuthority,
   fastPolicyForModel,
   serviceTierSupportFromPolicy,
 } from "../../providers/service-tier";
 import type { FastPolicyAuthority } from "../../providers/fastwire";
-import { effectiveGoogleMode, getProviderRegistryEntry, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../../providers/registry";
+import { effectiveGoogleMode, getProviderRegistryEntry, providerCapabilityError, providerMatchesRegistryTransport, registryEntryForProviderDestination } from "../../providers/registry";
 import { parseAntigravityAvailableModels, registerAntigravityDiscoveredWireModels } from "../../providers/antigravity-models";
 import { applyProviderContextCap, providerContextCap, resolveUnknownRoutedContextWindow } from "../../providers/context-cap";
 import { clampAutoCompactTokenLimit } from "../../providers/auto-compact-budget";
@@ -368,6 +369,7 @@ export function captureProviderGather(
 ): CapturedProviderGather {
   const metadataConfigDir = getConfigDir();
   const enriched = detachedClone(withCanonicalOpenAiForwardAuthDefault(name, configured));
+  copyCapabilityOrigins(configured.modelCapabilities, enriched.modelCapabilities);
   // Bound seed windows while the clone still distinguishes operator settings from defaults.
   applyRegistryCapabilitySeedFill(name, enriched);
   enrichProviderFromRegistry(name, enriched);
@@ -393,6 +395,7 @@ export function captureProviderGather(
   // with the resolver's per-key registry fill would turn "no configured default" into a seed default.
   const provider = recursivelyFreeze(enriched);
   captureCatalogModelPolicy(name, provider);
+  captureUserReasoningLists(provider, configured, (getProviderRegistryEntry(name) ?? registryEntryForProviderDestination(configured))?.id ?? name);
   const fastPolicyAuthority = captureFastPolicyAuthority(
     name,
     provider,
@@ -428,6 +431,7 @@ export function captureProviderGather(
   const policy = detachedFrozen({
     provider: name,
     registryTransportMatch,
+    reserveReasoningOutputHeadroom: registryEntryForProviderDestination(provider)?.reserveReasoningOutputHeadroom === true,
     location: {
       spec: discovery.spec ? "present" as const : "absent" as const,
       url: capturedField(discovery.spec, "url"),
@@ -472,7 +476,7 @@ export function captureGatherFlight(
   const providers = Object.entries(config.providers)
     // A decision service (canonical TypeSafe or a self-hosted `jev-decision` row) owns no model
     // transport: never probe its endpoint for /models and never publish its model id as routable.
-    .filter(([name, provider]) => provider.disabled !== true && provider.adapter !== "jev-decision"
+    .filter(([name, provider]) => provider.disabled !== true && provider.adapter !== "jev-decision" && !providerCapabilityError(name, provider)
       && (onlyProvider === undefined || name === onlyProvider))
     .map(([name, provider]) => captureProviderGather(
       name,
@@ -504,11 +508,10 @@ export function captureGatherFlight(
       headers: provider.request.headersWithCredential,
       url: provider.request.url,
     }))),
-    // Every enriched provider row the flight will gather from, in admission order.
-    // Anything that can change a catalog row lives in here by construction.
     providerGraphIdentity: keyedGatherIdentity("catalog-gather-provider-graph-v1",
       providers.map(provider => ({
         name: provider.name,
+        effectiveAlias: provider.effectiveAlias,
         metadataConfigDir: provider.metadataConfigDir,
         // `fetch` is a caller-owned transport executor, not admitted state: the
         // outbound transport honors it so a caller can supply its own HTTP path.
@@ -552,9 +555,10 @@ export function materializeCapturedHeaders(
   ]));
 }
 
-function providerCatalogFingerprint(name: string, prov: OcxProviderConfig): Record<string, unknown> {
+function providerCatalogFingerprint(name: string, prov: OcxProviderConfig, config: OcxConfig): Record<string, unknown> {
   return {
     n: name,
+    effectiveAlias: effectiveProviderAliasDecision(name, prov, config),
     // Preserve the persisted tri-state. Registry enrichment may turn an omitted value into
     // `false` while an explicit `true` stays live, so those callers must not share a flight.
     live: prov.liveModels ?? null,
@@ -588,17 +592,22 @@ function providerCatalogFingerprint(name: string, prov: OcxProviderConfig): Reco
   };
 }
 
-/** Coalesce only gathers with the same model inventory and effective sidecar visibility policy. */
+/** Coalesce only gathers with the same model inventory and catalog policies. */
 export function gatherFlightKey(config: OcxConfig): string {
   const providers = Object.entries(config.providers)
-    .filter(([, prov]) => prov.disabled !== true)
-    .map(([name, prov]) => providerCatalogFingerprint(name, prov))
+    .filter(([name, prov]) => prov.disabled !== true && !providerCapabilityError(name, prov))
+    .map(([name, prov]) => providerCatalogFingerprint(name, prov, config))
     .sort((a, b) => String(a.n).localeCompare(String(b.n)));
   const assembly = stableJson({
     providers,
     visionSidecarEnabled: config.visionSidecar?.enabled !== false,
     disabledModels: [...(config.disabledModels ?? [])].sort(),
     combos: config.combos ?? {},
+    ultraFastTier: config.ultraFastTier === true,
+    autoSpeed: config.autoSpeed,
+    defaultModelAliases: config.defaultModelAliases === true,
+    codexAccountNamespaces: config.codexAccountNamespaces ?? {},
+    blockedModelRedirects: config.blockedModelRedirects ?? {},
     customModels: (config.customModels ?? []).map((cm) => ({
       p: cm.provider,
       m: cm.modelId,

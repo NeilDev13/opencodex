@@ -1,12 +1,3 @@
-/**
- * Client-facing Retry-After formatting, dependency-free so leaf header modules can use it.
- */
-
-/**
- * Longest wait this proxy advertises to a client: eight days, so a weekly usage window's reset
- * (a local Codex account cooldown, for example) still reaches the client intact. Internal cooldowns
- * keep their own parsed values.
- */
 export const MAX_CLIENT_RETRY_AFTER_SECONDS = 8 * 24 * 60 * 60;
 
 // RFC 9110 HTTP-date forms: IMF-fixdate, obsolete RFC 850, and asctime. All are GMT; they are
@@ -21,7 +12,6 @@ function utcMs(day: string, monthName: string, year: number, hour: string, minut
   const [d, h, m, s] = [Number(day), Number(hour), Number(minute), Number(second)];
   if (month === undefined || d < 1 || h > 23 || m > 59 || s > 60) return undefined;
   if (s === 60 && (h !== 23 || m !== 59)) return undefined;
-  // Validate the calendar before carrying a month-end leap second into the following day.
   const at = Date.UTC(year, month, d, h, m, Math.min(s, 59));
   if (new Date(at).getUTCDate() !== d) return undefined;
   if (s === 60) return new Date(at + 1000).getUTCDate() === 1 ? at + 1000 : undefined;
@@ -34,9 +24,18 @@ function httpDateMs(value: string, now: number): number | undefined {
   if (match) return utcMs(match[1]!, match[2]!, Number(match[3]), match[4]!, match[5]!, match[6]!);
   match = RFC850_DATE.exec(value);
   if (match) {
-    // A two-digit year more than 50 years ahead is read as the previous century (RFC 9110 5.6.7).
+    // A two-digit year outside the RFC 9110 5.6.7 50-year window is read as the other century.
+    const current = new Date(now);
+    const month = MONTHS.get(match[2]!.toLowerCase());
+    if (month === undefined) return undefined;
     let year = 2000 + Number(match[3]);
-    if (year > new Date(now).getUTCFullYear() + 50) year -= 100;
+    const yearDelta = year - current.getUTCFullYear();
+    const candidateTimeOfYear = Date.UTC(2000, month, Number(match[1]), Number(match[4]), Number(match[5]), Number(match[6]));
+    const currentTimeOfYear = Date.UTC(
+      2000, current.getUTCMonth(), current.getUTCDate(),
+      current.getUTCHours(), current.getUTCMinutes(), current.getUTCSeconds(), current.getUTCMilliseconds(),
+    );
+    if (yearDelta > 50 || (yearDelta === 50 && candidateTimeOfYear > currentTimeOfYear)) year -= 100;
     return utcMs(match[1]!, match[2]!, year, match[4]!, match[5]!, match[6]!);
   }
   match = ASCTIME_DATE.exec(value);
@@ -69,11 +68,6 @@ export function formatClientRetryAfter(value: string | number | null | undefined
   return String(Math.min(MAX_CLIENT_RETRY_AFTER_SECONDS, Math.ceil(seconds)));
 }
 
-/**
- * Compact client-facing wait, e.g. "45s", "2m", "3h", "2d", derived from the same
- * clamped seconds {@link formatClientRetryAfter} would write. For client-visible
- * messages that name the earliest retry; scheduling still reads the parsed evidence.
- */
 export function formatClientRetryIn(value: string | number | null | undefined, now = Date.now()): string | undefined {
   const formatted = formatClientRetryAfter(value, now);
   if (formatted === undefined) return undefined;
@@ -86,11 +80,6 @@ export function formatClientRetryIn(value: string | number | null | undefined, n
   return `${Math.ceil(hours / 24)}d`;
 }
 
-/**
- * Name the earliest recovery inside a client-visible sentence: " (retry in ~2m)" goes before a
- * trailing period, or at the end when there is none. Unusable advice leaves the message unchanged,
- * so every listener that shows the same refusal shows the same wait.
- */
 export function appendClientRetryIn(message: string, value: string | number | null | undefined, now = Date.now()): string {
   const retryIn = formatClientRetryIn(value, now);
   if (retryIn === undefined) return message;

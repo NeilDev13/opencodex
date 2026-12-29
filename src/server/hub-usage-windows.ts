@@ -8,7 +8,7 @@ import { readCodexAccountRecord } from "../codex/account-store";
 import { getAccountQuota, getAccountQuotaHistory } from "../codex/quota";
 import { resetAtToMs } from "../codex/quota-types";
 import { resolveAdmissionModelScope } from "./admission-model-scope";
-import { isAllowedRequestOrigin, resolveDataPlaneAdmissionSecret, withCors, type RequestPolicyView } from "./auth-cors";
+import { isAllowedRequestOrigin, linkAdmissionOptions, resolveDataPlaneAdmissionSecret, withCors, type RequestPolicyView } from "./auth-cors";
 
 interface UsageWindow {
   label: string;
@@ -83,10 +83,10 @@ export function handleHubUsageWindows(req: Request, config: OcxConfig, policy: R
   const dedicated = req.headers.get("x-opencodex-api-key")?.trim();
   const authorization = parseAuthorizationScheme(req.headers.get("authorization"));
   const token = dedicated || (authorization.kind === "bearer" ? authorization.token : "");
-  const admission = resolveDataPlaneAdmissionSecret(token, config, dedicated ? "dedicated" : "bearer", {
-    linkIngress: policy.linkIngress?.allowedKeyIds,
-  });
-  const scope = admission?.kind === "configured" ? resolveAdmissionModelScope(config, admission) : undefined;
+  const admission = resolveDataPlaneAdmissionSecret(token, config, dedicated ? "dedicated" : "bearer", linkAdmissionOptions(policy));
+  // Budgets stay out: reading cached windows spends nothing, and only the configured lists decide
+  // which account the key may observe.
+  const scope = admission?.kind === "configured" ? resolveAdmissionModelScope(config, admission, { budgets: false }) : undefined;
   const [provider] = scope?.providers ?? [];
   if (!provider || scope?.providers.length !== 1 || scope.models.length !== 0 || scope.allOf) {
     return error("usage_windows_unauthorized", "A configured client key scoped to one provider and all its models is required", 401);
@@ -98,8 +98,6 @@ export function handleHubUsageWindows(req: Request, config: OcxConfig, policy: R
   const [providerName, providerConfig] = matchingProviders[0]!;
   if (providerConfig.disabled === true) return reply({ windows: [] });
 
-  // Count registered candidates before reading any cache. An empty cache for a
-  // second account is no evidence that the key owns just one account.
   const ambiguousAccount = () => error("usage_windows_account_scope_required", "Usage windows require a single upstream account", 403);
   const windows = new Map<string, UsageWindow>();
   if (providerName === OPENAI_CODEX_PROVIDER_ID && isCanonicalOpenAiForwardProvider(providerConfig)) {

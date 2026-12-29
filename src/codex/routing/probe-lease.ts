@@ -70,10 +70,6 @@ function canAcquireQuotaProbeLease(health: CodexUpstreamHealth | undefined, now:
   return now - origin >= CODEX_QUOTA_PROBE_INTERVAL_MS;
 }
 
-/**
- * Claim due reset-derived cooldown probes without consulting account selection.
- * Added Pool credentials only; owned main usage recovery is handled separately.
- */
 export function claimDueCodexQuotaRecoveryProbes(
   config: OcxConfig,
   limit: number,
@@ -220,7 +216,6 @@ export function settleManualResetCooldown(
   return settleCodexQuotaRecoveryProbe(claim.probe, eligible && ownedGeneration, proof, now);
 }
 
-/** Settle one background recovery claim without mutating account-wide outcome state. */
 export function settleCodexQuotaRecoveryProbe(
   claim: CodexQuotaRecoveryProbeClaim,
   recovered: boolean,
@@ -233,10 +228,6 @@ export function settleCodexQuotaRecoveryProbe(
   if (!health || health.probeLeaseId !== claim.leaseId) return false;
   const currentRecord = readCodexAccountRecord(claim.accountId);
   const proofGeneration = proof.credentialGeneration;
-  // A probe-owned token refresh (getValidCodexToken) advances the credential generation by
-  // exactly one while preserving `replacedAt`; an external credential replacement bumps the
-  // generation too but stamps a fresh `replacedAt`. Accept the +1 transition only when the
-  // claim-time lineage is intact AND the generation the fresh quota was proven under is live.
   const generationFenced = proofGeneration !== undefined
     && (proofGeneration === claim.credentialGeneration
       ? isCodexAccountGenerationLive(claim.accountId, proofGeneration)
@@ -246,11 +237,18 @@ export function settleCodexQuotaRecoveryProbe(
   return settleCooldownRecoveryLease(claim, recovered && generationFenced, now);
 }
 
-function settleCooldownRecoveryLease(claim: CooldownRecoveryLease, recovered: boolean, now: number): boolean {
+/** A same-login search success after refresh speaks only for its own paced quota trial. */
+export function settleSearchQuotaProbe(accountId: string, leaseId: string, scope?: CodexQuotaScope): void {
+  const health = scope ? scopedHealthFor(accountId, scope) : getAccountHealth(accountId);
+  if (health?.probeLeaseId !== leaseId) return;
+  settleCooldownRecoveryLease({ accountId, leaseId, scope, cooldownGeneration: health.probeLeaseGeneration ?? 0 }, true, Date.now(), "search");
+}
+
+function settleCooldownRecoveryLease(claim: CooldownRecoveryLease, recovered: boolean, now: number, source: "background" | "search" = "background"): boolean {
   const health = claim.scope ? scopedHealthFor(claim.accountId, claim.scope) : getAccountHealth(claim.accountId);
   if (!health || health.probeLeaseId !== claim.leaseId) return false;
   const fenced = (claim.scope === undefined || claim.scope === "shared")
-    && health.cooldownSource === "reset-derived"
+    && (health.cooldownSource === "reset-derived" || (source === "search" && health.cooldownSource === "default"))
     && (health.cooldownGeneration ?? 0) === claim.cooldownGeneration
     && (health.probeLeaseGeneration ?? 0) === claim.cooldownGeneration;
   if (!recovered || !fenced) {
@@ -274,8 +272,16 @@ function settleCooldownRecoveryLease(claim: CooldownRecoveryLease, recovered: bo
       quotaAvoidUntil: _avoid,
       ...rest
     } = health;
+    // Retire the failure fields only while they still describe the recovered quota refusal; a
+    // transient status that replaced it keeps its own timestamp.
+    const healthAfterRecovery = source === "search" && (rest.lastFailureStatus === 429 || rest.lastFailureStatus === 402)
+      ? (() => {
+        const { lastFailureStatus: _status, lastFailureAt: _at, ...withoutRefusal } = rest;
+        return withoutRefusal;
+      })()
+      : rest;
     setAccountHealth(claim.accountId, {
-      ...rest,
+      ...healthAfterRecovery,
       cooldownGeneration: claim.cooldownGeneration + 1,
       lastProbeAt: now,
     });
@@ -332,11 +338,6 @@ export function releaseCodexQuotaScopeProbeLease(
   setScopedHealth(accountId, scope, withProbeLeaseReleased(health, now));
 }
 
-/**
- * True when this outcome belongs to the account's in-flight probe. The
- * undefined-id guard matters: without it an outcome carrying no lease would match
- * an account holding no lease and be mistaken for the probe owner.
- */
 export function ownsProbeLease(health: CodexUpstreamHealth | undefined, meta: CodexUpstreamOutcomeMeta): boolean {
   return meta.probeLeaseId !== undefined && meta.probeLeaseId === health?.probeLeaseId;
 }
@@ -351,7 +352,6 @@ export function probeMayClearCooldown(health: CodexUpstreamHealth | undefined, m
     && (health!.probeLeaseGeneration ?? 0) === (health!.cooldownGeneration ?? 0);
 }
 
-/** Strip the in-flight lease while preserving every hard-cooldown field. */
 export function withProbeLeaseReleased(health: CodexUpstreamHealth, now: number): CodexUpstreamHealth {
   const { probeLeaseId: _id, probeLeaseGeneration: _gen, ...rest } = health;
   return { ...rest, lastProbeAt: now };

@@ -91,14 +91,14 @@ begun — on the surface whose whole job is to tell those apart. `not-started` i
 absent from the phase list the page draws its checklist from: it is the absence of a run, so a row
 for it would be a step that never completes.
 
-The shell resolves nothing itself. Resolving runs the bundled `ocx resolve --json` and reads one
-`ocx-resolve/1` document: the configuration home, the effective port, and a liveness verdict with
-three answers rather than two. `live` enters the ownership and takeover-consent decision below;
-`absent-proven` means every
+The shell reads the home, effective port and liveness from the bundled `ocx resolve --json` (`ocx-resolve/1`).
+The CLI verifies modern capabilities before `live` enters the ownership and takeover decision. `liveness.engine` is optional display metadata.
+The [pre-Phase-13 `ocx-host` pairing exclusion](runtime.md#cli-resolve-and-stop-contracts-for-embedding-shells) yields `discovery_failed`.
+A capability refusal exits nonzero. `absent-proven` means every
 recorded and configured endpoint was definitively dead, and **only that authorises starting a
 runtime**. Everything else is unknown — a non-zero exit, a timeout, output that will not parse, a
 schema this shell does not know, a missing binary — and unknown fails the state with a diagnostic
-and a retry. It is never read as absence, because that reading is what put a second proxy next to
+and a retry; a timeout also names Retry or a manual `ocx start` (#9340). It is never read as absence, because that reading is what put a second proxy next to
 the one already running. This replaces a file that read `runtime-port.json`, fell back to 10100 and
 started there, so a user with a configured `config.port` was started on a port they had not
 chosen; the probe budgets that decision needs live in the CLI, where they were tuned.
@@ -147,18 +147,27 @@ dashboard visibility, preference, and tray verdict in the same main-thread
 turn that applies both native policies. The preference and its tray item are
 macOS-only and do not depend on the proxy.
 
-The host window also answers whether the dashboard is visible at all. Windows WebView2 is reported
-to keep `document.visibilityState === "visible"` while the Tauri window sits hidden in the tray
-(tauri issues #10592 and #6864; macOS WKWebView does flip it, measured), so a hidden dashboard went
-on polling for nobody. `desktop/src-tauri/src/window.rs` therefore publishes the shell's own
-answer — the page global `window.__OPENCODEX_HOST_VISIBLE__` and an `opencodex:host-visibility`
-CustomEvent — from `show` and `hide`, with a label guard so only `main` reports while
-`exit::hide_windows` hides every window through the same `hide`; the main window's builder in
-`lib.rs` re-sends the current state on every `PageLoadEvent::Finished`, which covers a reload or
-the bootstrap page's later navigation to the dashboard URL. The GUI folds both the standard event
-and this one into a single predicate in `gui/src/host-visibility.ts`, which
-`gui/src/visibility-poll.ts` and `gui/src/client-resource.ts` read in place of
-`document.visibilityState`. The tray popup keeps its own equivalent bridge.
+The host window also answers whether the dashboard is visible at all, and suspends WebView2
+rendering while hidden. Tauri's `WebviewWindow::show`/`hide` and `WebviewWindowBuilder::visible(false)`
+toggle only the outer OS window (`tao`), leaving WebView2's `ICoreWebView2Controller` at
+`IsVisible = true` and `document.visibilityState === "visible"` while the app sits hidden in the
+Windows system tray (tauri issues #10592 and #6864; macOS WKWebView flips it on window hide).
+Without controller suspension, hidden renderers kept polling and compositing infinite CSS
+animations continuously. `desktop/src-tauri/src/window.rs` therefore synchronizes the inner
+`tauri::Webview` (`show()`/`hide()` → `ICoreWebView2Controller::SetIsVisible` on Windows) through
+`set_webview_visible` on `show`, `hide`, hidden autostart build in `lib.rs`, and the tray popup's
+build/show/hide paths in `popup.rs`, while `exit::hide_windows` hides the tray popup through
+`popup::hide` so its bridge and WebView2 controller suspend together. `window.rs` also publishes
+the shell's own answer — `window.__OPENCODEX_HOST_VISIBLE__`, `html[data-host-hidden]`, and an
+`opencodex:host-visibility` CustomEvent — from `show` and `hide` with a `main` label guard, and
+`lib.rs` re-sends the current state on every `PageLoadEvent::Finished`. The GUI folds both the
+standard event and this one into `gui/src/host-visibility.ts` (consumed by
+`gui/src/visibility-poll.ts`, `gui/src/client-resource.ts`, and `gui/src/App.tsx`), while
+`gui/src/design/base.css` and `desktop/ui/index.html` freeze CSS animations and transitions under
+`html[data-host-hidden]`. The bootstrap surface exits its spinning `running` state to `idle` once
+startup reaches `ready`, and the tray popup (`gui/src/pages/Tray.tsx`) mirrors `data-host-hidden`,
+clears in-flight spinner/skeleton states on hide/abort, and suspends its 60-second refresh interval
+until shown again (`tests/clients/desktop-hidden-webview-suspend.test.ts`).
 
 Every ending drains first, and so does the tray's Stop, which is not an ending: all of them take the
 same phase, so Stop pressed twice, Stop then Quit, and Stop during an update are one execution over
@@ -203,13 +212,17 @@ sequence brings one back in recovery mode. A runtime already stopped from the tr
 explicitly requests startup while that update drain is in flight; that newer request wins over the
 captured stopped intent. A quit's drain is never aborted.
 
+The tray keeps a retry reason while the same version is pending. Both the tray and update page
+distinguish runtime and service preparation failures without exposing raw diagnostics: a failed stop
+carries a bounded `StopFailureCategory` from `drain_current` through `RestartReadiness::DrainFailed` into `InstallFailure` with a fixed actionable message per known reason, generic for unknown output, the installer blocked, and after an unfinished drain `RestartReadiness::recovery`: tray Stop, then install (#9674).
+
 Without the window, `ocx update --desktop` installs the same signed Windows MSI from the bundled
 `ocx.exe` and restarts the runtime still serving the old version; the app's own updater path is
-unchanged ([headless Windows Desktop update](ops/desktop-supervision.md#headless-windows-desktop-update)).
+unchanged ([headless Windows Desktop update](ops/desktop-supervision.md#headless-windows-desktop-update)). Both offer stable releases only, unless a person opts in to previews ([desktop update channels](ops/desktop-update-channels.md)).
 
 > Decision record: [ADR-6033](decisions/ADR-6033-desktop-update-intent.md)
 
-The Tauri updater also publishes a bounded desktop snapshot over its identity-bound ProxyClient. A random process-session id travels in the embedded dashboard URL, and the dashboard requests GET /api/update/badge?surface=desktop&session=<id>. A normal browser keeps the package badge. The shell posts each updater-state change and a 60-second heartbeat; if the proxy loses the snapshot or the shell stops, the desktop badge becomes unknown after 180 seconds. This display path never installs an update or replaces the signed Tauri result. The tray shows the same pending state: macOS draws a blue child NSView dot over the template status-item image; Windows/Linux swap a generated dotted PNG when a tray host exists. The Windows base glyph is unchanged.
+The Tauri updater also publishes a bounded desktop snapshot over its identity-bound ProxyClient. A random process-session id travels in the embedded dashboard URL, and the dashboard requests GET /api/update/badge?surface=desktop&session=<id>. A normal browser keeps the package badge. The shell posts each updater-state change and a 60-second heartbeat; while the person gets preview updates the snapshot also names that channel (`report` in `desktop/src-tauri/src/updater_channel.rs`), and without it the badge reports the stable one; if the proxy loses the snapshot or the shell stops, the desktop badge becomes unknown after 180 seconds. This display path never installs an update or replaces the signed Tauri result. The tray shows the same pending state: macOS draws a blue child NSView dot over the template status-item image; Windows/Linux swap a generated dotted PNG when a tray host exists. The Windows base glyph is unchanged.
 
 The embedded dashboard sends both update entries to the bundled `desktop/ui/update.html`
 on the app origin. Its page is the only WebView route accepted by the four native update
@@ -494,7 +507,7 @@ signed updater artifacts also carry `.sig` files. A pre-publication verification
 combines the standalone and desktop assets, derives the expected file set from the
 packaging matrices, verifies every checksum and every updater signature, and writes
 `latest.json` only when the updater key secret is configured, requiring all four
-platforms to have updater signatures. Publication waits for that verification, and the
+platforms to have updater signatures. `scripts/desktop-update-feed.ts` then checks that feed with the clients' rules and refuses to publish a release without one ([release check](ops/desktop-update-channels.md#release-check)). Publication waits for that verification, and the
 attachment job uploads the verified bundle only after the verification receipt names
 the same version and commit.
 Updater signature verification uses the shared offline minisign primitive in

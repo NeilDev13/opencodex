@@ -1,7 +1,7 @@
 import { resolveThinkingEnabled } from "../../clients/reasoning-controls";
 import { declaredModelCapabilities, resolveReasoningCapabilities } from "../../providers/reasoning-capabilities";
 import { registryEntryForProviderDestination } from "../../providers/registry";
-import { configuredReasoningEfforts, isDeclaredReasoningEffort, isReasoningEffortOmitted, mapReasoningEffort, reasoningEffortMapFor, resolveEffortAtOrBelow } from "../../reasoning-effort";
+import { configuredReasoningEfforts, isListableReasoningLevel, isReasoningEffortOmitted, mapReasoningEffort, reasoningEffortMapFor, resolveEffortAtOrBelow } from "../../reasoning-effort";
 import { modelInList, type OcxProviderConfig } from "../../types";
 import type { AdapterRequest } from "../base";
 import { declaresThinkingToggleWire, reasoningControlsAreUnsupported } from "../reasoning-controls";
@@ -30,17 +30,7 @@ export function declaresIndependentChatReasoningControls(provider: OcxProviderCo
     .some(axis => typeof (explicit?.[axis] ?? registry?.[axis]) === "boolean");
 }
 
-/**
- * Wire value for a native Chat caller's `ultra`. It is a Codex picker level, not an upstream
- * Chat value: codex-rs folds it to `max` before every provider request and the translated path
- * does the same in `mapReasoningEffort`, but OpenCode and Kilo send it verbatim, and Mistral
- * answers it with HTTP 422 (#8254). The fold lands on `max`, clamped at or below it to the
- * model's declared ladder (Mistral Large 4 tops out at `high`). A declared ladder that lists
- * `ultra` itself is the provider's own claim and keeps it. Like a pin or cap rewrite, the folded
- * value goes through the provider's wire alias map; `undefined` means omit the field.
- * A thinking-toggle wire is the exception: its map holds thinking discriminators, which
- * `applyExplicitChatReasoningWirePolicy` resolves itself, so it receives the plain strength.
- */
+/** Wire value for a native Chat caller's `ultra`. */
 export function nativeChatUltraWireEffort(provider: OcxProviderConfig, modelId: string): string | undefined {
   const ladder = configuredReasoningEfforts(provider, modelId);
   if (ladder?.includes("ultra")) return "ultra";
@@ -53,10 +43,7 @@ export function nativeChatUltraWireEffort(provider: OcxProviderConfig, modelId: 
   return mapReasoningEffort(provider, modelId, "ultra");
 }
 
-/**
- * Apply provider-declared reasoning wire policy after the effective provider is resolved.
- * Unset declarations are a no-op so native Chat keeps forwarding the caller's raw field.
- */
+/** Apply provider-declared reasoning wire policy after the effective provider is resolved. */
 export function applyExplicitChatReasoningWirePolicy(options: {
   provider: OcxProviderConfig;
   modelId: string;
@@ -115,7 +102,8 @@ export function applyExplicitChatReasoningWirePolicy(options: {
   }
   const resolvedThinkingEnabled = toggleWire && !toggleDisabled
     ? resolveThinkingEnabled(provider, modelId, {
-      thinkingEnabled: thinkingEnabled ?? (omitIndependentEffort && requestedStrength !== undefined && isDeclaredReasoningEffort(requestedStrength)
+      thinkingEnabled: thinkingEnabled ?? (omitIndependentEffort && requestedStrength !== undefined && isListableReasoningLevel(requestedStrength)
+        && !isThinkingToggleType(requestedStrength)
         ? requestedStrength !== "none" : undefined),
       reasoning: requestedEffort,
     })

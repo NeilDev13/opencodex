@@ -1,4 +1,5 @@
 import { debugProviderDiagnostic } from "../../lib/debug";
+import { carryProxyError } from "../../lib/client-error-body";
 import { isDebugEnabled } from "../../lib/debug-settings";
 import {
   releaseTranslatedEvent,
@@ -23,6 +24,7 @@ import { fetchKiroWithRetry, KIRO_FETCH_SEND_LIMIT } from "../kiro-retry";
 import { fingerprint, invocationId, osTag } from "../kiro-wire";
 import { hasTrailingDeliveredFinalAnswer } from "./conversation";
 import { buildKiroPayload } from "./payload";
+import { configuredReasoningEfforts } from "../../reasoning-effort";
 import type { KiroStructuredOutputSpec } from "./structured-output";
 import {
   jsonStringSerializedUtf8Bytes,
@@ -51,6 +53,25 @@ import {
 type KiroPhysicalSendObserver = NonNullable<AdapterFetchContext["onPhysicalSend"]>;
 type KiroPhysicalSend = Parameters<KiroPhysicalSendObserver>[0];
 
+/** Snapshot only the request fields Kiro's `build()` consumes for its bounded `text_fallback` retry. */
+function cloneKiroRetrySnapshot(parsed: OcxParsedRequest): OcxParsedRequest {
+  const kiroContinuation = parsed._providerContinuation?.kiro;
+  return {
+    modelId: parsed.modelId,
+    ...(parsed.previousResponseId !== undefined ? { previousResponseId: parsed.previousResponseId } : {}),
+    context: structuredClone(parsed.context),
+    stream: parsed.stream,
+    options: structuredClone(parsed.options),
+    ...(parsed._kiroAuthContext !== undefined ? { _kiroAuthContext: structuredClone(parsed._kiroAuthContext) } : {}),
+    ...(kiroContinuation !== undefined ? { _providerContinuation: { kiro: structuredClone(kiroContinuation) } } : {}),
+    ...(parsed._anthropicInbound !== undefined ? { _anthropicInbound: parsed._anthropicInbound } : {}),
+    ...(parsed._structuredOutput !== undefined ? { _structuredOutput: parsed._structuredOutput } : {}),
+    ...(parsed._structuredOutputConformance !== undefined
+      ? { _structuredOutputConformance: parsed._structuredOutputConformance }
+      : {}),
+  };
+}
+
 // Adapter
 export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter {
   // Per-request closure (resolveAdapter builds a fresh adapter per request — server.ts:440 — so this
@@ -68,17 +89,14 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
   let requestAbortSignal: AbortSignal | undefined;
   let requestExecutor: typeof globalThis.fetch | undefined;
   let requestTimeoutMs: number | undefined;
-  // Captured the same way as the abort signal, because the text-fallback rebuild below runs
-  // outside the fetchResponse frame and used to construct a context without either (#4546).
+  // Captured the same way as the abort signal, because the text-fallback rebuild below runs outside the
+  // fetchResponse frame and used to construct a context without either.
   let requestSendBudget: RequestExecutionBudget | undefined;
   // Captured for the same reason, and needed for the same leg to be COUNTABLE rather than merely
   // bounded: the rebuild's sends were paid for out of the request budget but reported by nobody,
   // so no regression could pin how many requests one Kiro turn actually makes.
   let requestOnPhysicalSend: KiroPhysicalSendObserver | undefined;
-  // One ordinal sequence across the whole turn. `fetchKiroWithRetry` numbers from 1 inside each
-  // call, and the caller reads ordinal 1 as the send it already recorded itself; forwarding the
-  // rebuild's raw ordinals would therefore drop its first send — the very send that makes the
-  // fallback a second request rather than a continuation of the first.
+  // One ordinal sequence across the whole turn.
   let physicalSendsObserved = 0;
   const forwardPhysicalSend = (
     send: KiroPhysicalSend,
@@ -91,10 +109,8 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
     requestOnPhysicalSend?.({ ordinal, ...(recovery ? { recovery } : {}) });
   };
 
-  /**
-   * Build the Kiro request for a parsed turn, optionally forcing the completion mode (the bounded
-   * retry passes `text_fallback`), and capture the state the stream parser needs.
-   */
+  // Build the Kiro request for a parsed turn, optionally forcing the completion mode (the bounded retry
+  // passes `text_fallback`), and capture the state the stream parser needs.
   const build = async (
     parsed: OcxParsedRequest,
     forcedCompletionMode?: KiroCompletionMode,
@@ -117,11 +133,8 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
     const resolvedProfileArn = requestProfile.profileArn;
     const isApiKey = provider.apiKey.trim().startsWith("ksk_");
     const profileArn = isApiKey ? undefined : resolvedProfileArn;
-    // Builder ID and Kiro API keys are accepted only on Kiro's CLI request path; enterprise
-    // profiles retain the IDE-shaped request. Builder ID now carries a profile ARN, so a truthy
-    // `profileArn` no longer implies "enterprise". The wire path reads the resolver's own verdict
-    // rather than re-deriving it, so the accountless path — where the auth type comes from the
-    // local import, not the request context — cannot send the fallback inside an IDE-shaped call.
+    // Builder ID and Kiro API keys are accepted only on Kiro's CLI request path; enterprise profiles
+    // retain the IDE-shaped request.
     const isBuilderId = requestProfile.builderIdFallback;
     const wireClient: KiroWireClient = isApiKey || isBuilderId || !profileArn ? "cli" : "ide";
     const fp = fingerprint().slice(0, 64);
@@ -148,7 +161,8 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
       "amz-sdk-invocation-id": invocationId(),
     };
     if (profileArn) headers["x-amzn-kiro-profile-arn"] = profileArn;
-    const built = buildKiroPayload(parsed, profileArn, forcedCompletionMode, wireClient);
+    const built = buildKiroPayload(parsed, profileArn, forcedCompletionMode, wireClient,
+      configuredReasoningEfforts(provider, parsed.modelId));
     await normalizeKiroImages(built.payload);
     // Apply what earlier turns of THIS conversation measured. An unseen conversation is
     // unchanged, so a first turn behaves exactly as it would without calibration.
@@ -217,11 +231,9 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
         timestamp: Date.now(),
       });
     }
-    // The retry starts from the already measured first wire body, adds one JSON-escaped replay
-    // string, and only changes bounded Kiro-owned fields (completion prompt/tool, history wrapper,
-    // and <=256-byte conversation id). 64 KiB is a conservative envelope for those fixed fields.
-    // Reserve that complete upper bound while the first-attempt collectors are still charged so a
-    // near-cap turn fails before build() can materialize the retry payload or serialized body.
+    // The retry starts from the already measured first wire body, adds one JSON-escaped replay string,
+    // and only changes bounded Kiro-owned fields (completion prompt/tool, history wrapper, and <=256-byte
+    // conversation id).
     const retryBodyUpperBound = firstRequestBodyBytes
       + jsonStringSerializedUtf8Bytes(assistantText)
       + KIRO_FALLBACK_SERIALIZATION_ENVELOPE_BYTES;
@@ -298,7 +310,7 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
       structuredOutput,
     )) {
       if (missingHeaderReading && (event.type === "done" || event.type === "incomplete" || event.type === "error")) {
-        yield { ...event, usage: withMissingCreditReading(event.usage) };
+        yield carryProxyError(event, { ...event, usage: withMissingCreditReading(event.usage) });
       } else {
         yield event;
       }
@@ -309,17 +321,6 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
     name: "kiro",
     hostedIterationSendLimit: 2 * KIRO_FETCH_SEND_LIMIT, // Initial fetch and one bounded completion retry.
     // A replayed history that already ENDS with a delivered final answer has nothing to ask Kiro.
-    // Before this hook the adapter still appended a trailing user turn — a neutral acknowledgement,
-    // but structurally still a prompt — and performed a real inference, so the model answered the
-    // closed task again and the finished turn behaved like a still-open goal.
-    //
-    // Suppressing the completion contract (above) removed the instruction to complete; it could not
-    // remove the inference. This is the boundary: no request is built, nothing is sent, and no token
-    // estimate is recorded.
-    //
-    // The forced-fallback build is deliberately NOT consulted here: this hook runs on the inbound
-    // turn only, and the adapter-owned bounded retry passes "text_fallback" through `build`
-    // directly, never through this path.
     localTerminal(parsed: OcxParsedRequest) {
       return hasTrailingDeliveredFinalAnswer(kiroPayloadMessages(parsed), parsed)
         ? { reason: "kiro_final_answer_already_delivered" }
@@ -336,10 +337,9 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
       conversationId = built.conversationId;
       completionMode = built.completionMode;
       structuredOutput = built.structuredOutput;
-      // Runtime callbacks belong to the original request, not the retry payload.
-      requestSnapshot = structuredClone(Object.fromEntries(
-        Object.entries(parsed).filter(([, value]) => typeof value !== "function"),
-      )) as OcxParsedRequest;
+      requestSnapshot = built.completionMode === "required"
+        ? cloneKiroRetrySnapshot(parsed)
+        : undefined;
       firstRequestBodyBytes = Buffer.byteLength(built.request.body);
       requestAbortSignal = incoming?.abortSignal;
       return built.request;
@@ -370,11 +370,7 @@ export function createKiroAdapter(provider: OcxProviderConfig): ProviderAdapter 
       return safeKiroHttpErrorMessage(status, headers, payloadText);
     },
 
-    /**
-     * Kiro always returns an event stream, including for non-streaming Responses requests. Drain
-     * the decoder into a budget-owned batch so an upstream stream cannot grow this array without
-     * bound while the caller waits for the complete JSON response.
-     */
+    /** Kiro always returns an event stream, including for non-streaming Responses requests. */
     async parseResponse(response: Response, budget: TranslatorBudget): Promise<AdapterEvent[]> {
       const events: AdapterEvent[] = [];
       try {

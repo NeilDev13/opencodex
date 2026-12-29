@@ -56,10 +56,6 @@ describe("repair under an owner that is not this CLI", () => {
     })).rejects.toThrow(/desktop app owns the runtime/);
   });
 
-  /**
-   * Collapsing "I could not read the claim" into "there is no claim" is how a permissions
-   * error reactivates a consented takeover. Only true absence may mean nobody owns it.
-   */
   test("an unreadable or contradictory record refuses too, rather than reading as CLI-owned", async () => {
     const touched: string[] = [];
     await expect(repairService({
@@ -177,7 +173,7 @@ describe("live Desktop service command guards", () => {
     }
     expect(cli.match(/const supervisionLatch = createSupervisionLatch\(\)/g)).toHaveLength(1);
     expect(cli).toContain("repairService({ verb, supervisionLatch })");
-    expect(cli).toContain("installFreshWindowsSchedulerSafely({ supervisionLatch })");
+    expect(cli).toContain("installFreshWindowsSchedulerSafely({ supervisionLatch, allowUac: parsed.allowUac })");
     expect(cli).toContain("installServiceSafely(backend, ops.install, { supervisionLatch })");
   });
 
@@ -427,7 +423,6 @@ describe("which service verbs are gated", () => {
     expect(startCase).toContain("resolveServiceOwnership()");
     expect(startCase).toContain("foreignServiceOwnerRefusal");
     expect(startCase).toContain("unknownServiceOwnerRefusal");
-    // Reported, not thrown: the Windows tray drives this through a caller that does not catch.
     expect(startCase).toContain("process.exitCode = 1;");
   });
 

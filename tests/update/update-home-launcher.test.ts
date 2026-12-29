@@ -1,5 +1,7 @@
+import { launcherServiceFunction } from "../helpers/launcher-service-source";
+import { UPDATED_STATUS_PROBE_MS } from "../../src/update/launcher-service-flow.mjs";
 import { updateSourceFunction } from "../helpers/update-source-body";
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { readFileSync, writeFileSync } from "node:fs";
 import { createTempHome } from "../helpers/temp-home";
 import { dirname, join } from "node:path";
@@ -11,6 +13,9 @@ import { planUpdateRuntimeHandling } from "../../src/update/runtime-ownership.mj
 import { UPDATE_PACKAGE_ONLY_PROTOCOL_VERSION } from "../../src/update/service-home-policy.mjs";
 
 const source = readFileSync(repoPath("bin/ocx.mjs"), "utf8");
+function serviceCall(name: string) {
+  return updateSourceFunction("deps", `with (deps) { ${launcherServiceFunction(name)} return ${name}(); }`);
+}
 function extract(start: string, end: string, invoke: string) {
   const from = source.indexOf(start), to = source.indexOf(end, from);
   expect(from).toBeGreaterThan(0); expect(to).toBeGreaterThan(from);
@@ -20,7 +25,8 @@ function extract(start: string, end: string, invoke: string) {
 
 test("private Node interception precedes handoff/boot restore and uses only the dedicated no-env entry", () => {
   const at = source.indexOf('if (process.argv[2] === "__update-home-probe")');
-  for (const boundary of ["const desktopPlan =", "const probe = bootRestoreProbe", "const bunRuntime = resolveBun"]) {
+  for (const boundary of ["const desktopPlan =", "&& recoversUpdates && !childArgs?.ok", "&& recoversUpdates && !passiveDiscovery", "const bunRuntime = resolveBun"]) {
+    expect(source).toContain(boundary);
     expect(at).toBeLessThan(source.indexOf(boundary));
   }
   const run = extract("function readNodeUpdateHome(", "function shouldRepairCodexShim(", "readNodeUpdateHome('/fixture/bin/ocx.mjs')");
@@ -30,8 +36,8 @@ test("private Node interception precedes handoff/boot restore and uses only the 
     updateHomeProbeEnvironment, process: { env: { CODEX_HOME: "/codex", CODEX_SQLITE_HOME: "/sqlite", OCX_SERVICE: "1" } },
     configDir: () => "/proxy", dirname: () => "/fixture/bin", join: (...parts: string[]) => parts.join("/"), spawnSync() {},
     probeUpdateServiceHome: (_run: unknown, binary: string, prefix: string[], options: { env: object }) => {
-      calls++; expect(binary).toBe("/fixture/bun"); expect(prefix[0]).toBe("--no-env-file");
-      expect(prefix[1]).toEndWith("src/update/service-home-probe-entry.ts");
+      calls++; expect(binary).toBe("/fixture/bun"); expect(prefix).toHaveLength(1);
+      expect(prefix[0]).toEndWith("src/update/service-home-probe-entry.ts");
       expect(options.env).toEqual({ CODEX_HOME: "/codex", OPENCODEX_HOME: "/proxy", CODEX_SQLITE_HOME: "/sqlite" });
       return { kind: "same" };
     },
@@ -42,7 +48,7 @@ test("private Node interception precedes handoff/boot restore and uses only the 
   expect(run({ ...deps, resolveBun: () => null })).toEqual({ kind: "unknown" }); expect(calls).toBe(0);
   const entry = readFileSync(repoPath("src/update/service-home-probe-entry.ts"), "utf8");
   expect(entry).not.toContain('from "../cli'); expect(entry).not.toContain("launcherProtocolVersion");
-  expect(entry).toContain("...inspectUpdateServiceHome()");
+  expect(entry).toContain("inspectUpdateServiceHome({ cwd: () => caller, driveCwd })");
 });
 
 test("post-update probe resolves Bun and its compatibility floor from the actual new package", () => {
@@ -58,13 +64,13 @@ test("post-update probe resolves Bun and its compatibility floor from the actual
   })).toBe("1.4.3");
 });
 
-test("Node successful cold update stays stopped; a stopped foreground runtime recovers", () => {
+test("Node successful cold update stays stopped; a stopped foreground runtime recovers", async () => {
   const start = source.indexOf("    } else if (postInstallPlan.mayStopRuntime)");
   const end = source.indexOf("    guardedExit(homePolicy.authorizeMutation, \"publish\", 0);", start);
-  const run = updateSourceFunction("deps", `with (deps) { if (false) { ${source.slice(start, end)} }`);
+  const run = updateSourceFunction("deps", `with (deps) { return (async () => { if (false) { ${source.slice(start, end)} })(); }`);
   for (const stopAttempted of [false, true]) {
     let starts = 0;
-    run({ stopAttempted, postInstallPlan: { mayStopRuntime: true }, homePolicy: { check: () => true },
+    await run({ stopAttempted, postInstallPlan: { mayStopRuntime: true }, homePolicy: { check: () => true },
       authorityLauncher: "old", postUpdateLauncher: "new", process: { exit() { throw new Error("unexpected exit"); } },
       console: { log() {} }, launcherStartHint: () => "manual start", bakePort: 12345,
       startProxyDirectly: () => { starts++; return true; }, releaseUpdateLease() {} });
@@ -72,16 +78,16 @@ test("Node successful cold update stays stopped; a stopped foreground runtime re
   }
 });
 
-test("Node foreground recovery releases exactly once before caller exit on veto or failure", () => {
+test("Node foreground recovery releases exactly once before caller exit on veto or failure", async () => {
   const start = source.indexOf("    } else if (postInstallPlan.mayStopRuntime)");
   const end = source.indexOf("    guardedExit(homePolicy.authorizeMutation, \"publish\", 0);", start);
-  const run = updateSourceFunction("deps", `with (deps) { if (false) { ${source.slice(start, end)} process.exit(0); }`);
+  const run = updateSourceFunction("deps", `with (deps) { return (async () => { if (false) { ${source.slice(start, end)} process.exit(0); })(); }`);
   for (const result of ["vetoed", "refused", false, true]) {
     const events: string[] = [];
     let releaseCountAtExit = -1;
     const terminal = new Error("fixture terminal");
     try {
-      run({ stopAttempted: true, postInstallPlan: { mayStopRuntime: true }, homePolicy: { check: () => true },
+      await run({ stopAttempted: true, postInstallPlan: { mayStopRuntime: true }, homePolicy: { check: () => true },
         authorityLauncher: "old", postUpdateLauncher: "new",
         startProxyDirectly: () => { events.push("direct"); return result; },
         releaseUpdateLease: () => events.push("release"),
@@ -121,7 +127,7 @@ test("probe-only missing Bun returns uncertainty without install or abrupt exit 
 
 const foreign = { kind: "foreign", subject: "a".repeat(64) } as const;
 test("Node normal and failure recovery share a home-guarded direct helper with owned lease recheck", () => {
-  const run = extract("  function startProxyDirectly()", "  // #7043:", "startProxyDirectly()");
+  const run = serviceCall("startProxyDirectly");
   for (const initial of [foreign, { kind: "same" }, { kind: "absent" }] as const) {
     for (const changed of [undefined, { kind: "unknown" }, { kind: "foreign", subject: "b".repeat(64) }] as const) {
       let home: UpdateServiceHomeAuthority = initial;
@@ -146,8 +152,66 @@ test("Node normal and failure recovery share a home-guarded direct helper with o
   }
 });
 
+describe("Node detached recovery readiness", () => {
+  const captured = { port: 12345, hostname: "127.0.0.23" };
+  const wrongHost = { ...captured, hostname: "127.0.0.24" };
+  const wrongPort = { ...wrongHost, port: 12346 };
+  test.each([
+    { name: "different recorded port", records: [wrongPort], live: wrongPort, probes: [], warning: "timeout" },
+    { name: "different recorded hostname", records: [wrongHost], live: wrongHost, probes: [captured], warning: "hostname" },
+    { name: "captured endpoint still answers", records: [wrongHost], live: captured, probes: [captured], warning: null },
+    { name: "hostname changed back before timeout", records: [wrongHost, captured], live: wrongHost, probes: [captured, captured], warning: "timeout" },
+    { name: "captured target", records: [captured], live: captured, probes: [captured], warning: null },
+    { name: "legacy record without hostname", records: [{ port: captured.port }], live: captured, probes: [captured], warning: null },
+    { name: "legacy record at timeout", records: [{ port: captured.port, hostname: null }], live: wrongHost, probes: [captured], warning: "timeout" },
+  ])("checks the captured endpoint: $name", ({ records, live, probes, warning }) => {
+    const run = updateSourceFunction("deps", `with (deps) {
+      ${launcherServiceFunction("startProxyDirectly")}
+      return { started: startProxyDirectly(), failedStart };
+    }`);
+    const child = { on() {}, unref() {} };
+    const observed: typeof captured[] = [];
+    const starts: string[][] = [];
+    const diagnostics: string[] = [];
+    let now = 0;
+    const result = run({
+      homePolicy: createUpdateServiceHomePolicy(() => ({ kind: "same" }), () => {}),
+      reacquireUpdateLease() {}, readOwnership: () => ({ ownership: null }), ownershipIdentity: () => "same", initialOwnership: {},
+      planUpdateRuntimeHandling, observeSupervision: () => false, postUpdateLauncherUsable: true,
+      postUpdateLauncher: "/fixture/launcher", existsSync: () => true, mutationChildEnvironment: () => ({}),
+      console: { log() {}, warn: (line: string) => diagnostics.push(line), error: (line: string) => diagnostics.push(line) },
+      process: { execPath: "/fixture/node" },
+      bakePort: captured.port, bakeHostname: captured.hostname,
+      spawn: (_bin: string, args: string[]) => { starts.push(args); return child; },
+      Date: { now: () => now }, Atomics: { wait: () => { now++; } },
+      UPDATE_RECOVERY_SLEEP: null, UPDATE_RECOVERY_POLL_MS: 1, UPDATE_RECOVERY_READY_MS: records.length,
+      readCurrentRuntimeTarget: () => ({ kind: "target", target: { pid: 100, ...records[now] } }),
+      probeProxyLiveness: (port: number, hostname: string) => {
+        observed.push({ port, hostname });
+        return port === live.port && hostname === live.hostname ? "live" : "dead";
+      },
+    });
+    expect(starts).toEqual([["/fixture/launcher", "start", "--port", String(captured.port)]]);
+    expect(observed).toEqual(probes);
+    expect(result.started).toBe(warning === null);
+    expect(result.failedStart).toBe(warning === null ? null : child);
+    const output = diagnostics.join("\n");
+    const hostChange = /different host(?:name)?|host(?:name)? (?:has )?(?:changed|differs)/i;
+    if (warning === "hostname") {
+      expect(output).toMatch(hostChange);
+      expect(output).toContain("ocx status --json");
+      expect(output).not.toContain("did not publish a healthy runtime");
+    } else if (warning === "timeout") {
+      expect(output).not.toMatch(hostChange);
+      expect(output).toContain("recovery deadline");
+    } else {
+      expect(diagnostics).toEqual([]);
+    }
+  });
+});
+
 test("Node shared refresh skips every global service action for stable foreign/absence and refuses change", () => {
-  const run = extract("  function refreshBackgroundServiceOrStartDirect()", "  let updateLease =", "refreshBackgroundServiceOrStartDirect()");
+  const run = serviceCall("refreshBackgroundServiceOrStartDirect");
   for (const initial of [foreign, { kind: "absent" }] as const) {
     for (const changed of [false, true]) {
       let home: UpdateServiceHomeAuthority = initial;
@@ -165,13 +229,14 @@ test("Node shared refresh skips every global service action for stable foreign/a
 });
 
 test("Node manager rechecks after release, and an ordinary same-home failure retains manager-first recovery", () => {
-  const run = extract("  function restartThroughServiceManager()", "  /**", "restartThroughServiceManager()");
-  for (const changed of [undefined, { kind: "unknown" }, foreign] as const) {
+  const run = serviceCall("restartThroughServiceManager");
+  for (const changed of [undefined, { kind: "unknown" }, foreign, "unfinished state restore"] as const) {
     let home: UpdateServiceHomeAuthority = { kind: "same" };
     const events: string[] = [];
-    const result = run({ homePolicy: createUpdateServiceHomePolicy(() => home, () => {}),
+    const result = run({ homePolicy: createUpdateServiceHomePolicy(() => home, () => {}), configDir: () => "/proxy",
+      interruptedRestoreRefusal: () => changed === "unfinished state restore" ? changed : null,
       hasRestartableServiceManager: () => true,
-      releaseUpdateLease() { events.push("release"); if (changed) home = changed; },
+      releaseUpdateLease() { events.push("release"); if (typeof changed === "object") home = changed; },
       readOwnership: () => ({ ownership: null }), ownershipIdentity: () => "same", initialOwnership: {},
       observeSupervision: () => false, planUpdateRuntimeHandling,
       console: { log() {}, warn() {} }, readCurrentRuntimeTarget: () => ({ kind: "absent" }),
@@ -183,7 +248,7 @@ test("Node manager rechecks after release, and an ordinary same-home failure ret
 });
 
 test("Node repair changing home authority refuses manager and direct fallback", () => {
-  const run = extract("  function refreshBackgroundServiceOrStartDirect()", "  let updateLease =", "refreshBackgroundServiceOrStartDirect()");
+  const run = serviceCall("refreshBackgroundServiceOrStartDirect");
   let home: UpdateServiceHomeAuthority = { kind: "same" };
   const events: string[] = [];
   const result = run({ homePolicy: createUpdateServiceHomePolicy(() => home, () => {}),
@@ -198,12 +263,11 @@ test("Node repair changing home authority refuses manager and direct fallback", 
 });
 
 for (const changed of [false, true]) test(`Node absent-service install checks home after backend read (${changed})`, () => {
-  const start = source.indexOf("  function serviceInstallArgs()"), end = source.indexOf("  /**", start);
-  expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
-  const refreshStart = source.indexOf("  function refreshBackgroundServiceOrStartDirect()");
-  const refreshEnd = source.indexOf("  let updateLease =", refreshStart);
-  expect(refreshStart).toBeGreaterThan(0); expect(refreshEnd).toBeGreaterThan(refreshStart);
-  const run = updateSourceFunction("deps", `with (deps) { ${source.slice(start, end)}\n${source.slice(refreshStart, refreshEnd)}; return refreshBackgroundServiceOrStartDirect(); }`);
+  const run = updateSourceFunction("deps", `with (deps) {
+    ${launcherServiceFunction("serviceInstallArgs")}
+    ${launcherServiceFunction("refreshBackgroundServiceOrStartDirect")}
+    return refreshBackgroundServiceOrStartDirect();
+  }`);
   let home: UpdateServiceHomeAuthority = { kind: "same" };
   const events: string[] = [];
   const result = run({ homePolicy: createUpdateServiceHomePolicy(() => home, () => {}),
@@ -261,11 +325,14 @@ test("Node package-only refuses an unresolved teardown before package replacemen
   expect(start).toBeGreaterThan(0); expect(end).toBeGreaterThan(start);
   const run = updateSourceFunction("deps", `with (deps) { ${source.slice(start, end)} }`);
   const events: string[] = [];
+  let closed = 0;
   const terminal = new Error("exit");
   expect(() => run({ homePolicy: { packageOnly: true }, hasPendingTeardown: true,
+    closeActivationBestEffort: () => { closed++; },
     releaseUpdateLease: () => events.push("release"), console: { error: (text: string) => events.push(text) },
     process: { exit(code: number) { expect(code).toBe(1); events.push("exit"); throw terminal; } },
   })).toThrow("exit");
+  expect(closed).toBe(1);
   expect(events[0]).toBe("release"); expect(events[1]).toContain("pending teardown"); expect(events[2]).toBe("exit");
 });
 
@@ -354,4 +421,52 @@ for (const scenario of ["post-refusal-running", "post-refusal-stopped", "post-re
       ? ["tray:stop", "tray:start"] : scenario === "post-refusal-stopped" ? [] : ["tray:stop"]);
     expect(log).toContain("Automatic update restart refused");
   } finally { box.remove(); }
+});
+
+// #9270: the updated launcher's `ocx status --json` is the full diagnostic. A slow Windows host
+// measured it at 19,575 ms idle, and a just-repaired proxy is still starting when it runs. Both
+// probes run as written in the launcher service flow against a spawn whose child takes `ms` and is killed at the
+// probe's own timeout, as Node's spawnSync does.
+describe("post-update status reads on a slow host (#9270)", () => {
+  const MEASURED_IDLE_MS = 19_575;
+  function slowStatus(ms: number, status: Record<string, unknown>) {
+    const timeouts: number[] = [];
+    const probeSpawnSync = (_file: string, args: string[], options: { timeout?: number }) => {
+      expect(args.slice(-2)).toEqual(["status", "--json"]);
+      timeouts.push(options.timeout ?? Infinity);
+      if (options.timeout !== undefined && ms > options.timeout) {
+        return { status: null, signal: "SIGTERM", stdout: "", error: Object.assign(new Error("spawnSync ETIMEDOUT"), { code: "ETIMEDOUT" }) };
+      }
+      return { status: 0, signal: null, stdout: JSON.stringify(status) };
+    };
+    return { probeSpawnSync, timeouts };
+  }
+  // The source-body harness routes probeSpawnSync to its spawnSync seam.
+  const deps = (spawn: ReturnType<typeof slowStatus>) => ({ spawnSync: spawn.probeSpawnSync, process: { execPath: "node" }, postUpdateLauncher: "/fixture/ocx.mjs", UPDATED_STATUS_PROBE_MS });
+  function refreshVerdict(spawn: ReturnType<typeof slowStatus>): string | null {
+    const source = launcherServiceFunction("refreshBackgroundServiceOrStartDirect");
+    const start = 'fallbackReason = "status after service refresh could not be verified";';
+    const end = "} catch { /* Continue recovery with an unverified status. */ }";
+    const from = source.indexOf(start), to = source.indexOf(end, from);
+    expect(from).toBeGreaterThan(0); expect(to).toBeGreaterThan(from);
+    return updateSourceFunction("deps", `with (deps) { let fallbackReason; ${source.slice(from, to + end.length)}; return fallbackReason; }`)(deps(spawn)) as string | null;
+  }
+  const installedRead = (spawn: ReturnType<typeof slowStatus>) => updateSourceFunction("deps", `with (deps) {
+    ${launcherServiceFunction("readServiceInstalledFromStatus")}
+    return readServiceInstalledFromStatus("/fixture/ocx.mjs");
+  }`)(deps(spawn));
+
+  test("a repaired, serving service is verified although the status read takes twice the measured idle time", () => {
+    const spawn = slowStatus(2 * MEASURED_IDLE_MS, { proxy: { running: true, health: { ok: true } }, startup: { serviceViable: true } });
+    expect(refreshVerdict(spawn)).toBeNull();
+    expect(installedRead(slowStatus(2 * MEASURED_IDLE_MS, { startup: { serviceInstalled: false } }))).toBe(false);
+  });
+
+  test("a status read that never finishes still ends at a bounded deadline and stays unverified", () => {
+    const spawn = slowStatus(Infinity, {});
+    expect(refreshVerdict(spawn)).toBe("status after service refresh could not be verified");
+    expect(installedRead(spawn)).toBeNull();
+    expect(spawn.timeouts.length).toBe(2);
+    for (const timeout of spawn.timeouts) expect(timeout).toBeLessThanOrEqual(120_000);
+  });
 });
