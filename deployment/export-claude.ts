@@ -1,4 +1,7 @@
 // Run via bun run - in the hub so aliases and model slots come from its version.
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { loadConfig } from "./src/config";
 import { buildClaudeEnv, fetchClaudeCodeState } from "./src/cli/claude";
 import { desktop3pModelOptions, generateDesktop3pConfig } from "./src/claude/desktop-3p";
@@ -35,7 +38,24 @@ if (client === "claude-code") {
   payload = generateDesktop3pConfig(port, inputs.nativeSlugs, inputs.routedModels,
     "ocx-export-placeholder", "static", config.claudeCode?.desktopProfile,
     inputs.nativeContextCap, desktop3pModelOptions(config.claudeCode));
+} else if (client === "claude-agents") {
+  if (config.claudeCode?.enabled === false || config.claudeCode?.injectAgents === false) {
+    throw new Error("Enable Claude Code routing and agent generation in the hub before syncing agents.");
+  }
+  const state = await fetchClaudeCodeState(config, port);
+  if (state.enabled !== true) throw new Error("Could not verify Claude Code routing in the running hub.");
+  const { buildClaudeAgentDefs, syncClaudeAgentDefs } = await import("./src/claude/agents-inject");
+  // Export only featured agents. The hub's picker default does not own the client's ocx-self.
+  const defs = buildClaudeAgentDefs(config, state.contextWindows).filter(def => def.file !== "ocx-self.md");
+  const scratch = mkdtempSync(join(tmpdir(), "ocx-export-agents-"));
+  try {
+    const written = syncClaudeAgentDefs(defs, scratch);
+    if (written === null || written.length !== defs.length) throw new Error("Hub did not generate the complete agent roster.");
+    payload = { files: written.map(name => ({ name, content: readFileSync(join(scratch, "agents", name), "utf8") })) };
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
 } else {
-  throw new Error("Expected claude-code or claude-desktop");
+  throw new Error("Expected claude-code, claude-desktop, or claude-agents");
 }
 console.log(JSON.stringify({ client, payload }));
