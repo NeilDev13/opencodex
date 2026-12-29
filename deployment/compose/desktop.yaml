@@ -111,5 +111,14 @@ services:
           subpath: service-api-token
           nocopy: true
 
+  sync-claude-agents:
+    <<: *restricted
+    profiles: [tools]
+    build: ./deployment/sync
+    network_mode: none
+    user: "1000:1000"
+    environment:
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+
 volumes:
   codex-bin:

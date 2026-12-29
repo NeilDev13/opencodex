@@ -81,6 +81,20 @@ To point at an alternate installation, pass `-HostDirectory 'C:\path\to\client-h
 
 Apply keeps one `.opencodex-sync-<filename>.bak` per replaced file. To undo a change, close the client and restore the affected files. For Desktop, restore both the previous profile (if replaced) and `_meta.json` (if selection changed). A newly created file has no backup and can be removed to restore its original absence. Machine-managed Claude policies and higher-priority project settings may override user settings.
 
+#### Sync featured Claude Code agents
+
+In the running hub’s **Subagents** page, select the featured models you want on Windows. From the repository root, preview and then apply:
+
+```powershell
+pwsh -File .\deployment\windows\Sync-Claude.ps1 claude-agents --dry-run
+pwsh -File .\deployment\windows\Sync-Claude.ps1 claude-agents --apply
+pwsh -File .\deployment\windows\Sync-Claude.ps1 claude-agents --dry-run
+```
+
+This does not restart or recreate the hub. The running hub renders the roster with its own agent generator into a temporary directory. The launcher passes those files to a one-off `sync-claude-agents` container (`run --rm --no-deps`) with no network or token mount. No Windows `ocx` installation is required.
+
+The destination is `agents` under `%CLAUDE_CONFIG_DIR%` (default `%USERPROFILE%\.claude`). To override it, pass the Claude Code home, not its `agents` subdirectory, via `-HostDirectory`. Apply updates only exported, marker-owned files and keeps backups beside any replacements. It leaves user-authored files, `ocx-self`, and files no longer in the roster alone. A colliding user-authored file stops the sync. Open a new Claude Code session to use the synced agents.
+
 #### Sync Desktop model tiers after moving models
 
 After moving models between tiers in the dashboard, click **Save** and check for **All changes saved**. Use `-ModelsOnly` on the active OpenCodex Desktop profile to keep a custom HTTPS URL and credentials. Check the proposed tiers and defaults in the preview. Fully quit Desktop before applying and reopen it afterward.

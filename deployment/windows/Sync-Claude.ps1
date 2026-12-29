@@ -2,7 +2,7 @@
 [CmdletBinding(DefaultParameterSetName='Preview')]
 param(
     [Parameter(Mandatory, Position=0)]
-    [ValidateSet('claude-code','claude-desktop')]
+    [ValidateSet('claude-code','claude-desktop','claude-agents')]
     [string] $Client,
     [Parameter(Mandatory, ParameterSetName='Preview')]
     [Alias('-dry-run','dry-run')][switch] $DryRun,
@@ -15,7 +15,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($ModelsOnly -and $Client -ne 'claude-desktop') { throw 'ModelsOnly requires claude-desktop.' }
 if (!$HostDirectory) {
-    if ($Client -eq 'claude-code') {
+    if ($Client -in 'claude-code','claude-agents') {
         $HostDirectory = $env:CLAUDE_CONFIG_DIR
         if (!$HostDirectory) { $HostDirectory = Join-Path $env:USERPROFILE '.claude' }
     } else {
@@ -24,6 +24,17 @@ if (!$HostDirectory) {
     }
 }
 $destination = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($HostDirectory)
+$service = 'sync-claude'
+if ($Client -eq 'claude-agents') {
+    $service = 'sync-claude-agents'
+    $destination = Join-Path $destination 'agents'
+    if (Test-Path -LiteralPath $destination) {
+        $attributes = (Get-Item -Force -LiteralPath $destination).Attributes
+        if ($attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw 'The agents destination must not be a link or junction.'
+        }
+    }
+}
 $composeArgs = @('compose', '-f', 'compose.yaml', '-f', 'deployment/compose/desktop.yaml')
 Push-Location -LiteralPath (Join-Path $PSScriptRoot ../..)
 try {
@@ -55,7 +66,7 @@ try {
         $clientArgs += '--empty-home'
     } else { throw 'The host destination must be a directory.' }
     $clientArgs += if ($Apply) { '--apply' } else { '--dry-run' }
-    $export | docker @runArgs sync-claude @clientArgs
+    $export | docker @runArgs $service @clientArgs
     if ($LASTEXITCODE -ne 0) { throw 'Claude sync failed.' }
 } finally {
     Pop-Location

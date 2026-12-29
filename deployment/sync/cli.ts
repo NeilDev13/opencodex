@@ -5,6 +5,7 @@ import { parseArgs } from "node:util";
 import { syncCodex } from "./codex";
 import * as code from "./claude-code";
 import * as desktop from "./claude-desktop";
+import * as agents from "./claude-agents";
 import { Directory, SyncError } from "./files";
 import { isObject, parseStrictJson } from "./json";
 
@@ -40,13 +41,13 @@ async function main() {
     options: { "dry-run": { type: "boolean" }, apply: { type: "boolean" }, port: { type: "string" },
       "models-only": { type: "boolean" }, "empty-home": { type: "boolean" }, help: { type: "boolean", short: "h" } },
   });
-  const usage = "Usage: sync [claude-code|claude-desktop --port PORT [--empty-home]] (--dry-run|--apply) [--models-only (claude-desktop)]";
+  const usage = "Usage: sync [claude-code|claude-desktop|claude-agents --port PORT [--empty-home]] (--dry-run|--apply) [--models-only (claude-desktop)]";
   if (values.help) { console.log(usage); return; }
   const apply = Boolean(values.apply);
   const client = positionals[0];
   if (apply === Boolean(values["dry-run"]) || positionals.length > 1 ||
+      (client && !["claude-code", "claude-desktop", "claude-agents"].includes(client)) ||
       (values["models-only"] && client !== "claude-desktop") ||
-      (client && client !== "claude-code" && client !== "claude-desktop") ||
       (!client && (values.port || values["empty-home"])) || (apply && values["empty-home"])) {
     throw new SyncError(usage);
   }
@@ -57,12 +58,16 @@ async function main() {
   const port = Number(raw);
   if (!client) { syncCodex("/stack", "/host", port, apply); return; }
   const payload = await readExport(client);
-  const token = admissionToken();
   const scratch = values["empty-home"] ? mkdtempSync(join(tmpdir(), "sync-preview-")) : undefined;
   try {
     const home = scratch ?? "/host";
-    if (client === "claude-code") code.run(home, port, apply, token, payload);
-    else desktop.run(home, port, apply, token, payload, values["models-only"]);
+    if (client === "claude-agents") {
+      agents.run(home, apply, payload);
+    } else {
+      const token = admissionToken();
+      if (client === "claude-code") code.run(home, port, apply, token, payload);
+      else desktop.run(home, port, apply, token, payload, values["models-only"]);
+    }
   } finally {
     if (scratch) rmdirSync(scratch);
   }
